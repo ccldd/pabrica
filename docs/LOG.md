@@ -252,3 +252,7 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - **UI polish**: board virtualisation, saved filters, repo picker, pipeline/notification settings, timeline tab, merge snooze, Ctrl+T shell, diagram lightbox. Owns ui.
   - **Integrations**: paging past 100, ADO area/links/search, GitLab issue @claude, provider refresh-now. Owns integrations.
 - Wrote `README.md` (me, Opus): what it is, build, setup, config paths, keys, the `pabrica api` LLM surface, project docs.
+
+## 2026-12-17 11:55 — Integrations batch done
+- **Integrations (opus) done**, commits 8a7c365, 43cfe9d, 8ef6f4e, 81fd67e, 24100c8, 3f9f08b. Paging past 100 (REST Link headers, GraphQL pageInfo, cap 10 pages); `WorkItemDetail.area` + `links` in core; ADO comments on 5.0 servers; ADO work item search with WIQL fallback; GitLab issue @claude via the events API; `Provider::refresh_pr`. 105 integration tests.
+- Forwarded: `pr.refresh` wiring + GitLab issue tracking to the E2E agent (owns the orchestrator); area/links display to the UI agent.
