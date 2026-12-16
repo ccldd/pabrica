@@ -31,7 +31,8 @@ pub trait MermaidRenderer: Send + Sync {
 pub enum MermaidError {
     /// No in-app renderer is installed.
     Unavailable,
-    /// The renderer rejected the diagram.
+    /// The renderer rejected the diagram. Built by the mermaid crate renderer once S10 adds it.
+    #[allow(dead_code)]
     Invalid(String),
 }
 
@@ -176,11 +177,6 @@ impl MarkdownPane {
         self
     }
 
-    pub fn attachments(mut self, dir: PathBuf) -> Self {
-        self.attachments = dir;
-        self
-    }
-
     pub fn mermaid(mut self, renderer: Arc<dyn MermaidRenderer>) -> Self {
         self.mermaid = renderer;
         self
@@ -216,8 +212,11 @@ impl RenderOnce for MarkdownPane {
     }
 }
 
+/// A drawn diagram and its SVG source, or why it could not be drawn.
+type Rendered = Result<(Arc<Image>, String), MermaidError>;
+
 thread_local! {
-    static DIAGRAMS: RefCell<HashMap<u64, Result<(Arc<Image>, String), MermaidError>>> =
+    static DIAGRAMS: RefCell<HashMap<u64, Rendered>> =
         RefCell::new(HashMap::new());
 }
 
@@ -228,11 +227,7 @@ fn key(src: &str, dark: bool) -> u64 {
 }
 
 /// Renders once per source and theme; the views redraw often.
-fn rendered(
-    src: &str,
-    dark: bool,
-    renderer: &dyn MermaidRenderer,
-) -> Result<(Arc<Image>, String), MermaidError> {
+fn rendered(src: &str, dark: bool, renderer: &dyn MermaidRenderer) -> Rendered {
     let k = key(src, dark);
     DIAGRAMS.with(|cache| {
         let mut cache = cache.borrow_mut();

@@ -1,6 +1,6 @@
 //! The Todo page: list, editor, reminders. Owned by stream S12. See `docs/specs/todo.md`.
 
-mod logic;
+pub mod logic;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,7 +21,7 @@ use pabrica_core::{
     Topic, Topics, parse_quick_add, todo_section,
 };
 
-pub use logic::{badge_count, parse_link, parse_reminder};
+use logic::{parse_link, parse_reminder};
 
 use crate::history::{OpenEntity, local_tz};
 use crate::markdown::{MarkdownPane, MermaidRenderer, default_renderer};
@@ -204,12 +204,6 @@ impl TodoPage {
         };
         page.refresh(cx);
         page
-    }
-
-    /// Swaps the diagram renderer, e.g. once a pure-Rust mermaid crate is in.
-    pub fn set_mermaid(&mut self, renderer: Arc<dyn MermaidRenderer>, cx: &mut Context<Self>) {
-        self.mermaid = renderer;
-        cx.notify();
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {

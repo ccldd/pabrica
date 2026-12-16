@@ -62,11 +62,11 @@ pub fn day_label(at: Timestamp, now: Timestamp, tz: FixedOffset) -> String {
 }
 
 /// Groups entries (already newest first) by local day, keeping their order.
-pub fn day_groups<'a>(
-    entries: &'a [HistoryEntry],
+pub fn day_groups(
+    entries: &[HistoryEntry],
     now: Timestamp,
     tz: FixedOffset,
-) -> Vec<(String, Vec<&'a HistoryEntry>)> {
+) -> Vec<(String, Vec<&HistoryEntry>)> {
     let mut out: Vec<(String, Vec<&HistoryEntry>)> = Vec::new();
     for e in entries {
         let label = day_label(e.visited_at, now, tz);
@@ -157,6 +157,8 @@ pub struct HistoryPage {
     error: Option<String>,
     focus: FocusHandle,
     scroll: ScrollHandle,
+    /// Take keyboard focus on the first render.
+    refocus: bool,
     _subs: Vec<Subscription>,
     _watch: Task<()>,
 }
@@ -204,6 +206,7 @@ impl HistoryPage {
             error: None,
             focus: cx.focus_handle(),
             scroll: ScrollHandle::new(),
+            refocus: true,
             _subs: vec![sub],
             _watch: watch,
         };
@@ -408,7 +411,11 @@ impl HistoryPage {
 }
 
 impl Render for HistoryPage {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.refocus {
+            self.refocus = false;
+            window.focus(&self.focus, cx);
+        }
         let now = chrono::Utc::now();
         let tz = local_tz();
         let toolbar = self.render_toolbar(cx);
