@@ -102,6 +102,8 @@ pub struct State {
     pub marked_ready: HashSet<PrRef>,
     /// PRs written by someone else: their code is untrusted (review finding 2).
     pub foreign_prs: HashSet<PrRef>,
+    /// Repos checked out in place, from config.
+    pub in_place: HashSet<RepoId>,
     pub last_toast: HashMap<RowId, Timestamp>,
     next_seq: u64,
     pub out: Outbox,
@@ -167,6 +169,7 @@ impl State {
             handoffs: HashSet::new(),
             compacting: HashSet::new(),
             marked_ready: Default::default(),
+            in_place: HashSet::new(),
             foreign_prs: loaded
                 .kv
                 .get(kv::FOREIGN_PRS)
@@ -184,6 +187,12 @@ impl State {
 
     pub fn apply_config(&mut self, c: &Config) {
         self.agents = roster(c);
+        self.in_place = c
+            .repos
+            .iter()
+            .filter(|r| r.isolation == pabrica_config::Isolation::InPlace)
+            .map(|r| r.id.clone())
+            .collect();
         self.limits = Limits {
             max_parallel_agents: c.orchestrator.max_parallel_agents as usize,
             max_active_rows: c.orchestrator.max_active_rows as usize,
@@ -664,6 +673,8 @@ impl State {
             sessions: &self.sessions,
             limits: self.limits,
             paused: self.paused,
+            in_place: &self.in_place,
+            live: &self.live,
         })
         .into_iter()
         .map(|mut a| {

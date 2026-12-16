@@ -33,9 +33,10 @@ pub fn plan(input: &SchedInput) -> Vec<Assignment>;
 
 1. **Ready tasks**: status Waiting, all `depends_on` closed, row open and not on hold, row dependencies closed, assignee is not me. Claude mention tasks are never ready: their role is Human and nobody is assigned until Claude answers.
 2. **Order**: (a) rows with a started task before untouched rows, (b) row rank, (c) repair kinds first: `ResolveConflict`, `UpdateBranch`, `FixCi`, `FixTests`, `AddressComment`, cleanup, then pipeline kinds, (d) oldest first.
-3. **Focus rule**: skip a task in an untouched row while the count of rows in flight is at `max_active_rows`. A row is in flight when it has a task In progress or Blocked on an agent question. Claude mention tasks never count: the Claude app works on them, not a local slot, so neither In progress nor Answered ones make a row started or in flight.
-4. **Row write lock**: skip a task where `writes_worktree(kind)` is true and another writing task in the row is In progress.
-5. **Capacity**: stop when running sessions plus new assignments reach `max_parallel_agents`.
+3. **Focus rule**: skip a task in an untouched row while the count of rows in flight is at `max_active_rows`. A row is in flight when it has an agent's task (not one assigned to me) In progress or Blocked. Claude mention tasks never count: the Claude app works on them, not a local slot, so neither In progress nor Answered ones make a row started or in flight.
+4. **Row write lock**: skip a task where `writes_worktree(kind)` is true and another writing task in the row is In progress, or Blocked and not assigned to me (it keeps its session and its dirty tree).
+   - **In-place repos**: for a repo with `isolation: in_place`, skip a task when another row of that repo is in flight. `ensure` checks out the row's branch (or the PR head for a review) and refuses when the checkout has uncommitted changes.
+5. **Capacity**: stop when running sessions, live sessions waiting on me, and new assignments reach `max_parallel_agents`. A busy agent includes one whose live session waits on me.
 6. **Agent match**: the task's assignee if set and idle; otherwise the first idle enabled agent with `role_for(kind)`; otherwise an idle `Dynamic` agent.
 7. **Model**: the agent's fixed model, or the dynamic table in `agents-claude.md`.
 8. **Session plan**: `Resume` for repair tasks when the row's develop session is under the context threshold, and for interrupted sessions; otherwise `Fresh`.

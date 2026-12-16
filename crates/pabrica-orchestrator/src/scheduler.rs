@@ -11,6 +11,10 @@ pub struct SchedInput<'a> {
     pub sessions: &'a [Session],
     pub limits: Limits,
     pub paused: bool,
+    /// Repos with `isolation: in_place`: one checkout, so one row in flight at a time.
+    pub in_place: &'a HashSet<RepoId>,
+    /// Sessions with a live process; one waiting on me still holds its slot.
+    pub live: &'a HashSet<SessionId>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -57,8 +61,8 @@ pub fn in_flight_rows(tasks: &[Task]) -> HashSet<RowId> {
         .iter()
         .filter(|t| {
             !t.kind.runs_remotely()
-                && (t.status == TaskStatus::InProgress
-                    || (t.status == TaskStatus::Blocked && !t.is_assigned_to_me()))
+                && !t.is_assigned_to_me()
+                && matches!(t.status, TaskStatus::InProgress | TaskStatus::Blocked)
         })
         .map(|t| t.row_id.clone())
         .collect()
@@ -111,16 +115,34 @@ pub fn plan(input: &SchedInput) -> Vec<Assignment> {
     let mut writing: HashSet<RowId> = input
         .tasks
         .iter()
-        .filter(|t| t.status == TaskStatus::InProgress && writes_worktree(t.kind))
+        // A writer blocked on me keeps its session and its dirty tree.
+        .filter(|t| {
+            writes_worktree(t.kind)
+                && !t.is_assigned_to_me()
+                && matches!(t.status, TaskStatus::InProgress | TaskStatus::Blocked)
+        })
         .map(|t| t.row_id.clone())
         .collect();
+    let holds_slot = |s: &&Session| {
+        is_running(s) || (s.state == SessionState::WaitingHuman && input.live.contains(&s.id))
+    };
     let mut busy: HashSet<AgentId> = input
         .sessions
         .iter()
-        .filter(|s| is_running(s))
+        .filter(holds_slot)
         .map(|s| s.agent_id.clone())
         .collect();
-    let mut running = input.sessions.iter().filter(|s| is_running(s)).count();
+    let mut running = input.sessions.iter().filter(holds_slot).count();
+    let repo_of = |row: &RowId| rows.get(row).and_then(|r| r.repo.as_ref());
+    // One checkout per in_place repo, so one row there at a time.
+    let mut in_place_rows: HashMap<&RepoId, RowId> = in_flight
+        .iter()
+        .filter_map(|r| {
+            repo_of(r)
+                .filter(|id| input.in_place.contains(*id))
+                .map(|id| (id, r.clone()))
+        })
+        .collect();
     let mut out = Vec::new();
 
     for t in ready {
@@ -138,11 +160,18 @@ pub fn plan(input: &SchedInput) -> Vec<Assignment> {
         if writes_worktree(t.kind) && writing.contains(&t.row_id) {
             continue;
         }
+        let shared = repo_of(&t.row_id).filter(|id| input.in_place.contains(*id));
+        if shared.is_some_and(|id| in_place_rows.get(id).is_some_and(|r| *r != t.row_id)) {
+            continue;
+        }
         let Some(agent) = pick_agent(t, input.agents, &busy) else {
             continue;
         };
         busy.insert(agent.id.clone());
         in_flight.insert(t.row_id.clone());
+        if let Some(id) = shared {
+            in_place_rows.insert(id, t.row_id.clone());
+        }
         if writes_worktree(t.kind) {
             writing.insert(t.row_id.clone());
         }
@@ -235,6 +264,8 @@ mod tests {
         sessions: Vec<Session>,
         limits: Limits,
         paused: bool,
+        in_place: HashSet<RepoId>,
+        live: HashSet<SessionId>,
     }
 
     fn agent(id: &str, role: AgentRole, model: &str) -> Agent {
@@ -262,6 +293,8 @@ mod tests {
                 sessions: vec![],
                 limits: Limits::default(),
                 paused: false,
+                in_place: HashSet::new(),
+                live: HashSet::new(),
             }
         }
 
@@ -336,6 +369,8 @@ mod tests {
                 sessions: &self.sessions,
                 limits: self.limits,
                 paused: self.paused,
+                in_place: &self.in_place,
+                live: &self.live,
             })
         }
 
@@ -557,5 +592,56 @@ mod tests {
         // A full context starts fresh instead.
         w.sessions[0].context_tokens = 90;
         assert_eq!(w.run()[0].session, SessionPlan::Fresh);
+    }
+
+    #[test]
+    fn an_in_place_repo_runs_one_row_at_a_time() {
+        let mut w = World::new();
+        w.limits.max_parallel_agents = 10;
+        w.limits.max_active_rows = 0;
+        w.agents
+            .push(agent("developer2", AgentRole::Developer, "opus"));
+        w.row("a", 1, &[Develop]);
+        w.row("b", 2, &[Develop]);
+        for r in &mut w.rows {
+            r.repo = Some("app".into());
+        }
+        assert_eq!(w.started(), ["a_0", "b_0"]);
+        w.in_place.insert("app".into());
+        assert_eq!(w.started(), ["a_0"]);
+        w.status("a_0", TaskStatus::InProgress);
+        assert!(w.started().is_empty());
+    }
+
+    #[test]
+    fn a_writer_blocked_on_me_still_owns_its_worktree() {
+        let mut w = World::new();
+        w.limits.max_parallel_agents = 10;
+        w.row("a", 1, &[AddressComment, FixTests]);
+        w.status("a_0", TaskStatus::Blocked);
+        assert!(w.started().is_empty());
+    }
+
+    #[test]
+    fn my_own_started_tasks_do_not_fill_the_focus_cap() {
+        let mut w = World::new();
+        w.limits.max_active_rows = 1;
+        w.row("mine", 1, &[]);
+        w.task("mine", "m_0", Research, TaskStatus::InProgress);
+        w.tasks[0].assignee = Some(AgentId::me());
+        w.row("b", 2, &[Research]);
+        assert_eq!(w.started(), ["b_0"]);
+    }
+
+    #[test]
+    fn a_live_session_waiting_on_me_holds_its_slot() {
+        let mut w = World::new();
+        w.limits.max_parallel_agents = 1;
+        w.row("a", 1, &[Research, Review]);
+        w.status("a_0", TaskStatus::Blocked);
+        w.session("s1", "a_0", "architect", SessionState::WaitingHuman);
+        assert_eq!(w.started(), ["a_1"]);
+        w.live.insert("s1".into());
+        assert!(w.started().is_empty());
     }
 }

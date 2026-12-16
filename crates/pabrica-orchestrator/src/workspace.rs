@@ -101,6 +101,56 @@ fn pr_head_ref(row: &Row) -> Option<String> {
     }
 }
 
+/// `in_place`: the repo folder itself, switched to the row's branch (or PR head) when clean.
+async fn check_out_in_place(
+    row: &Row,
+    repo: &RepoConfig,
+    branch: Option<String>,
+) -> Result<Workspace, WorkspaceError> {
+    let path = repo.path.clone();
+    let current = git(&path, &["rev-parse", "--abbrev-ref", "HEAD"]).await?;
+    if branch.as_ref().is_some_and(|b| *b == current) {
+        return Ok(Workspace { path, branch });
+    }
+    // Switching would carry someone else's half-done work onto this row's branch.
+    if !git(&path, &["status", "--porcelain"]).await?.is_empty() {
+        return Err(WorkspaceError::Git(format!(
+            "{} has uncommitted changes on {current}; commit or stash them before this row runs",
+            path.display()
+        )));
+    }
+    match (&branch, pr_head_ref(row)) {
+        (Some(b), _) => {
+            let exists = git(
+                &path,
+                &[
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{b}"),
+                ],
+            )
+            .await
+            .is_ok();
+            if exists {
+                git(&path, &["checkout", b]).await?;
+            } else {
+                let base = match &repo.default_branch {
+                    Some(base) => base.clone(),
+                    None => current,
+                };
+                git(&path, &["checkout", "-b", b, &base]).await?;
+            }
+        }
+        (None, Some(head)) => {
+            git(&path, &["fetch", "origin", &head]).await?;
+            git(&path, &["checkout", "--detach", "FETCH_HEAD"]).await?;
+        }
+        (None, None) => {}
+    }
+    Ok(Workspace { path, branch })
+}
+
 #[async_trait]
 impl Workspaces for GitWorkspaces {
     async fn ensure(
@@ -113,18 +163,15 @@ impl Workspaces for GitWorkspaces {
             tokio::fs::create_dir_all(&path).await?;
             return Ok(Workspace { path, branch: None });
         };
-        if repo.isolation == Isolation::InPlace {
-            return Ok(Workspace {
-                path: repo.path.clone(),
-                branch: row.branch.clone(),
-            });
-        }
         let review = row.kind == pabrica_core::RowKind::PrReview;
         let branch = (!review).then(|| {
             row.branch
                 .clone()
                 .unwrap_or_else(|| format!("pabrica/{}", row_slug(row)))
         });
+        if repo.isolation == Isolation::InPlace {
+            return check_out_in_place(row, repo, branch).await;
+        }
         if path.exists() {
             return Ok(Workspace { path, branch });
         }
@@ -281,5 +328,57 @@ mod tests {
         assert_eq!(ws.ensure(&a, Some(&repo)).await.unwrap(), wa);
         ws.remove(&a, Some(&repo)).await.unwrap();
         assert!(!wa.path.exists());
+    }
+
+    #[tokio::test]
+    async fn in_place_checks_out_the_row_branch_and_refuses_a_dirty_tree() {
+        if !have_git() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        git(&repo_path, &["init", "-q", "-b", "main"])
+            .await
+            .unwrap();
+        git(
+            &repo_path,
+            &[
+                "-c",
+                "user.email=a@b",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "i",
+            ],
+        )
+        .await
+        .unwrap();
+        let repo = RepoConfig {
+            id: "app".into(),
+            path: repo_path.clone(),
+            default_branch: Some("main".into()),
+            isolation: Isolation::InPlace,
+        };
+        let ws = GitWorkspaces::new(&dir.path().join("data"));
+        let (a, b) = (row("First"), row("Second"));
+        let wa = ws.ensure(&a, Some(&repo)).await.unwrap();
+        assert_eq!(wa.path, repo_path);
+        let head = git(&repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(Some(head), wa.branch);
+        std::fs::write(repo_path.join("wip.txt"), "half done").unwrap();
+        // Same row: stays put. Another row: refused, the work stays on the first branch.
+        assert_eq!(ws.ensure(&a, Some(&repo)).await.unwrap(), wa);
+        let err = ws.ensure(&b, Some(&repo)).await.unwrap_err();
+        assert!(err.to_string().contains("uncommitted"), "{err}");
+        let head = git(&repo_path, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .await
+            .unwrap();
+        assert_eq!(Some(head), wa.branch);
     }
 }
