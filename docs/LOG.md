@@ -216,3 +216,13 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Spawned **read-only reviewer (opus)** → `docs/REVIEW.md`, and **engine gaps (opus)**: tokens/accounts apply without restart, @claude on GitHub issues (owns integrations + orchestrator).
 - Ran the real-CLI test myself: `real_claude_turn` on **opus** passed (8 s).
 - **User change U3:** Claude usage for this app + per-operation model pickers, in Settings. Recorded in DECISIONS; spawning one opus agent. It wires into the orchestrator last, after the engine-gaps agent has committed.
+
+## 2026-12-17 — Code review landed
+- **Reviewer (opus) done**: `docs/REVIEW.md` (commit 0210757), 26 findings: 2 critical, 4 high, 11 medium, 9 low.
+  - Critical 1: chat auto-approves `pabrica api <read> & <anything>` (single `&` not blocked).
+  - Critical 2 (plausible): review-request PRs are checked out and run with `claude -p --permission-mode acceptEdits`; `-p` skips workspace trust, so a stranger's `.claude/settings.json` hooks could run as the user.
+  - High: any socket client (any agent) can merge via `pr.merge` + `app.confirm`; permission cards show only the first line; GitHub merge has no SHA guard; `in_place` isolation not enforced.
+- Routing to avoid three agents in the orchestrator at once:
+  - engine-gaps agent also takes 8, 10, 11, 12, 19, 20, 24 (polling/integrations area).
+  - usage agent will not edit the orchestrator; it hands back the wiring.
+  - a security-fix agent takes the rest (1–7, 9, 13–18, 21–23, 25, 26) once engine-gaps commits, plus the usage wiring.
