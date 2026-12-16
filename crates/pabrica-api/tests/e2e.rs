@@ -106,6 +106,20 @@ fn every_method_is_reachable_by_name() {
 }
 
 #[test]
+fn merge_confirm_and_permissions_are_refused_on_the_socket() {
+    let s = serve();
+    let mut c = connect(&s);
+    let ui_only: Vec<Command> = examples().into_iter().filter(Command::ui_only).collect();
+    assert_eq!(ui_only.len(), Command::UI_ONLY.len());
+    for cmd in ui_only {
+        let v = serde_json::to_value(&cmd).unwrap();
+        let params = v.get("params").cloned().unwrap_or_default();
+        let r = c.request(cmd.method(), params).unwrap();
+        assert_eq!(r.error.unwrap().code, ErrorCode::Forbidden, "{}", cmd.method());
+    }
+}
+
+#[test]
 fn bad_requests_get_typed_errors_and_keep_the_connection() {
     let s = serve();
     let mut c = connect(&s);

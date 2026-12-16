@@ -27,7 +27,7 @@ pabrica api version --pretty                         # indented output
 
 ### Error codes
 
-`not_found`, `invalid_params`, `unknown_method`, `rule` (breaks a board rule, such as an illegal status change), `conflict`, `unsupported`, `denied` (you said no), `remote` (GitHub, ADO or GitLab failed), `internal`, `stopped` (the engine shut down).
+`not_found`, `invalid_params`, `unknown_method`, `rule` (breaks a board rule, such as an illegal status change), `conflict`, `unsupported`, `denied` (you said no), `remote` (GitHub, ADO or GitLab failed), `internal`, `stopped` (the engine shut down), `forbidden` (only the pabrica window may do this).
 
 ## Watch the board
 
@@ -282,7 +282,7 @@ pabrica api session.transcript '{"after":10,"id":"ses_develop"}'
 
 #### `session.permission`
 
-Allow or deny a session's permission request. Changes state.
+App window only: allow or deny a session's permission request. Changes state.
 
 ```sh
 pabrica api session.permission '{"allow":true,"id":"ses_develop","request_id":"req_1"}'
@@ -490,7 +490,7 @@ pabrica api pr.refresh '{"pr":{"number":42,"provider":"github:github.com","repo"
 
 #### `pr.mark_ready`
 
-Mark a draft pull request ready for review. Changes state.
+App window only: mark a draft pull request ready for review. Changes state.
 
 ```sh
 pabrica api pr.mark_ready '{"pr":{"number":42,"provider":"github:github.com","repo":"example/doors"}}'
@@ -498,7 +498,7 @@ pabrica api pr.mark_ready '{"pr":{"number":42,"provider":"github:github.com","re
 
 #### `pr.merge`
 
-Merge a pull request; always asks the human first. Changes state.
+App window only: merge a pull request after asking the human. Changes state.
 
 ```sh
 pabrica api pr.merge '{"pr":{"number":42,"provider":"github:github.com","repo":"example/doors"}}'
@@ -872,7 +872,7 @@ pabrica api app.screen_set '{"context":{"page":"todo","summary":"Todo"}}'
 
 #### `app.confirm`
 
-GUI only: answer a confirmation request. Changes state.
+App window only: answer a confirmation request. Changes state.
 
 ```sh
 pabrica api app.confirm '{"allow":true,"id":"confirm_1"}'

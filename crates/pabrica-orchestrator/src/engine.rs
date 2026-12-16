@@ -814,8 +814,41 @@ impl Core {
         });
     }
 
+    /// Why a socket client may not send `command`, if it may not (review finding 3).
+    fn ui_only(&self, command: &Command) -> Option<String> {
+        if command.ui_only() {
+            return Some(format!(
+                "{} only works from the pabrica window, not the API",
+                command.method()
+            ));
+        }
+        let task = match command {
+            Command::TaskClose { id, .. }
+            | Command::TaskComplete { id, .. }
+            | Command::TaskUpdate { id, .. } => self.state.task(id).ok()?,
+            _ => return None,
+        };
+        matches!(task.kind, TaskKind::HumanReview | TaskKind::Merge).then(|| {
+            format!(
+                "{} on a {} task only works from the pabrica window",
+                command.method(),
+                task.kind.label()
+            )
+        })
+    }
+
     async fn command(&mut self, env: Envelope) {
-        let Envelope { command, reply } = env;
+        let Envelope {
+            command,
+            origin,
+            reply,
+        } = env;
+        if origin == Origin::Socket
+            && let Some(why) = self.ui_only(&command)
+        {
+            let _ = reply.send(Err(EngineError::new(ErrorCode::Forbidden, why)));
+            return;
+        }
         let now = self.now();
         use Command::*;
         let result: Result<Reply, EngineError> = match command {

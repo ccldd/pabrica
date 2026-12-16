@@ -58,7 +58,7 @@ Method names are the serde names of `core::protocol::Command` variants, so the A
 
 - **`app.screen`** returns what is on screen now: page, selection and filter. The chat feature uses it.
 - **`app.navigate`** opens a page or an entity in the GUI.
-- **`pr.merge` asks you first.** A call from the socket raises a confirmation dialog in the app, because only you merge (decision D11).
+- **Only the app window merges.** `pr.merge`, `pr.mark_ready`, `app.confirm` and `session.permission` are refused on the socket with `forbidden`. So are `task.close`, `task.complete` and `task.update` on a Human review or Merge task. Each request carries its origin (`Origin::Ui` in process, `Origin::Socket` for the API server), and the engine checks it. Socket subscribers never get `confirm_request` events (review finding 3, decision D11).
 - **`secret.get` does not exist.**
 
 ## Key types
@@ -114,10 +114,10 @@ Done (S9, 2026-12-16):
 - **CLI**: `run_cli(ApiArgs)` (signature unchanged), `run_cli_on(...)` for tests. `--list`, `docs`, `help <method>`, `subscribe topic,topic`, stdin `-`, `--pretty`, exit codes 0/1/2.
 - **`docs/api.md`**: hand-written guide plus a method reference generated from `Command::METHODS` and `fixtures::examples()`. `tests/docs.rs` fails when it is out of date (`PABRICA_BLESS=1` rewrites it).
 - **Tests**: end to end over a real socket with `FakeEngine` (round trip, every method by name, typed errors keep the connection, exit code 2, second server refused, subscribe, slow subscriber, CLI output, Unix file mode).
+- **Origin (review finding 3, 2026-12-17)**: the server serves `engine.for_socket()`. UI-only methods and Human review or Merge task closes get `forbidden` there; `confirm_request` events go to the window only. Tested end to end and in the engine.
 
 Left:
 
 - **AC5** needs S8 to call `focus_running_app(&socket)` before opening the GUI.
 - **AC7** on Windows is not tested automatically; it needs a second OS user.
-- **`pr.merge` confirmation** is the engine's job (S8): the server has no way to publish `ConfirmRequest`.
 - Linux paths compile only under CI from this machine.

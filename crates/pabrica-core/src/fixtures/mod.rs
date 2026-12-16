@@ -876,6 +876,11 @@ impl FakeEngine {
             .name("pabrica-fake-engine".into())
             .spawn(move || {
                 while let Ok(env) = inbox.requests.recv() {
+                    if env.origin == crate::Origin::Socket && env.command.ui_only() {
+                        let e = EngineError::new(ErrorCode::Forbidden, "only the app window");
+                        let _ = env.reply.send(Err(e));
+                        continue;
+                    }
                     let result = state.handle(env.command).map(|(reply, events)| {
                         for ev in events {
                             inbox.bus.publish(ev);

@@ -50,7 +50,7 @@ impl ApiServer {
         loop {
             match self.listener.accept().await {
                 Ok(conn) => {
-                    tokio::spawn(handle_conn(conn, engine.clone()));
+                    tokio::spawn(handle_conn(conn, engine.for_socket()));
                 }
                 Err(e) => {
                     tracing::warn!("api accept failed: {e}");

@@ -1985,3 +1985,71 @@ async fn a_failed_mark_ready_can_be_retried() {
     h.call(Command::PrMarkReady { pr: pr_ref() }).await;
     assert_eq!(h.provider.actions.lock().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn the_socket_cannot_merge_confirm_or_close_my_review() {
+    let h = H::new();
+    h.feature("mine").await;
+    let sock = h.engine.for_socket();
+    let socket_events = sock.subscribe(Topics::all());
+    let review = h
+        .tasks()
+        .await
+        .into_iter()
+        .find(|t| t.kind == TaskKind::HumanReview)
+        .unwrap()
+        .id;
+    let session = SessionId::from("ses_x");
+    for cmd in [
+        Command::TaskClose {
+            id: review.clone(),
+            resolution: Resolution::Done,
+            note: None,
+        },
+        Command::TaskComplete {
+            id: review.clone(),
+            summary: "lgtm".into(),
+            artifacts: vec![],
+        },
+        Command::PrMerge {
+            pr: pr_ref(),
+            method: MergeMethod::Squash,
+        },
+        Command::PrMarkReady { pr: pr_ref() },
+        Command::AppConfirm {
+            id: "c1".into(),
+            allow: true,
+        },
+        Command::SessionPermission {
+            id: session,
+            request_id: "r".into(),
+            allow: true,
+            note: None,
+        },
+    ] {
+        let m = cmd.method();
+        let e = sock.call(cmd).await.unwrap_err();
+        assert_eq!(e.code, ErrorCode::Forbidden, "{m}");
+    }
+    assert_eq!(h.task(&review).await.status, TaskStatus::Waiting);
+    // A merge from the window asks the window, not socket clients.
+    let engine = h.engine.clone();
+    tokio::spawn(async move {
+        engine
+            .call(Command::PrMerge {
+                pr: pr_ref(),
+                method: MergeMethod::Squash,
+            })
+            .await
+    });
+    loop {
+        if let Ok(Event::ConfirmRequest { .. }) = h.events.recv_async().await {
+            break;
+        }
+    }
+    assert!(
+        !socket_events
+            .drain()
+            .any(|e| matches!(e, Event::ConfirmRequest { .. }))
+    );
+}

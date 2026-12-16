@@ -202,7 +202,7 @@ pub enum Command {
     PrRefresh { pr: PrRef },
     #[serde(rename = "pr.mark_ready")]
     PrMarkReady { pr: PrRef },
-    /// Always asks the human first when it comes from the socket.
+    /// Only from the app window, and always asks the human first.
     #[serde(rename = "pr.merge")]
     PrMerge {
         pr: PrRef,
@@ -468,7 +468,7 @@ impl Command {
         m("session.transcript", "A session's recorded events", false),
         m(
             "session.permission",
-            "Allow or deny a session's permission request",
+            "App window only: allow or deny a session's permission request",
             true,
         ),
         m("artifact.add", "Record an artifact on a row", true),
@@ -516,12 +516,12 @@ impl Command {
         m("pr.refresh", "Poll one pull request now", false),
         m(
             "pr.mark_ready",
-            "Mark a draft pull request ready for review",
+            "App window only: mark a draft pull request ready for review",
             true,
         ),
         m(
             "pr.merge",
-            "Merge a pull request; always asks the human first",
+            "App window only: merge a pull request after asking the human",
             true,
         ),
         m(
@@ -624,7 +624,7 @@ impl Command {
         ),
         m(
             "app.confirm",
-            "GUI only: answer a confirmation request",
+            "App window only: answer a confirmation request",
             true,
         ),
         m(
@@ -740,6 +740,14 @@ impl Command {
     /// True for methods that change state.
     pub fn writes(&self) -> bool {
         Self::info(self.method()).is_some_and(|m| m.writes)
+    }
+
+    /// Methods only the app window may call: "only I merge" (D11) and my own approvals.
+    pub const UI_ONLY: [&'static str; 4] =
+        ["pr.merge", "pr.mark_ready", "app.confirm", "session.permission"];
+
+    pub fn ui_only(&self) -> bool {
+        Self::UI_ONLY.contains(&self.method())
     }
 
     /// Builds a command from an API method name and its params (`null` or absent for none).
@@ -969,6 +977,11 @@ impl Event {
     pub fn changed(topic: Topic, refs: Vec<EntityRef>) -> Self {
         Event::Changed { topic, refs }
     }
+
+    /// Events only the app window may see: a confirm id lets its holder say yes.
+    pub fn ui_only(&self) -> bool {
+        matches!(self, Event::ConfirmRequest { .. })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1055,6 +1068,8 @@ pub enum ErrorCode {
     Internal,
     /// The engine has shut down.
     Stopped,
+    /// Only the app window may do this (review finding 3).
+    Forbidden,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error, Serialize, Deserialize)]
@@ -1092,9 +1107,18 @@ impl From<crate::rules::RuleError> for EngineError {
 
 // ---- The handle ----
 
+/// Who sent a request: the app window in this process, or a client on the socket.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Origin {
+    #[default]
+    Ui,
+    Socket,
+}
+
 /// One request in flight: the command and where to send the answer.
 pub struct Envelope {
     pub command: Command,
+    pub origin: Origin,
     pub reply: flume::Sender<Result<Reply, EngineError>>,
 }
 
@@ -1103,6 +1127,7 @@ pub struct Envelope {
 pub struct EngineHandle {
     tx: flume::Sender<Envelope>,
     bus: EventBus,
+    origin: Origin,
 }
 
 /// The engine's end: requests to answer and the bus to publish on.
@@ -1120,6 +1145,7 @@ impl EngineHandle {
             EngineHandle {
                 tx,
                 bus: bus.clone(),
+                origin: Origin::Ui,
             },
             EngineInbox { requests: rx, bus },
         )
@@ -1129,7 +1155,11 @@ impl EngineHandle {
     pub async fn call(&self, command: Command) -> Result<Reply, EngineError> {
         let (reply, rx) = flume::bounded(1);
         self.tx
-            .send_async(Envelope { command, reply })
+            .send_async(Envelope {
+                command,
+                origin: self.origin,
+                reply,
+            })
             .await
             .map_err(|_| stopped())?;
         rx.recv_async().await.map_err(|_| stopped())?
@@ -1139,14 +1169,26 @@ impl EngineHandle {
     pub fn call_blocking(&self, command: Command) -> Result<Reply, EngineError> {
         let (reply, rx) = flume::bounded(1);
         self.tx
-            .send(Envelope { command, reply })
+            .send(Envelope {
+                command,
+                origin: self.origin,
+                reply,
+            })
             .map_err(|_| stopped())?;
         rx.recv().map_err(|_| stopped())?
     }
 
     /// Events for `topics`. A slow subscriber misses events rather than stalling the engine.
     pub fn subscribe(&self, topics: Topics) -> flume::Receiver<Event> {
-        self.bus.subscribe(topics)
+        self.bus.subscribe_as(topics, self.origin)
+    }
+
+    /// The same engine, for socket clients: no UI-only methods and no confirm requests.
+    pub fn for_socket(&self) -> EngineHandle {
+        EngineHandle {
+            origin: Origin::Socket,
+            ..self.clone()
+        }
     }
 }
 
@@ -1154,7 +1196,7 @@ fn stopped() -> EngineError {
     EngineError::new(ErrorCode::Stopped, "The engine has stopped")
 }
 
-type Subscriber = (Topics, flume::Sender<Event>);
+type Subscriber = (Topics, Origin, flume::Sender<Event>);
 
 /// Fan-out of events to subscribers, filtered by topic.
 #[derive(Clone, Default)]
@@ -1167,14 +1209,18 @@ impl EventBus {
     pub const BUFFER: usize = 1024;
 
     pub fn subscribe(&self, topics: Topics) -> flume::Receiver<Event> {
+        self.subscribe_as(topics, Origin::Ui)
+    }
+
+    pub fn subscribe_as(&self, topics: Topics, origin: Origin) -> flume::Receiver<Event> {
         let (tx, rx) = flume::bounded(Self::BUFFER);
-        self.lock().push((topics, tx));
+        self.lock().push((topics, origin, tx));
         rx
     }
 
     pub fn publish(&self, ev: Event) {
-        self.lock().retain(|(topics, tx)| {
-            if !topics.matches(&ev) {
+        self.lock().retain(|(topics, origin, tx)| {
+            if !topics.matches(&ev) || (*origin == Origin::Socket && ev.ui_only()) {
                 return !tx.is_disconnected();
             }
             !matches!(
