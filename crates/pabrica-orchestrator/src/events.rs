@@ -563,9 +563,10 @@ impl State {
                     .as_ref()
                     .and_then(|t| self.row(&t.row_id).ok())
                     .is_some_and(|r| self.untrusted(r));
-                let reports = task.is_some()
-                    && (task_agent_may_run(&tool, &input)
-                        || (!untrusted && trusted_read(&tool, &input)));
+                let reports = task.as_ref().is_some_and(|t| {
+                    task_agent_may_run(&tool, &input, t)
+                        || (!untrusted && trusted_read(&tool, &input))
+                });
                 if (untrusted || reports) && self.live.contains(id) {
                     let allow = reports || untrusted_may_run(&tool, &input);
                     let note = (!allow).then(|| UNTRUSTED_NOTE.to_owned());
@@ -704,24 +705,34 @@ impl State {
     }
 }
 
-const UNTRUSTED_NOTE: &str =
-    "This is a review of someone else's code. You may only read files and run `pabrica api`.";
+const UNTRUSTED_NOTE: &str = "This is a review of someone else's code. You may only read files, run read-only `pabrica api` calls and report on your own task.";
 
-/// In someone else's code, only a plain `pabrica api` call that never needs me may run.
+/// In someone else's code, only a plain `pabrica api` read that never needs me may run.
 fn untrusted_may_run(tool: &str, input: &serde_json::Value) -> bool {
     let command = input.get("command").and_then(|c| c.as_str()).unwrap_or("");
     tool == "Bash"
-        && crate::chat::api_call(command)
-            .is_some_and(|(m, _)| !crate::chat::ALWAYS_ASK.contains(&m.as_str()))
+        && crate::chat::api_call(command).is_some_and(|(m, _)| {
+            !crate::chat::ALWAYS_ASK.contains(&m.as_str())
+                && Command::info(&m).is_some_and(|i| !i.writes)
+        })
 }
 
-/// A task agent reporting or reading its row, including the heredoc form the CLI always asks about.
-fn task_agent_may_run(tool: &str, input: &serde_json::Value) -> bool {
+/// A task agent reporting on its own task or reading, including the heredoc form the CLI always asks about.
+fn task_agent_may_run(tool: &str, input: &serde_json::Value, task: &Task) -> bool {
     let command = input.get("command").and_then(|c| c.as_str()).unwrap_or("");
     tool == "Bash"
         && crate::chat::api_call(command)
             .or_else(|| crate::chat::heredoc_api_call(command))
-            .is_some_and(|(m, _)| pabrica_agents::TASK_AGENT_METHODS.contains(&m.as_str()))
+            .is_some_and(|(m, p)| {
+                pabrica_agents::TASK_AGENT_METHODS.contains(&m.as_str())
+                    && (Command::info(&m).is_some_and(|i| !i.writes) || own_target(&p, task))
+            })
+}
+
+/// Every task or row the params name is the session's own.
+pub(crate) fn own_target(params: &serde_json::Value, task: &Task) -> bool {
+    let is = |key: &str, want: &str| params.get(key).is_none_or(|v| v.as_str() == Some(want));
+    is("id", &task.id.0) && is("task_id", &task.id.0) && is("row_id", &task.row_id.0)
 }
 
 /// A Bash chain that only reads, in the agent's own code.

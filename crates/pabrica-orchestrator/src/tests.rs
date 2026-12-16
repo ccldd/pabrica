@@ -1352,11 +1352,19 @@ async fn someone_elses_pr_is_reviewed_read_only_after_i_release_it() {
     h.driver.emit(0, bash("r2", "pabrica api task.get '{}'"));
     h.driver.emit(0, bash("r3", "pabrica api task.get & calc"));
     h.driver.emit(0, bash("r4", "cat a.rs; ls"));
+    h.driver.emit(0, bash("r5", "pabrica api row.create '{}'"));
+    h.driver.emit(
+        0,
+        bash(
+            "r6",
+            "pabrica api task.block '{\"id\":\"task_other\",\"question\":\"q\"}'",
+        ),
+    );
     let seen = Mutex::new(Vec::new());
     h.until(|| async {
         let mut s = seen.lock().unwrap();
         s.extend(h.driver.controls(0));
-        s.len() >= 4
+        s.len() >= 6
     })
     .await;
     let allowed: Vec<(String, bool)> = seen
@@ -1376,7 +1384,9 @@ async fn someone_elses_pr_is_reviewed_read_only_after_i_release_it() {
             ("r1".into(), false),
             ("r2".into(), true),
             ("r3".into(), false),
-            ("r4".into(), false)
+            ("r4".into(), false),
+            ("r5".into(), false),
+            ("r6".into(), false)
         ]
     );
     assert_eq!(h.task(&id).await.status, TaskStatus::InProgress);
