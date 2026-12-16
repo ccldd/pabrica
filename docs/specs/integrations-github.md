@@ -8,6 +8,7 @@ The GitHub provider watches the pull requests (PRs) pabrica tracks and your noti
 
 - **PR chips on rows update by themselves**: draft, open, approved, changes requested, merged, with check status.
 - **New review comments, failed checks, conflicts and @mentions become tasks** within about a minute.
+- **Your own `@claude` comments become Claude mention tasks** on the PR's row (decision U2). When the Claude app replies, the task turns **Answered** and green. Other people's `@claude` comments are ignored.
 - **PRs that ask for your review appear as PR review rows** (setting, on by default).
 - **Opening a PR shows it at once** from cache, then refreshes quietly.
 - **You do not hit rate limits.** The status bar shows remaining quota, and polling slows down when it runs low.
@@ -17,7 +18,7 @@ The GitHub provider watches the pull requests (PRs) pabrica tracks and your noti
 
 | Loop | Call | Interval | Cost control |
 |---|---|---|---|
-| **Tracked PRs** | One GraphQL query for up to 50 PRs by node id: state, draft, mergeable, review decision, check rollup, head SHA, thread count, `updatedAt` | 60 s for rows in flight, 5 min for the rest | About 1 point per batch |
+| **Tracked PRs** | One GraphQL query for up to 50 PRs by node id: state, draft, mergeable, review decision, check rollup, head SHA, thread count, `updatedAt`, the last 50 conversation comments, the last 20 review bodies and the first 20 comments of each review thread | 60 s for rows in flight, 5 min for the rest | About 1 point per batch |
 | **Notifications** | REST `GET /notifications?participating=true` | The server's `X-Poll-Interval`, at least 60 s | `If-Modified-Since`; a 304 is free |
 | **Discovery** | Search `is:open is:pr review-requested:@me` and `author:@me` | 5 min | 2 calls |
 | **Detail** | REST threads, comments, check runs for one PR | When its `updatedAt` changed, or when you open it | `If-None-Match` with the stored ETag |
@@ -61,6 +62,9 @@ pub enum EventKind {
     Mention { author: String, excerpt: String, url: String },
     ReviewRequested,
     WorkItemChanged { fields: Vec<String> },
+    ClaudeMention { comment_id: String, author: String, excerpt: String, url: String },
+    // comment_id is the mention's; the rest describes the reply.
+    ClaudeAnswered { comment_id: String, author: String, excerpt: String, url: String },
 }
 
 pub struct PrSnapshot {
@@ -89,6 +93,9 @@ pub struct Cached<T> { pub value: T, pub from_cache: bool, pub fetched_at: Times
 - **`TestsFailed` or `CiFailed`**: a failed check whose name matches `test_check_pattern` (default `(?i)test`) is a test failure. Failures on one head SHA are grouped into one event.
 - **`ReviewThread`** fires per unresolved thread not started by you. The event key is the thread id.
 - **`Mention`** comes from notifications with reason `mention` or `team_mention`.
+- **`ClaudeMention`** fires once per comment that you wrote and that says `@claude` as a whole word, in any case (`@claude-bot`, `@claudette` and `x@claude.ai` do not count; code spans and quotes do). It scans conversation comments, review bodies and review thread comments on tracked open PRs. The key is the comment id.
+- **`ClaudeAnswered`** fires once when a later comment by the account in `claude_bot` (default `claude[bot]`) exists. GraphQL drops the `[bot]` suffix, so a bot author gets it back before the match, and a person called `claude` never counts. The app's "Claude Code is working…" placeholder is not an answer; the same comment counts once it is edited into the reply. The key is the mention's comment id.
+- **First sight of a PR**: a mention that is already answered is history and makes no events.
 - **Event keys are stable**, so a restart or a repeat poll never duplicates a task.
 
 ## Auth
@@ -114,6 +121,7 @@ A personal access token per account, stored in the keyring (see `config-and-secr
 - **`diff.rs`** (shared with GitLab): `diff_pr(prev, next, failed_checks, test_pattern)`, `is_merge_ready`, `split_failures`. The first sight of a PR reports only standing conditions.
 - **`poller.rs`**: `spawn(provider, cfg, watch<Tracked>, flume::Sender<PollUpdate>)` returns a `PollerHandle` with `refresh_now()`. It applies jitter, error backoff, doubling under 20% quota, hot-only under 5%, and honours `retry-after`.
 - **`github/`**: one GraphQL batch per 50 PRs, with threads and failed check names. Cold PRs poll every 5 min. Notifications drive @mentions, checked against the latest comment. Discovery finds review requests and untracked PRs of mine (`PrOpened`). `pr_detail` uses one GraphQL query and is cached for instant opens. `act` does mark-ready (GraphQL mutation) and merge (`PUT .../merge`).
+- **`@claude` (U2, 2026-12-17)**: `diff::claude_events` (shared with GitLab) turns the poll's comments into `ClaudeMention` / `ClaudeAnswered`. Config key `integrations.github.*.claude_bot`. Tests: whole-word and case matching, only my mentions, the working placeholder, first sight, and a two-poll fixture run.
 
 **Left**
 

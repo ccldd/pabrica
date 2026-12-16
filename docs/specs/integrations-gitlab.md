@@ -9,6 +9,7 @@ Inside pabrica an MR is a `PrRef` with a GitLab provider id. The board, the orch
 ## Behaviour the user sees
 
 - **MR chips, dynamic tasks and PR review rows** behave exactly as they do for GitHub.
+- **Your own `@claude` notes become Claude mention tasks**, and a later note by the Claude bot turns them **Answered** (green), as on GitHub (decision U2). Other people's `@claude` notes are ignored.
 - **gitlab.com and self-hosted instances** both work. You can configure several.
 - **Opening an MR** shows title, description, pipeline status, approvals and discussion threads in the native pane. `o` opens it in the browser.
 
@@ -37,6 +38,8 @@ Inside pabrica an MR is a `PrRef` with a GitLab provider id. The board, the orch
 | `CiFailed` / `TestsFailed` | failed jobs of the head pipeline, split by `test_check_pattern` on job name |
 | `ReviewThread` | unresolved, resolvable discussions not started by you |
 | `Mention` | to-do with `action_name` `mentioned` or `directly_addressed` |
+| `ClaudeMention` | a non-system note on a tracked open MR, written by you, that says `@claude` as a whole word in any case (thread notes and plain notes alike); key = note id |
+| `ClaudeAnswered` | a later non-system note by the username in `claude_bot` (default `claude`); the Claude Code "working" placeholder does not count; on first sight of an MR, mentions already answered make nothing |
 | `ReviewRequested` | to-do with `action_name` `review_requested` |
 | `PrMergeReady` | approved, pipeline success, `detailed_merge_status == "mergeable"`, not draft |
 
@@ -47,6 +50,7 @@ pub struct GitlabConfig {
     pub id: String,              // "gitlab:gitlab.com"
     pub base_url: String,        // https://gitlab.com
     pub tls_ca_file: Option<PathBuf>,
+    pub claude_bot: String,      // default "claude"
 }
 
 pub struct GitlabProvider { /* CachedClient, GitlabConfig, token */ }
@@ -95,6 +99,7 @@ This provider comes after GitHub. It reuses `provider.rs`, `http.rs` and `poller
 - **`pr_detail`**: description, labels, all head-pipeline jobs, threads with file and line, and plain comments. Cached for instant opens.
 - **`act`**: `MarkReady` uses the GraphQL `mergeRequestSetDraft` mutation, because REST has no draft field. `Merge` calls `PUT .../merge` with `squash` and the last seen head SHA, so GitLab refuses if the branch moved. `Rebase` is refused: GitLab sets fast-forward per project.
 - **`GitlabProvider::parse_url`** turns an MR URL into a `PrRef`, nested groups and sub-paths included.
+- **`@claude` (U2, 2026-12-17)**: all MR notes from the discussions call go through the shared `diff::claude_events`. Config key `integrations.gitlab.*.claude_bot`. Test: a two-poll fixture run where only my mention fires, then the bot's reply answers it.
 
 **Left**
 

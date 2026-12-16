@@ -9,9 +9,9 @@ The board is the main page. It shows every open row as a lane and every task as 
 **Layout**
 
 - **Rows** run top to bottom in priority order. Drag a row, or press `Alt+Up` / `Alt+Down`, to change its rank.
-- **Columns**: Waiting, In progress, Closed. There is no Blocked column: a blocked task sits in In progress as a red card, and blocked cards sort first there.
+- **Columns**: Waiting, In progress, Closed. There is no Blocked column: a blocked task sits in In progress as a red card, and blocked cards sort first there. An **Answered** Claude mention (U2) sits there too as a green card (the theme's success colour), sorted right after the red ones. A Claude mention still in progress shows "Claude app" where the assignee goes, because the Claude GitHub app does the work.
 - **Row header** shows: kind icon, title, phase stepper, PR chip (draft / open / approved / merged, check status), work item chip, hold toggle, and avatars of agents working on it.
-- **Cards** show: task title, kind, assignee avatar, a spinner while a session runs, context size as a thin bar, and the block reason when blocked.
+- **Cards** show: task title, kind, assignee avatar, a spinner while a session runs, context size as a thin bar, and the block reason when blocked, and "Claude answered" when answered.
 - **Closed column** collapses to a count per row. Click to expand.
 - **Backlog**: rows with nothing started carry a "proposed" stepper and sit in rank order with the rest. A row on hold is dimmed.
 
@@ -21,6 +21,7 @@ The board is the main page. It shows every open row as a lane and every task as 
 |---|---|
 | Assigned to me | have an open task assigned to me |
 | Blocked | have a Blocked task |
+| Claude answered | have a Claude mention that Claude answered |
 | Has PR | link to a PR |
 | Draft PR | link to a draft PR |
 | Has Claude session | have a live or resumable session |
@@ -34,7 +35,7 @@ The board is the main page. It shows every open row as a lane and every task as 
 - **New task** (`t`) on the selected row: title, assignee (any agent or me).
 - **Split** on a feature row: queues a Split task for the architect, which creates child rows.
 - **Open** (`Enter`) a card or row: the detail pane slides in on the right.
-- **Close task** (`c`), **reassign** (`a`), **hold row** (`h`), **reopen**.
+- **Close task** (`c`) (also how you clear an Answered card once you have read it), **reassign** (`a`), **hold row** (`h`), **reopen**.
 - Arrow keys or `h j k l` move the selection between cards and rows.
 
 **Detail pane**
@@ -44,6 +45,8 @@ The board is the main page. It shows every open row as a lane and every task as 
 - **PR tab** is native: title, body as markdown, checks, review state, comment threads, and "Open in browser" (`o`). The work item tab is the same idea for ADO.
 - **Human review task**: "Approve and mark ready" closes it and marks the PR ready for review. "Send back" reopens Develop with your note.
 - **Merge task**: "Merge" merges the PR. "Not yet" snoozes the task.
+- **Claude mention task**: the Mention section shows my `@claude` comment. Once answered, a green "Claude's answer" box shows the reply's author, excerpt and link, and "Open in browser" (`o`) opens the reply instead of the mention.
+- **Sidebar**: the Board entry shows the red blocked count and, next to it, a green Answered count.
 
 Opening any detail records a history entry.
 
@@ -63,7 +66,7 @@ pub enum Command {
 }
 
 pub struct BoardFilter {
-    pub assigned_to_me: bool, pub blocked: bool, pub has_pr: bool, pub draft_pr: bool,
+    pub assigned_to_me: bool, pub blocked: bool, pub answered: bool, pub has_pr: bool, pub draft_pr: bool,
     pub has_session: bool, pub reviewing: bool,
     pub kinds: Vec<RowKind>, pub text: Option<String>, pub include_closed: bool,
 }
@@ -106,12 +109,14 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 **Done**
 
 - **Board**: lanes in rank order, three columns (Waiting, In progress, Closed; blocked cards are red and first in In progress), cells and cards. Row header has kind, phase stepper, PR chip (state and checks), work item chip, open row dependencies, hold toggle and agent badges. Cards show kind, assignee badge ("Me", "D"), a spinner while a session runs, the context bar, open task dependencies and the block reason. Closed collapses to a count per row; click or `x` expands it.
-- **Filters**: toolbar chips for assigned to me, blocked on me, has PR, draft PR, has session and reviewing (keys `1` to `6`, `0` clears), plus a text filter. Filtering runs in the engine through `board.get`.
+- **Filters**: toolbar chips for assigned to me, blocked on me, has PR, draft PR, has session and reviewing (keys `1` to `6`, `0` clears), Claude answered (key `7`), plus a text filter. Filtering runs in the engine through `board.get`.
 - **Keys** (context `Board`): arrows or `hjkl` move, `Enter` opens, `Esc` closes the pane, `n` new row, `t` new task, `c` close, `Shift+C` reopen, `s` start my task, `a` reassign (cycles the roster), `Shift+H` hold, `Shift+S` split, `Alt+Up/Down` (or `Alt+K/J`) move the row, `Alt+Shift+Up/Down` reorder a task in its row, `o` open in browser, `r` refresh the PR, `[` `]` switch detail tabs, `Shift+R` reply, `y` allow, `Shift+N` deny.
 - **Mouse**: drag a row header onto another row to rank it; drag a card onto a card in the same row to swap their order.
 - **Quick add**: `bug: title` picks the kind; a pasted PR or ADO URL becomes a PR review or work item row; `@developer title` assigns a new task.
 - **Detail pane**: task tabs Overview (block reason, reply box, Approve and mark ready, Send back, Merge, Start, Close, Reopen), Session (session state, context, transcript, Allow / Deny on a pending permission request, reply box) and Terminal (placeholder). Row tabs Overview, Tasks, Artifacts, Decisions, PR and Work item. PR and work item panes show the snapshot at once, then `pr.get` / `workitem.get` from cache and fresh. Opening records history. The pane follows the selection and refetches on `Event::Changed`.
 - **Tests**: filters (each chip and AND), keyboard movement, closed expansion, row move targets (and that `row.move` reorders the fake engine), task swaps, quick-add parsing, reassign cycling, transcript lines and pending permission.
+
+- **Claude mentions (U2, 2026-12-17)**: `Column::of` puts Answered in In progress; `Column::tasks` sorts blocked, then answered, then by order; `theme::status_slot` maps Answered to the kit's success green. The toolbar count line and the sidebar badge show Answered. Tests: column mapping and sort order on the sample board, keyboard movement through the green card, and the colour slot.
 
 **Left**
 

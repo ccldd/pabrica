@@ -7,7 +7,7 @@
 ## Behaviour the user sees
 
 - **Rows** are the horizontal lanes on the board. Each is one unit of work.
-- **Tasks** are the cards. Each sits in one of four columns and has one assignee.
+- **Tasks** are the cards. Each has a status and at most one assignee. The board shows three columns (U1): Blocked (red) and Answered (green) cards sit in In progress.
 - **Agents** appear as people: "Architect", "Developer 1", "me".
 - **Links** let any item point at a PR, a work item, a todo or another row.
 
@@ -38,7 +38,7 @@ pub struct Task {
     pub kind: TaskKind,
     pub title: String,
     pub body_md: String,
-    pub status: TaskStatus,       // Waiting | InProgress | Blocked | Closed
+    pub status: TaskStatus,       // Waiting | InProgress | Blocked | Answered | Closed
     pub block: Option<BlockReason>,
     pub resolution: Option<Resolution>, // Done | Cancelled | Superseded
     pub assignee: Option<AgentId>,
@@ -46,14 +46,17 @@ pub struct Task {
     pub origin: TaskOrigin,       // Pipeline | Event { key } | Manual | Agent
     pub session: Option<SessionId>,
     pub order: i64,
+    pub answer: Option<ClaudeAnswer>, // the Claude bot's reply, on a Claude mention
 }
+
+pub struct ClaudeAnswer { pub author: String, pub excerpt: String, pub url: String, pub at: Timestamp }
 
 pub enum TaskKind {
     Research, Plan, Develop, Review, Test, HumanReview,   // feature pipeline
     Investigate, Fix,                                     // bug pipeline
     Split, PrSummary, CodeReview,
     AddressComment, FixCi, FixTests, ResolveConflict, UpdateBranch,
-    Mention, Merge, CleanupReady, CleanupMerged,
+    Mention, Merge, ClaudeMention, CleanupReady, CleanupMerged,
     Manual,
 }
 
@@ -115,6 +118,9 @@ pub fn tasks_for_event(row: &Row, tasks: &[Task], ev: &IntegrationEvent, me: &Id
 /// Allowed status changes. Rejects e.g. Closed -> InProgress without a reopen.
 pub fn transition(task: &Task, to: TaskStatus, why: TransitionCause) -> Result<Task, RuleError>;
 
+/// For a ClaudeAnswered event: the open Claude mention task it answers, and the answer.
+pub fn claude_answer_for(row: &RowId, tasks: &[Task], ev: &IntegrationEvent) -> Option<(TaskId, ClaudeAnswer)>;
+
 /// True when the row should close: PR merged (or no PR) and no open tasks.
 pub fn row_should_close(row: &Row, tasks: &[Task], pr: Option<&PrSnapshot>) -> bool;
 
@@ -124,6 +130,8 @@ pub fn writes_worktree(kind: TaskKind) -> bool;
 ```
 
 A task is **Blocked** in exactly two cases: its session is waiting on the human, or it is assigned to me, ready, and its kind is `HumanReview`, `Merge` or `Mention`. `Manual` tasks assigned to me stay in Waiting until I start them, so a personal row is not a wall of red.
+
+A **Claude mention** task (decision U2) comes from my own `@claude` comment on a tracked PR or MR, one task per comment id (origin key `<pr>:claude_mention:<comment id>`). Someone else's `@claude` makes nothing. Nobody is assigned and `TaskKind::runs_remotely` is true, so `settle` moves it straight to In progress and no local agent ever starts it: the Claude app does the work. When the Claude bot replies, `TransitionCause::Answered` moves it to **Answered**, stores the reply in `answer` and assigns it to me. Answered is open, so the row stays open, and only I close it. A closed or already answered mention ignores further answers.
 
 Phase mapping: `Research`/`Investigate` show as research, `Plan` as plan, `Develop`/`Fix` as development, `Review` as review, `Test` as test, `HumanReview` as human review. A row with nothing started is proposed. A closed row is complete.
 
@@ -160,5 +168,7 @@ Phase mapping: `Research`/`Investigate` show as research, `Plan` as plan, `Devel
 - Time uses `chrono` rather than `time`, and the time zone in `parse_quick_add` is a `FixedOffset`.
 - `Theme` lives in core because the protocol carries it. `pabrica-config` re-exports it.
 - `Reply::Config` carries JSON, because pabrica-config owns the config schema.
+
+- **U2 (2026-12-17), additive**: `TaskStatus::Answered`, `TaskKind::ClaudeMention` with `runs_remotely()`, `Task.answer` and `ClaudeAnswer`, `EventKind::ClaudeMention` / `ClaudeAnswered` with `claude_mention_key`, `TransitionCause::Answered`, `claude_answer_for`, `BoardFilter.answered`, `BoardCounts.answered` and `NotificationKind::ClaudeAnswered`. The sample board has one Answered card.
 
 **Left for later**: nothing in core. Other streams can ask S0 for new types or commands.

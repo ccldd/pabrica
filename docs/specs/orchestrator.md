@@ -11,6 +11,7 @@ The orchestrator is the engine. It owns the command loop, decides which agent wo
 - **Never more than `max_parallel_agents` sessions run at once.**
 - **Two agents never edit the same checkout.** Each row has its own worktree and branch.
 - **A task that needs you turns red** and the agent's slot is freed for other work.
+- **Your own `@claude` comment shows as a Claude mention card In progress** while the Claude GitHub app works on it. No local agent starts for it. When Claude replies, the card turns green (Answered), becomes yours, and a "Claude answered" notification links to the reply. You close it (`c`) once you have read it.
 - **After a restart**, interrupted sessions resume where they stopped.
 - **Pause / resume** the whole queue from the sidebar or with `orchestrator.pause`.
 
@@ -30,9 +31,9 @@ pub enum SessionPlan { Fresh, Resume(SessionId) }
 pub fn plan(input: &SchedInput) -> Vec<Assignment>;
 ```
 
-1. **Ready tasks**: status Waiting, all `depends_on` closed, row open and not on hold, row dependencies closed, assignee is not me.
+1. **Ready tasks**: status Waiting, all `depends_on` closed, row open and not on hold, row dependencies closed, assignee is not me. Claude mention tasks are never ready: their role is Human and nobody is assigned until Claude answers.
 2. **Order**: (a) rows with a started task before untouched rows, (b) row rank, (c) repair kinds first: `ResolveConflict`, `UpdateBranch`, `FixCi`, `FixTests`, `AddressComment`, cleanup, then pipeline kinds, (d) oldest first.
-3. **Focus rule**: skip a task in an untouched row while the count of rows in flight is at `max_active_rows`. A row is in flight when it has a task In progress or Blocked on an agent question.
+3. **Focus rule**: skip a task in an untouched row while the count of rows in flight is at `max_active_rows`. A row is in flight when it has a task In progress or Blocked on an agent question. Claude mention tasks never count: the Claude app works on them, not a local slot, so neither In progress nor Answered ones make a row started or in flight.
 4. **Row write lock**: skip a task where `writes_worktree(kind)` is true and another writing task in the row is In progress.
 5. **Capacity**: stop when running sessions plus new assignments reach `max_parallel_agents`.
 6. **Agent match**: the task's assignee if set and idle; otherwise the first idle enabled agent with `role_for(kind)`; otherwise an idle `Dynamic` agent.
@@ -66,6 +67,7 @@ The engine receives `IntegrationEvent`s from the poller, finds the row by `PrRef
 - **Creates a PR review row** for a new review request when `auto_track_review_requests` is on.
 - **Closes rows** when `core::row_should_close` is true. Open tasks on a merged PR review row are cancelled.
 - **Supersedes** stale repair tasks, for example a Fix CI task when a newer commit goes green.
+- **Claude mentions** (U2): `ClaudeMention` creates the task through `tasks_for_event` (only for my own comments), and `core::settle` moves it straight to In progress. `ClaudeAnswered` finds the open mention task by its key (`core::claude_answer_for`), moves it to Answered with `TransitionCause::Answered` (which stores the reply and assigns it to me) and raises a `ClaudeAnswered` notification with "Open in browser". Leaving Answered (closing it) resolves that notification. A late answer to a closed mention does nothing.
 
 ## Session outcomes
 
@@ -107,7 +109,7 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 
 ## Status
 
-**Engine done (S8)** in `crates/pabrica-orchestrator`. 50 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
+**Engine done (S8)** in `crates/pabrica-orchestrator`. 52 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
 
 - **Loop:** `Engine::spawn(EngineDeps)` owns a sync `State`; every message runs reminders, `plan`, `begin`, launch, then persists through `EngineStore` (`SqliteEngineStore` over S1, or `MemoryStore`).
 - **Scheduler:** ready tasks, started rows first, focus rule, WIP limit, row write lock, role matching, repair-first, resume of the develop session for repairs.
@@ -123,5 +125,6 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **Models:** every assignment takes `pick_model(agent, kind, ModelTable(agents.models))`: fixed agents keep their model, dynamic ones use config, then the built-in table.
 - **Context:** a `ContextMonitor` per task session. When a turn ends and the task waits for me, at `compact_at` the engine sends `/compact`; at `fresh_at` it asks for a Handoff artifact, then ends the session at the next turn end. My answer (kept if it arrives mid-handoff) then starts a fresh session, whose prompt carries the row artifacts.
 - **Chat:** `chat.*` runs in `chat.rs` (see `chat.md`). Chats are saved in kv (`chat:<id>` plus `chats.index`) and take no agent slot.
+- **Claude mentions (U2, 2026-12-17):** my `@claude` comment becomes a session-less In progress task that takes no row slot; the bot's answer moves it to Answered, assigns it to me and notifies; closing it resolves the notification. GitHub and GitLab accounts pass their `claude_bot` to the provider. Tests: the engine run (mine vs someone else's, answer, notification, close) and the scheduler slot rule.
 
 **Left:** A token saved in Settings takes effect after a restart (providers are built at start-up). S3's `poller::spawn` is not used yet (built-in poll loop).
