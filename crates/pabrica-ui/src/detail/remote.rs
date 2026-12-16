@@ -1,12 +1,15 @@
 //! Native pull request and work item panes (GPUI has no web view, see D14).
 
-use gpui::{AnyElement, Context, Div, Hsla, IntoElement, ParentElement, Styled, div};
+use gpui::{
+    AnyElement, Context, Div, Hsla, InteractiveElement, IntoElement, ParentElement,
+    StatefulInteractiveElement, Styled, div,
+};
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
-use pabrica_core::{CheckRollup, Comment, PrRef, PrSnapshot, RemoteState};
+use pabrica_core::{CheckRollup, Comment, EntityRef, PrRef, PrSnapshot, RemoteState, WorkItemLink};
 
-use super::DetailPane;
 use super::views::{chip, markdown, muted, section};
+use super::{DetailPane, DetailTarget};
 
 /// A browser URL for a PR when no snapshot carries one. Only github.com has a fixed shape.
 pub fn pr_web_url(pr: &PrRef) -> Option<String> {
@@ -237,6 +240,20 @@ pub(super) fn wi_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl I
     let Some(d) = &pane.wi else {
         return body;
     };
+    if let Some(area) = &d.area {
+        body = body.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("Area: {area}")),
+        );
+    }
+    if !d.links.is_empty() {
+        body = body.child(section("Links", cx));
+        for (i, l) in d.links.iter().enumerate() {
+            body = body.child(link_line(i, l, cx));
+        }
+    }
     body = body
         .child(section("Description", cx))
         .child(markdown("wi-desc", &d.description_md, cx))
@@ -252,10 +269,71 @@ pub(super) fn wi_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl I
     body
 }
 
+/// Where a work item link goes: a PR or work item opens in this pane, anything else in the browser.
+pub fn link_target(l: &WorkItemLink) -> Option<DetailTarget> {
+    match &l.target {
+        Some(EntityRef::Pr(pr)) => Some(DetailTarget::Pr(pr.clone())),
+        Some(EntityRef::WorkItem(wi)) => Some(DetailTarget::WorkItem(wi.clone())),
+        _ => None,
+    }
+}
+
+fn link_line(i: usize, l: &WorkItemLink, cx: &mut Context<DetailPane>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let target = link_target(l);
+    let url = l.url.clone();
+    let shown = match &target {
+        Some(DetailTarget::Pr(pr)) => format!("{}#{}", pr.repo, pr.number),
+        Some(DetailTarget::WorkItem(wi)) => format!("AB#{}", wi.id),
+        _ => l.url.clone(),
+    };
+    h_flex()
+        .id(("wi-link", i))
+        .gap_2()
+        .p_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .hover(|s| s.bg(theme.secondary))
+        .child(chip(l.name.clone(), theme.muted_foreground))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_sm()
+                .text_color(theme.link)
+                .child(shown),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| match &target {
+            Some(t) => this.open(t.clone(), cx),
+            None => cx.open_url(&url),
+        }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use pabrica_core::fixtures::sample;
+
+    #[test]
+    fn pr_and_work_item_links_open_in_the_pane() {
+        let link = |target| WorkItemLink {
+            name: "Hyperlink".into(),
+            url: "https://x".into(),
+            target,
+        };
+        let pr = sample::pr(42);
+        assert_eq!(
+            link_target(&link(Some(EntityRef::Pr(pr.clone())))),
+            Some(DetailTarget::Pr(pr))
+        );
+        let wi = sample::work_item(7);
+        assert_eq!(
+            link_target(&link(Some(EntityRef::WorkItem(wi.clone())))),
+            Some(DetailTarget::WorkItem(wi))
+        );
+        assert_eq!(link_target(&link(None)), None);
+    }
 
     #[test]
     fn github_prs_get_a_browser_url() {

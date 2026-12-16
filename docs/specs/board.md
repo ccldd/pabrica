@@ -128,6 +128,8 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **"Not yet" and Ctrl+T (2026-12-17):** a Merge task's "Not yet" button opens a menu (in 1 hour, at 14:00, tomorrow 09:00, Monday 09:00; `detail::snooze::Snooze`) and sends the new core command `task.snooze { id, until }`. `Ctrl+T` on the board opens the selection's detail and a plain shell (`TerminalTarget::Shell`) in the row's folder: in the task Terminal tab, or the row's new eighth tab, Terminal. "Close shell" ends it.
 
+- **Work item area and links (2026-12-17):** the work item pane shows the area path and a Links list. A PR or work item link opens in the same pane; any other link opens in the browser (`remote::link_target`).
+
 **Left**
 
 - **Layout with chat open (done):** the board keeps at least 480 px. The detail pane narrows from 520 to 360 px first. A side panel (chat or notifications) docks only while the board and a detail pane still fit at their minimum widths; otherwise it overlays the detail pane from the right. The window cannot shrink below 1100 x 600.
