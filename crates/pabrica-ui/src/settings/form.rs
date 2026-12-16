@@ -866,6 +866,7 @@ mod tests {
             path: ".".into(),
             default_branch: Some("main".into()),
             isolation: Default::default(),
+            allowed_tools: Vec::new(),
         });
         c.integrations.github.push(GithubAccount {
             id: "github:github.com".into(),

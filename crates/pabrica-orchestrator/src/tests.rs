@@ -370,6 +370,7 @@ fn config() -> Config {
         path: "/repo".into(),
         default_branch: Some("main".into()),
         isolation: Default::default(),
+        allowed_tools: Vec::new(),
     });
     c
 }
@@ -2461,4 +2462,21 @@ async fn a_recorded_turn_shows_in_the_usage_summary_under_its_operation() {
     let develop = s.by_operation.iter().find(|g| g.key == "develop").unwrap();
     assert!((develop.totals.cost_usd - 0.1295206).abs() < 1e-9);
     assert_eq!(s.by_row[0].label, "Export");
+}
+
+#[tokio::test]
+async fn configured_allowed_tools_reach_task_sessions() {
+    let mut cfg = config();
+    cfg.agents.allowed_tools = vec!["Bash(git commit *)".into()];
+    cfg.repos[0].allowed_tools = vec!["Bash(npm test *)".into(), "Bash(git commit *)".into()];
+    let h = H::with(Arc::new(MemoryStore::new()), LiveDriver::default(), cfg);
+    h.feature("r").await;
+    h.sessions(1).await;
+    let tools = h.driver.spec(0).allowed_tools;
+    assert!(tools.contains(&"Bash(pabrica api task.complete *)".to_owned()));
+    let extra: Vec<_> = tools
+        .iter()
+        .filter(|t| !t.contains("pabrica api"))
+        .collect();
+    assert_eq!(extra, ["Bash(git commit *)", "Bash(npm test *)"]);
 }

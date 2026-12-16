@@ -31,6 +31,9 @@ orchestrator:
 #   chat_model: the model for Ask Claude.
 #   claude_path: the `claude` executable; leave out to use PATH.
 #   models: model per task kind for dynamic agents, e.g. `develop: opus`.
+#   allowed_tools: Claude Code permission rules your task sessions run without asking
+#     (`--allowedTools`), e.g. ["Bash(git status)", "Bash(git commit *)"].
+#     Never given to sessions reviewing someone else's code. Repos can add their own.
 agents:
   roster:
     - name: Architect
@@ -55,12 +58,14 @@ agents:
   permission_mode: acceptEdits
   chat_model: opus
   models: {}
+  allowed_tools: []
 
 # Local repositories agents may work in.
 #   - id: pabrica
 #     path: C:/Dev/pabrica
 #     default_branch: main
 #     isolation: worktree   # worktree | clone | in_place
+#     allowed_tools: ["Bash(npm test *)", "Bash(npm run build *)"]   # your test and build
 repos: []
 
 # Accounts. Each id is also the name of its token in the keystore.

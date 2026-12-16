@@ -41,6 +41,25 @@ impl Config {
         self.repos.iter().find(|r| &r.id == id)
     }
 
+    /// `agents.allowed_tools`, then the repo's own list, without repeats or blanks.
+    pub fn allowed_tools(&self, repo: Option<&RepoId>) -> Vec<String> {
+        let own = repo
+            .and_then(|r| self.repo(r))
+            .map(|r| r.allowed_tools.iter());
+        let mut out: Vec<String> = Vec::new();
+        for t in self
+            .agents
+            .allowed_tools
+            .iter()
+            .chain(own.into_iter().flatten())
+        {
+            if !t.trim().is_empty() && !out.contains(t) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
     /// Checks the rules a parse cannot: limits, uniqueness, paths. Empty means valid.
     pub fn validate(&self) -> Vec<ConfigProblem> {
         let mut out = Vec::new();
@@ -259,6 +278,8 @@ pub struct AgentsConfig {
     pub claude_path: Option<PathBuf>,
     /// Model per task kind for dynamic agents; kinds not listed use the built-in table.
     pub models: BTreeMap<TaskKind, String>,
+    /// Permission rules (`--allowedTools`) for task sessions on my own code.
+    pub allowed_tools: Vec<String>,
 }
 
 impl Default for AgentsConfig {
@@ -281,6 +302,7 @@ impl Default for AgentsConfig {
             chat_model: "opus".into(),
             claude_path: None,
             models: BTreeMap::new(),
+            allowed_tools: Vec::new(),
         }
     }
 }
@@ -334,6 +356,9 @@ pub struct RepoConfig {
     pub default_branch: Option<String>,
     #[serde(default)]
     pub isolation: Isolation,
+    /// Extra `--allowedTools` rules for this repo, added to `agents.allowed_tools`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub allowed_tools: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -530,6 +555,26 @@ mod tests {
     }
 
     #[test]
+    fn allowed_tools_join_global_then_repo_without_repeats() {
+        let mut c = Config::default();
+        assert!(c.allowed_tools(None).is_empty());
+        c.agents.allowed_tools = vec!["Bash(git status)".into(), " ".into()];
+        c.repos.push(RepoConfig {
+            id: "app".into(),
+            path: ".".into(),
+            default_branch: None,
+            isolation: Isolation::Worktree,
+            allowed_tools: vec!["Bash(npm test *)".into(), "Bash(git status)".into()],
+        });
+        let app = RepoId::from("app");
+        assert_eq!(
+            c.allowed_tools(Some(&app)),
+            ["Bash(git status)", "Bash(npm test *)"]
+        );
+        assert_eq!(c.allowed_tools(None), ["Bash(git status)"]);
+    }
+
+    #[test]
     fn model_table_falls_back_to_core_defaults() {
         let mut a = AgentsConfig::default();
         assert_eq!(a.model_for(TaskKind::Plan), "fable");
@@ -562,6 +607,7 @@ mod tests {
             path: "/definitely/not/here".into(),
             default_branch: None,
             isolation: Isolation::Worktree,
+            allowed_tools: Vec::new(),
         });
         let gh = GithubAccount {
             id: "github:github.com".into(),

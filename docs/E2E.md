@@ -69,7 +69,7 @@ Each fix has a regression test.
 
 ## Still rough
 
-- **Permission prompts dominate.** With `acceptEdits`, every `npm test`, `git commit` and `node -e` asked me. That was 15 prompts for two tiny rows. A config list of allowed tools per repo (for example `Bash(npm test *)` or `Bash(git commit *)`) passed as `--allowedTools` would fix most of them. Config was being edited by another stream, so this was not added.
+- **Permission prompts dominate. Fixed:** `agents.allowed_tools` and `repos[].allowed_tools` now go to trusted task sessions as `--allowedTools` (test: `configured_allowed_tools_reach_task_sessions`). Both lists are empty by default, so add your test and build commands.
 - **One agent per role serialises rows.** Research and Investigate both need the Architect. Fix and Develop both need the Developer. A session blocked on me holds its agent, so the second row waited although a slot was free. Add a Dynamic agent, or allow two of a role.
 - **Nothing pushes without an integration.** The feature row closed with its commit only on a local branch. The safety check kept the folder, which is correct, but nothing asks to push first.
 - **Send-back does not rerun later phases.** Reopening Fix left Review and Test closed.

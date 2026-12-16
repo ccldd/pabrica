@@ -724,7 +724,11 @@ impl Core {
                 system_append: pabrica_agents::system_rules(&l.task),
                 permission_mode: permission_mode(&cfg.agents.permission_mode),
                 untrusted,
-                allowed_tools: pabrica_agents::task_agent_tools(),
+                allowed_tools: [
+                    pabrica_agents::task_agent_tools(),
+                    cfg.allowed_tools(l.row.repo.as_ref()),
+                ]
+                .concat(),
                 env: vec![
                     ("PABRICA_TASK_ID".into(), l.task.id.0.clone()),
                     ("PABRICA_ROW_ID".into(), l.row.id.0.clone()),

@@ -365,6 +365,7 @@ mod tests {
             path: repo_path.clone(),
             default_branch: Some("main".into()),
             isolation: Isolation::Worktree,
+            allowed_tools: Vec::new(),
         };
         let ws = GitWorkspaces::new(&dir.path().join("data"));
         let (a, b) = (row("First"), row("Second"));
@@ -415,6 +416,7 @@ mod tests {
             path: repo_path.clone(),
             default_branch: Some("main".into()),
             isolation: Isolation::InPlace,
+            allowed_tools: Vec::new(),
         };
         let ws = GitWorkspaces::new(&dir.path().join("data"));
         let (a, b) = (row("First"), row("Second"));
@@ -455,6 +457,7 @@ mod tests {
             path: repo_path.clone(),
             default_branch: Some("main".into()),
             isolation: Isolation::Worktree,
+            allowed_tools: Vec::new(),
         };
         let ws = GitWorkspaces::new(&dir.path().join("data"));
         let a = row("Keep me");

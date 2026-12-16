@@ -39,8 +39,10 @@ agents:
     - { name: Tester,    role: tester,    model: opus }
   context: { compact_at: 0.60, fresh_at: 0.85 }
   permission_mode: acceptEdits
+  allowed_tools: ["Bash(git status)", "Bash(git commit *)"]   # task sessions run these without asking
 repos:
-  - { id: pabrica, path: C:/Dev/pabrica, default_branch: main, isolation: worktree }
+  - { id: pabrica, path: C:/Dev/pabrica, default_branch: main, isolation: worktree,
+      allowed_tools: ["Bash(cargo test *)", "Bash(cargo build *)"] }   # added to agents.allowed_tools
 integrations:
   github:
     - { id: "github:github.com", host: github.com, user: octo-me, auto_track_review_requests: true,
@@ -112,3 +114,5 @@ pub struct SecretKey(pub String);   // the integration id, e.g. "github:github.c
 - **Secrets**: `system_secret_store()` (keyring, service `pabrica`, with the `PABRICA_SECRET_<ID>` fallback), `MemorySecretStore` for tests. The real keystore test is `#[ignore]`.
 
 **Left:** dotted `set` cannot address map keys that contain dots (use `patch`). Comments inside a section are not kept after a rewrite; section comments come back from the template.
+
+- **Allowed tools (2026-12-17):** `agents.allowed_tools` (all repos) and `repos[].allowed_tools` (one repo) are Claude Code permission rules, such as `Bash(npm test *)`. `Config::allowed_tools(repo)` joins them, global first, without repeats or blanks. The engine passes them as `--allowedTools` to task sessions on my own code, after the reporting rules. Sessions on untrusted rows (PR reviews, PRs by others) never get them. Both lists are empty by default: which test and build commands run unasked is your call.

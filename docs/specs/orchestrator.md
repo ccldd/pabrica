@@ -138,4 +138,4 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **E2E (2026-12-17):** real opus run, see `docs/E2E.md`. Task agents run `pabrica api` reporting calls without asking, including the heredoc form (`heredoc_api_call`). Completing a task sends `Finish`, not `Stop`. Debug builds with `PABRICA_E2E_SOCKET_AS_UI` let the socket answer window-only prompts.
 - **pr.refresh** calls `Provider::refresh_pr` and feeds its events in like a poll, then fetches fresh detail. GitLab issue rows get a short title (`Issue group/project#N`).
 
-**Left:** a per-repo allowed-tools list in config (see `docs/E2E.md`, still rough).
+- **Allowed tools (2026-12-17):** trusted task sessions get `--allowedTools` for the reporting methods plus `Config::allowed_tools(row.repo)` (`agents.allowed_tools`, then the repo's list). Untrusted sessions get none. Test: `configured_allowed_tools_reach_task_sessions`.
