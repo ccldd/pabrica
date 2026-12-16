@@ -387,10 +387,11 @@ impl State {
         now: Timestamp,
     ) -> Result<(), EngineError> {
         let i = self.task_index(id)?;
-        let was_blocked = self.tasks[i].status == TaskStatus::Blocked;
+        let from = self.tasks[i].status;
         self.tasks[i] = transition(&self.tasks[i], to, why)?;
         self.save_task(i);
-        if was_blocked && to != TaskStatus::Blocked {
+        // Leaving a status that waited on me clears its toasts.
+        if matches!(from, TaskStatus::Blocked | TaskStatus::Answered) && to != from {
             self.resolve_notifications(&EntityRef::Task(id.clone()), now);
         }
         if to == TaskStatus::Closed {

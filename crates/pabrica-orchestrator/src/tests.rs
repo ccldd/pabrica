@@ -701,6 +701,85 @@ async fn repeat_ci_failures_make_one_task() {
     .await;
 }
 
+fn claude_mention(id: &str, author: &str) -> EventKind {
+    EventKind::ClaudeMention {
+        comment_id: id.into(),
+        author: author.into(),
+        excerpt: "@claude why is this slow?".into(),
+        url: format!("https://github.com/o/r/pull/7#issuecomment-{id}"),
+    }
+}
+
+#[tokio::test]
+async fn my_claude_mention_runs_on_github_then_turns_answered_for_me() {
+    let h = H::new();
+    let row = h.feature("mention").await;
+    h.call(Command::RowUpdate {
+        id: row,
+        patch: RowPatch {
+            pr: Some(Some(pr_ref())),
+            ..Default::default()
+        },
+    })
+    .await;
+    let mentions = || async {
+        h.tasks()
+            .await
+            .into_iter()
+            .filter(|t| t.kind == TaskKind::ClaudeMention)
+            .collect::<Vec<_>>()
+    };
+    // Resent until the poller has told the engine who I am; the key dedupes the repeats.
+    h.until(|| async {
+        h.integrate(claude_mention("1", "sam"));
+        h.integrate(claude_mention("2", "ccldd"));
+        !mentions().await.is_empty()
+    })
+    .await;
+    let found = mentions().await;
+    assert_eq!(found.len(), 1, "only my own @claude makes a task");
+    let id = found[0].id.clone();
+    assert_eq!(found[0].status, TaskStatus::InProgress);
+    assert_eq!(found[0].assignee, None);
+    assert_eq!(found[0].session, None, "no local agent runs it");
+
+    h.integrate(EventKind::ClaudeAnswered {
+        comment_id: "2".into(),
+        author: "claude[bot]".into(),
+        excerpt: "It sorts on every poll.".into(),
+        url: "https://github.com/o/r/pull/7#issuecomment-3".into(),
+    });
+    h.status_is(&id, TaskStatus::Answered).await;
+    let t = h.task(&id).await;
+    assert_eq!(t.assignee, Some(AgentId::me()));
+    assert_eq!(
+        t.answer.map(|a| a.excerpt),
+        Some("It sorts on every poll.".into())
+    );
+    let note = h
+        .notifications()
+        .await
+        .into_iter()
+        .find(|n| n.kind == NotificationKind::ClaudeAnswered)
+        .expect("a Claude answered notification");
+    assert_eq!(note.target, Some(EntityRef::Task(id.clone())));
+
+    h.call(Command::TaskClose {
+        id: id.clone(),
+        resolution: Resolution::Done,
+        note: None,
+    })
+    .await;
+    h.status_is(&id, TaskStatus::Closed).await;
+    let note = h
+        .notifications()
+        .await
+        .into_iter()
+        .find(|n| n.kind == NotificationKind::ClaudeAnswered)
+        .unwrap();
+    assert!(note.resolved_at.is_some(), "closing it clears the toast");
+}
+
 #[tokio::test]
 async fn merge_waits_for_confirm_then_cleanup_closes_the_row() {
     let h = H::new();

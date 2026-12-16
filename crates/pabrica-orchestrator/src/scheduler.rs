@@ -56,8 +56,9 @@ pub fn in_flight_rows(tasks: &[Task]) -> HashSet<RowId> {
     tasks
         .iter()
         .filter(|t| {
-            t.status == TaskStatus::InProgress
-                || (t.status == TaskStatus::Blocked && !t.is_assigned_to_me())
+            !t.kind.runs_remotely()
+                && (t.status == TaskStatus::InProgress
+                    || (t.status == TaskStatus::Blocked && !t.is_assigned_to_me()))
         })
         .map(|t| t.row_id.clone())
         .collect()
@@ -87,7 +88,7 @@ pub fn plan(input: &SchedInput) -> Vec<Assignment> {
     let started: HashSet<&RowId> = input
         .tasks
         .iter()
-        .filter(|t| t.status != TaskStatus::Waiting)
+        .filter(|t| t.status != TaskStatus::Waiting && !t.kind.runs_remotely())
         .map(|t| &t.row_id)
         .collect();
 
@@ -306,6 +307,7 @@ mod tests {
                 order: n,
                 url: None,
                 created_at: t0() + Duration::seconds(n),
+                answer: None,
             });
         }
 
@@ -406,6 +408,21 @@ mod tests {
         w.agents
             .push(agent("reviewer2", AgentRole::Reviewer, "fable"));
         assert_eq!(w.started(), ["a_1", "b_0"]);
+    }
+
+    #[test]
+    fn a_claude_mention_takes_no_row_slot_and_never_starts() {
+        let mut w = World::new();
+        w.limits.max_active_rows = 1;
+        w.row("a", 1, &[ClaudeMention]);
+        w.row("b", 2, &[Review]);
+        // Waiting: no local agent fits it.
+        assert_eq!(w.started(), ["b_0"]);
+        // In progress on GitHub: row a is not in flight here, so b still starts.
+        w.status("a_0", TaskStatus::InProgress);
+        assert_eq!(w.started(), ["b_0"]);
+        w.status("a_0", TaskStatus::Answered);
+        assert_eq!(w.started(), ["b_0"]);
     }
 
     #[test]

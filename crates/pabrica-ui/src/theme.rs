@@ -45,14 +45,33 @@ pub fn apply_theme(theme: &Theme, cx: &mut App) {
     cx.set_global(PabricaColors::from(theme));
 }
 
-/// The colour of a task status. Blocked is the red for "needs you".
+/// Which theme colour paints a task status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusSlot {
+    /// One of the pabrica theme's `status` colours.
+    Status(TaskStatus),
+    /// The UI kit's success green: Answered has no colour of its own in theme files.
+    Success,
+}
+
+pub fn status_slot(status: TaskStatus) -> StatusSlot {
+    match status {
+        TaskStatus::Answered => StatusSlot::Success,
+        s => StatusSlot::Status(s),
+    }
+}
+
+/// The colour of a task status. Blocked is the red for "needs you"; Answered is green.
 pub fn status_color(status: TaskStatus, cx: &App) -> Hsla {
+    let StatusSlot::Status(status) = status_slot(status) else {
+        return cx.theme().success;
+    };
     if let Some(p) = cx.try_global::<PabricaColors>() {
         let c = match status {
             TaskStatus::Waiting => &p.status.waiting,
             TaskStatus::InProgress => &p.status.in_progress,
             TaskStatus::Blocked => &p.status.blocked,
-            TaskStatus::Closed => &p.status.closed,
+            TaskStatus::Closed | TaskStatus::Answered => &p.status.closed,
         };
         if let Some(h) = hsla(c) {
             return h;
@@ -63,7 +82,7 @@ pub fn status_color(status: TaskStatus, cx: &App) -> Hsla {
         TaskStatus::Waiting => t.muted_foreground,
         TaskStatus::InProgress => t.info,
         TaskStatus::Blocked => t.danger,
-        TaskStatus::Closed => t.success,
+        TaskStatus::Closed | TaskStatus::Answered => t.success,
     }
 }
 
@@ -476,6 +495,19 @@ mod tests {
 
     fn parsed(theme: &Theme) -> ThemeConfig {
         serde_json::from_value(kit_config(theme, |_| true)).expect("kit config parses")
+    }
+
+    #[test]
+    fn answered_is_the_success_green_and_blocked_keeps_its_red() {
+        assert_eq!(status_slot(TaskStatus::Answered), StatusSlot::Success);
+        assert_eq!(
+            status_slot(TaskStatus::Blocked),
+            StatusSlot::Status(TaskStatus::Blocked)
+        );
+        assert_eq!(
+            status_slot(TaskStatus::InProgress),
+            StatusSlot::Status(TaskStatus::InProgress)
+        );
     }
 
     #[test]

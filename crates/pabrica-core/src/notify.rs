@@ -43,6 +43,8 @@ pub enum NotificationKind {
     IntegrationProblem,
     WorkItemChanged,
     RowClosed,
+    /// Claude replied to an `@claude` comment on one of my rows.
+    ClaudeAnswered,
     Custom,
 }
 

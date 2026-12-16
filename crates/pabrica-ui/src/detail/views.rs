@@ -254,9 +254,38 @@ fn task_overview(
 
     body = body.child(task_actions(pane, reply, cx));
 
+    let mention = task.kind == TaskKind::ClaudeMention;
     body = body
-        .child(section("Description", cx))
+        .child(section(if mention { "Mention" } else { "Description" }, cx))
         .child(markdown("task-body", &task.body_md, cx));
+    if let Some(a) = &task.answer {
+        let green = status_color(TaskStatus::Answered, cx);
+        let url = a.url.clone();
+        body = body.child(section("Claude's answer", cx)).child(
+            v_flex()
+                .p_2()
+                .gap_1()
+                .rounded_md()
+                .border_1()
+                .border_color(green)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(green)
+                        .child(format!("{} answered", a.author)),
+                )
+                .child(div().text_sm().child(a.excerpt.clone()))
+                .child(
+                    div()
+                        .id("task-answer-url")
+                        .text_sm()
+                        .text_color(theme.link)
+                        .cursor_pointer()
+                        .child(url.clone())
+                        .on_click(move |_, _, cx| cx.open_url(&url)),
+                ),
+        );
+    }
     if let Some(url) = &task.url {
         let url = url.clone();
         body = body.child(section("Source", cx)).child(

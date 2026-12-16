@@ -109,6 +109,9 @@ pub struct Task {
     #[serde(default)]
     pub url: Option<String>,
     pub created_at: Timestamp,
+    /// The Claude bot's reply to a Claude mention task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answer: Option<ClaudeAnswer>,
 }
 
 impl Task {
@@ -121,7 +124,7 @@ impl Task {
     }
 }
 
-/// The four board columns.
+/// A task's status. The board shows Blocked and Answered in the In progress column.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
@@ -130,13 +133,16 @@ pub enum TaskStatus {
     /// Needs the human. Shown red.
     Blocked,
     Closed,
+    /// Claude answered a mention and it waits for me to read it. Shown green.
+    Answered,
 }
 
 impl TaskStatus {
-    pub const ALL: [TaskStatus; 4] = [
+    pub const ALL: [TaskStatus; 5] = [
         TaskStatus::Waiting,
         TaskStatus::InProgress,
         TaskStatus::Blocked,
+        TaskStatus::Answered,
         TaskStatus::Closed,
     ];
 
@@ -145,9 +151,19 @@ impl TaskStatus {
             TaskStatus::Waiting => "Waiting",
             TaskStatus::InProgress => "In progress",
             TaskStatus::Blocked => "Blocked",
+            TaskStatus::Answered => "Answered",
             TaskStatus::Closed => "Closed",
         }
     }
+}
+
+/// The Claude bot's reply to an `@claude` comment.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaudeAnswer {
+    pub author: String,
+    pub excerpt: String,
+    pub url: String,
+    pub at: Timestamp,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -176,6 +192,8 @@ pub enum TaskKind {
     // Human kinds
     Mention,
     Merge,
+    /// An `@claude` comment. The Claude GitHub app works on it, not a local agent.
+    ClaudeMention,
     // Cleanup
     CleanupReady,
     CleanupMerged,
@@ -203,10 +221,16 @@ impl TaskKind {
             TaskKind::UpdateBranch => "Update branch",
             TaskKind::Mention => "Mention",
             TaskKind::Merge => "Merge",
+            TaskKind::ClaudeMention => "Claude mention",
             TaskKind::CleanupReady => "Ready-for-review cleanup",
             TaskKind::CleanupMerged => "Post-merge cleanup",
             TaskKind::Manual => "Task",
         }
+    }
+
+    /// Worked on outside pabrica, so no local agent ever starts it.
+    pub fn runs_remotely(self) -> bool {
+        self == TaskKind::ClaudeMention
     }
 
     /// Repair kinds jump the queue ahead of new pipeline phases.

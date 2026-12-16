@@ -98,6 +98,7 @@ impl Builder {
             order,
             url: None,
             created_at: self.now - Duration::hours(48) + Duration::minutes(n),
+            answer: None,
         });
         id
     }
@@ -307,6 +308,30 @@ pub fn state(now: Timestamp) -> FakeState {
         b.pipe("row_backlog", k, Waiting, None);
     }
     b.pipe("row_backlog", HumanReview, Waiting, Some("me"));
+
+    // Added last so earlier task ids stay put: Claude answered my @claude on the feature PR.
+    let ask_url = "https://github.com/example/doors/pull/42#issuecomment-21";
+    let ask = b.add(
+        "row_feature",
+        ClaudeMention,
+        "@claude from ccldd: @claude why does the schedule list flicker?",
+        Answered,
+        Some("me"),
+        TaskOrigin::Event {
+            key: "github:github.com/example/doors#42:claude_mention:IC_21".into(),
+        },
+    );
+    {
+        let t = b.get(&ask);
+        t.url = Some(ask_url.into());
+        t.body_md = "@claude why does the schedule list flicker?".into();
+        t.answer = Some(ClaudeAnswer {
+            author: "claude[bot]".into(),
+            excerpt: "The list re-sorts on every poll. Sorting by id keeps it stable.".into(),
+            url: "https://github.com/example/doors/pull/42#issuecomment-22".into(),
+            at: now,
+        });
+    }
 
     let sessions = vec![
         session(

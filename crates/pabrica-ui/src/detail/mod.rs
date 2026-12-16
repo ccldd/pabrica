@@ -371,10 +371,12 @@ impl DetailPane {
     pub fn url(&self) -> Option<String> {
         match &self.target {
             DetailTarget::Task(_) => self.task.as_ref().and_then(|t| {
-                t.view
-                    .task
-                    .url
-                    .clone()
+                let task = &t.view.task;
+                // An answered mention opens Claude's reply.
+                task.answer
+                    .as_ref()
+                    .map(|a| a.url.clone())
+                    .or_else(|| task.url.clone())
                     .or_else(|| t.row.pr.as_ref().and_then(remote::pr_web_url))
             }),
             DetailTarget::Row(_) if self.tab == ROW_TAB_WI => {

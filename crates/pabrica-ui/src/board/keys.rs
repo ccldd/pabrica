@@ -38,6 +38,7 @@ gpui::actions!(
         FilterDraftPr,
         FilterHasSession,
         FilterReviewing,
+        FilterClaudeAnswered,
         ClearFilters,
         CancelForm,
     ]
@@ -95,6 +96,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("4", FilterDraftPr, b),
         KeyBinding::new("5", FilterHasSession, b),
         KeyBinding::new("6", FilterReviewing, b),
+        KeyBinding::new("7", FilterClaudeAnswered, b),
         KeyBinding::new("0", ClearFilters, b),
         KeyBinding::new("escape", CancelForm, Some(FORM_CONTEXT)),
     ]);

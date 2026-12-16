@@ -100,6 +100,7 @@ pub fn build_tasks(
             order: base + i,
             url: n.url,
             created_at: now,
+            answer: None,
         });
     }
     out
@@ -132,18 +133,29 @@ pub fn needs_me(task: &Task, all: &[Task]) -> Option<BlockReason> {
     }
 }
 
-/// Moves every waiting task that now needs me to Blocked. Returns the ids it changed.
+/// Moves every waiting task that now needs me to Blocked, and every ready task that runs
+/// remotely (a Claude mention) to In progress. Returns the ids it changed.
 pub fn settle(tasks: &mut [Task]) -> Vec<TaskId> {
-    let promote: Vec<(usize, BlockReason)> = tasks
+    let promote: Vec<(usize, Option<BlockReason>)> = tasks
         .iter()
         .enumerate()
-        .filter_map(|(i, t)| needs_me(t, tasks).map(|r| (i, r)))
+        .filter_map(|(i, t)| {
+            if let Some(r) = needs_me(t, tasks) {
+                return Some((i, Some(r)));
+            }
+            let remote =
+                t.status == TaskStatus::Waiting && t.kind.runs_remotely() && deps_closed(t, tasks);
+            remote.then_some((i, None))
+        })
         .collect();
     promote
         .into_iter()
         .map(|(i, reason)| {
-            tasks[i].status = TaskStatus::Blocked;
-            tasks[i].block = Some(reason);
+            tasks[i].status = match reason {
+                Some(_) => TaskStatus::Blocked,
+                None => TaskStatus::InProgress,
+            };
+            tasks[i].block = reason;
             tasks[i].id.clone()
         })
         .collect()
@@ -159,7 +171,7 @@ pub fn phase_of(kind: TaskKind) -> Phase {
         Test => Phase::Test,
         HumanReview | Merge => Phase::HumanReview,
         Develop | Fix | AddressComment | FixCi | FixTests | ResolveConflict | UpdateBranch
-        | Mention | CleanupReady | CleanupMerged | Manual => Phase::Development,
+        | Mention | ClaudeMention | CleanupReady | CleanupMerged | Manual => Phase::Development,
     }
 }
 
@@ -204,6 +216,8 @@ pub enum TransitionCause {
     Close { resolution: Resolution },
     /// Closed to Waiting.
     Reopen,
+    /// An open Claude mention to Answered: Claude replied, and it is mine to read.
+    Answered { answer: ClaudeAnswer },
 }
 
 impl TransitionCause {
@@ -213,6 +227,7 @@ impl TransitionCause {
             TransitionCause::Block { .. } => TaskStatus::Blocked,
             TransitionCause::Requeue | TransitionCause::Reopen => TaskStatus::Waiting,
             TransitionCause::Close { .. } => TaskStatus::Closed,
+            TransitionCause::Answered { .. } => TaskStatus::Answered,
         }
     }
 }
@@ -243,6 +258,9 @@ pub fn transition(task: &Task, to: TaskStatus, why: TransitionCause) -> Result<T
         TransitionCause::Requeue => matches!(from, InProgress | Blocked),
         TransitionCause::Close { .. } => from != Closed,
         TransitionCause::Reopen => from == Closed,
+        TransitionCause::Answered { .. } => {
+            task.kind == TaskKind::ClaudeMention && !matches!(from, Closed | Answered)
+        }
     };
     if !allowed {
         return Err(RuleError::IllegalTransition { from, to });
@@ -261,6 +279,10 @@ pub fn transition(task: &Task, to: TaskStatus, why: TransitionCause) -> Result<T
         TransitionCause::Block { reason } => t.block = Some(reason),
         TransitionCause::Close { resolution } => t.resolution = Some(resolution),
         TransitionCause::Reopen => t.resolution = None,
+        TransitionCause::Answered { answer } => {
+            t.answer = Some(answer);
+            t.assignee = Some(AgentId::me());
+        }
         TransitionCause::Resume | TransitionCause::Requeue => {}
     }
     Ok(t)
@@ -291,7 +313,8 @@ fn short(s: &str) -> String {
 /// Dynamic tasks for an event, skipping any whose origin key already exists.
 ///
 /// Only rows that own their PR (feature, bug) get repair, merge and cleanup tasks.
-/// Every row kind gets mention tasks. Nothing by `me` creates a task.
+/// Every row kind gets mention and Claude mention tasks. Nothing by `me` creates a task,
+/// except my own `@claude` comment, and only mine does.
 pub fn tasks_for_event(
     row: &Row,
     tasks: &[Task],
@@ -370,6 +393,18 @@ pub fn tasks_for_event(
             excerpt.clone(),
             Some(url.clone()),
         )),
+        // Only my own @claude comments: Claude works for me, not for everyone.
+        EventKind::ClaudeMention {
+            author,
+            excerpt,
+            url,
+            ..
+        } if me.is(author) => Some((
+            TaskKind::ClaudeMention,
+            format!("@claude from {author}: {}", short(excerpt)),
+            excerpt.clone(),
+            Some(url.clone()),
+        )),
         _ => None,
     };
     let Some((kind, title, body_md, url)) = plan else {
@@ -383,7 +418,8 @@ pub fn tasks_for_event(
         kind,
         title,
         body_md,
-        assignee: (role_for(kind) == AgentRole::Human).then(AgentId::me),
+        // A Claude mention is nobody's until Claude answers it.
+        assignee: (role_for(kind) == AgentRole::Human && !kind.runs_remotely()).then(AgentId::me),
         depends_on: Vec::new(),
         after_previous: false,
         origin: TaskOrigin::Event {
@@ -391,6 +427,37 @@ pub fn tasks_for_event(
         },
         url,
     }]
+}
+
+/// For a `ClaudeAnswered` event: the row's open Claude mention task it answers, and the answer.
+pub fn claude_answer_for(
+    row: &RowId,
+    tasks: &[Task],
+    ev: &IntegrationEvent,
+) -> Option<(TaskId, ClaudeAnswer)> {
+    let EventKind::ClaudeAnswered {
+        comment_id,
+        author,
+        excerpt,
+        url,
+    } = &ev.kind
+    else {
+        return None;
+    };
+    let key = claude_mention_key(&ev.target, comment_id);
+    let task = tasks.iter().find(|t| {
+        &t.row_id == row
+            && t.kind == TaskKind::ClaudeMention
+            && !matches!(t.status, TaskStatus::Closed | TaskStatus::Answered)
+            && matches!(&t.origin, TaskOrigin::Event { key: k } if k == &key)
+    })?;
+    let answer = ClaudeAnswer {
+        author: author.clone(),
+        excerpt: excerpt.clone(),
+        url: url.clone(),
+        at: ev.at,
+    };
+    Some((task.id.clone(), answer))
 }
 
 /// True when the row should close.
@@ -425,7 +492,7 @@ pub fn role_for(kind: TaskKind) -> AgentRole {
         | CleanupMerged => AgentRole::Developer,
         Review | CodeReview | PrSummary => AgentRole::Reviewer,
         Test | FixTests => AgentRole::Tester,
-        HumanReview | Mention | Merge => AgentRole::Human,
+        HumanReview | Mention | Merge | ClaudeMention => AgentRole::Human,
         Manual => AgentRole::Dynamic,
     }
 }
@@ -1028,6 +1095,127 @@ mod tests {
             url: "u".into(),
         });
         assert_eq!(tasks_for_event(&r, &t, &m, &me()).len(), 1);
+    }
+
+    fn claude_mention(id: &str, author: &str) -> IntegrationEvent {
+        ev(EventKind::ClaudeMention {
+            comment_id: id.into(),
+            author: author.into(),
+            excerpt: "@claude please fix the flaky test".into(),
+            url: format!("https://x/c/{id}"),
+        })
+    }
+
+    fn claude_answered(id: &str) -> IntegrationEvent {
+        ev(EventKind::ClaudeAnswered {
+            comment_id: id.into(),
+            author: "claude[bot]".into(),
+            excerpt: "Fixed in abc123".into(),
+            url: format!("https://x/c/{id}-reply"),
+        })
+    }
+
+    #[test]
+    fn claude_mentions_start_in_progress_with_nobody_assigned() {
+        for kind in RowKind::ALL {
+            let r = row(kind);
+            let mut t = start(&r);
+            // My own @claude counts too.
+            let made = apply(&r, &mut t, &claude_mention("C1", "ccldd"));
+            assert_eq!(made.len(), 1, "{kind:?}");
+            let m = t.iter().find(|x| x.id == made[0].id).unwrap();
+            assert_eq!(m.kind, TaskKind::ClaudeMention);
+            assert_eq!(m.status, TaskStatus::InProgress);
+            assert_eq!(m.assignee, None);
+            assert_eq!(m.url.as_deref(), Some("https://x/c/C1"));
+            assert!(m.title.starts_with("@claude from ccldd: "));
+        }
+    }
+
+    #[test]
+    fn only_my_own_claude_mentions_make_tasks() {
+        let r = row(RowKind::Feature);
+        let mut t = start(&r);
+        assert_eq!(apply(&r, &mut t, &claude_mention("C1", "CCLDD")).len(), 1);
+        // Someone else's @claude on the same PR is not mine to track.
+        assert!(apply(&r, &mut t, &claude_mention("C2", "sam")).is_empty());
+        // So its answer finds nothing to move.
+        assert_eq!(claude_answer_for(&r.id, &t, &claude_answered("C2")), None);
+    }
+
+    #[test]
+    fn one_claude_mention_task_per_comment() {
+        let r = row(RowKind::Feature);
+        let mut t = start(&r);
+        assert_eq!(apply(&r, &mut t, &claude_mention("C1", "ccldd")).len(), 1);
+        assert!(apply(&r, &mut t, &claude_mention("C1", "ccldd")).is_empty());
+        assert_eq!(apply(&r, &mut t, &claude_mention("C2", "ccldd")).len(), 1);
+    }
+
+    #[test]
+    fn claude_answer_moves_its_mention_to_answered_and_to_me() {
+        let r = row(RowKind::Feature);
+        let mut t = start(&r);
+        let one = apply(&r, &mut t, &claude_mention("C1", "ccldd"))[0]
+            .id
+            .clone();
+        let two = apply(&r, &mut t, &claude_mention("C2", "ccldd"))[0]
+            .id
+            .clone();
+        assert_eq!(claude_answer_for(&r.id, &t, &claude_answered("C9")), None);
+        let (id, answer) = claude_answer_for(&r.id, &t, &claude_answered("C1")).unwrap();
+        assert_eq!(id, one);
+        assert_eq!(answer.excerpt, "Fixed in abc123");
+        let i = t.iter().position(|x| x.id == id).unwrap();
+        t[i] = transition(
+            &t[i],
+            TaskStatus::Answered,
+            TransitionCause::Answered { answer },
+        )
+        .unwrap();
+        assert_eq!(t[i].status, TaskStatus::Answered);
+        assert_eq!(t[i].assignee, Some(AgentId::me()));
+        assert_eq!(
+            t[i].answer.as_ref().map(|a| a.url.as_str()),
+            Some("https://x/c/C1-reply")
+        );
+        // The other mention is still Claude's.
+        let other = t.iter().find(|x| x.id == two).unwrap();
+        assert_eq!(other.status, TaskStatus::InProgress);
+        // Answered again is a no-op; closing it is my call.
+        assert_eq!(claude_answer_for(&r.id, &t, &claude_answered("C1")), None);
+        close(&mut t, i);
+        assert_eq!(t[i].status, TaskStatus::Closed);
+    }
+
+    #[test]
+    fn only_claude_mentions_can_be_answered() {
+        let r = row(RowKind::Personal);
+        let t = build_tasks(vec![NewTask::manual(r.id.clone(), "a")], &[], now(), ids()).remove(0);
+        let answer = ClaudeAnswer {
+            author: "claude[bot]".into(),
+            excerpt: "x".into(),
+            url: "u".into(),
+            at: now(),
+        };
+        assert!(
+            transition(
+                &t,
+                TaskStatus::Answered,
+                TransitionCause::Answered { answer }
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn a_closed_mention_ignores_a_late_answer() {
+        let r = row(RowKind::Feature);
+        let mut t = start(&r);
+        apply(&r, &mut t, &claude_mention("C1", "ccldd"));
+        let i = t.len() - 1;
+        close(&mut t, i);
+        assert_eq!(claude_answer_for(&r.id, &t, &claude_answered("C1")), None);
     }
 
     #[test]

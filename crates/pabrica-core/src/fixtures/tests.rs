@@ -69,6 +69,15 @@ fn filters_narrow_and_combine() {
         reviewing: true,
         ..Default::default()
     });
+    let answered = board(
+        &h,
+        BoardFilter {
+            answered: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(answered.rows.len(), 1);
+    assert_eq!(answered.counts.answered, 1);
     assert_eq!(blocked, 2);
     assert_eq!(reviewing, 1);
     assert_eq!(mine, all);

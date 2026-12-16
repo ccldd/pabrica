@@ -14,6 +14,8 @@ use crate::todo::Todo;
 pub struct BoardFilter {
     pub assigned_to_me: bool,
     pub blocked: bool,
+    /// Rows with a Claude mention that Claude answered.
+    pub answered: bool,
     pub has_pr: bool,
     pub draft_pr: bool,
     pub has_session: bool,
@@ -33,6 +35,7 @@ impl BoardFilter {
         (self.include_closed || v.row.is_open())
             && (!self.assigned_to_me || open_tasks().any(|t| t.task.is_assigned_to_me()))
             && (!self.blocked || open_tasks().any(|t| t.task.status == TaskStatus::Blocked))
+            && (!self.answered || open_tasks().any(|t| t.task.status == TaskStatus::Answered))
             && (!self.has_pr || v.row.pr.is_some())
             && (!self.draft_pr || v.pr.as_ref().is_some_and(|p| p.draft))
             && (!self.has_session
@@ -66,6 +69,8 @@ pub struct BoardCounts {
     pub in_progress: u32,
     pub blocked: u32,
     pub closed: u32,
+    #[serde(default)]
+    pub answered: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -219,6 +224,7 @@ impl BoardSource<'_> {
                 TaskStatus::InProgress => counts.in_progress += 1,
                 TaskStatus::Blocked => counts.blocked += 1,
                 TaskStatus::Closed => counts.closed += 1,
+                TaskStatus::Answered => counts.answered += 1,
             }
         }
         BoardSnapshot { rows, counts }

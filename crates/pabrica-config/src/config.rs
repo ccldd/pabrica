@@ -393,10 +393,17 @@ pub struct GithubAccount {
     /// A failed check whose name matches this regex is a test failure.
     #[serde(default = "test_check_pattern")]
     pub test_check_pattern: String,
+    /// The Claude app's login. Its reply after an `@claude` comment marks that mention answered.
+    #[serde(default = "github_claude_bot")]
+    pub claude_bot: String,
 }
 
 fn test_check_pattern() -> String {
     "(?i)test".into()
+}
+
+fn github_claude_bot() -> String {
+    "claude[bot]".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -422,6 +429,13 @@ pub struct GitlabAccount {
     pub base_url: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_file: Option<PathBuf>,
+    /// The Claude bot's username. Its reply after an `@claude` comment marks that mention answered.
+    #[serde(default = "gitlab_claude_bot")]
+    pub claude_bot: String,
+}
+
+fn gitlab_claude_bot() -> String {
+    "claude".into()
 }
 
 /// Retention limits for the data folder.
@@ -554,6 +568,7 @@ mod tests {
             auto_track_review_requests: true,
             ignore_bot_comments: false,
             test_check_pattern: test_check_pattern(),
+            claude_bot: github_claude_bot(),
         };
         c.integrations.github = vec![gh.clone(), gh];
         let keys: Vec<_> = c.validate().into_iter().filter_map(|p| p.key).collect();
@@ -567,6 +582,18 @@ mod tests {
         ] {
             assert!(keys.iter().any(|x| x == k), "missing {k} in {keys:?}");
         }
+    }
+
+    #[test]
+    fn claude_bot_logins_default_per_host() {
+        let gh: GithubAccount =
+            serde_json::from_str(r#"{"id": "github:github.com", "host": "github.com"}"#).unwrap();
+        assert_eq!(gh.claude_bot, "claude[bot]");
+        let gl: GitlabAccount = serde_json::from_str(
+            r#"{"id": "gitlab:gitlab.com", "base_url": "https://gitlab.com"}"#,
+        )
+        .unwrap();
+        assert_eq!(gl.claude_bot, "claude");
     }
 
     #[test]

@@ -31,9 +31,12 @@ struct NotificationToast;
 /// The toast style for a notification.
 pub fn toast_type(n: &Notification) -> NotificationType {
     match (n.level, n.kind) {
-        (_, NotificationKind::MergeReady | NotificationKind::RowClosed) => {
-            NotificationType::Success
-        }
+        (
+            _,
+            NotificationKind::MergeReady
+            | NotificationKind::RowClosed
+            | NotificationKind::ClaudeAnswered,
+        ) => NotificationType::Success,
         (Level::Warning, _) => NotificationType::Warning,
         (Level::Action, NotificationKind::AgentFailed) => NotificationType::Error,
         (Level::Action, _) => NotificationType::Warning,

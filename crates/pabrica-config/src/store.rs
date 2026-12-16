@@ -770,7 +770,9 @@ mod tests {
         let mut keys: Vec<_> = problems.iter().filter_map(|p| p.key.clone()).collect();
         keys.sort();
         assert_eq!(keys, ["future_section", "orchestrator.future_knob"]);
-        let knob = problems.iter().find(|p| p.key.as_deref() == Some("orchestrator.future_knob"));
+        let knob = problems
+            .iter()
+            .find(|p| p.key.as_deref() == Some("orchestrator.future_knob"));
         assert_eq!(knob.and_then(|p| p.line), Some(3));
 
         block_on(s.set("orchestrator.max_active_rows", json!(4))).unwrap();

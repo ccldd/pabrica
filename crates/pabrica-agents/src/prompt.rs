@@ -130,6 +130,7 @@ mod tests {
             order: 0,
             url: None,
             created_at: now(),
+            answer: None,
         }
     }
 

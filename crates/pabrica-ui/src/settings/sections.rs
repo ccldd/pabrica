@@ -543,6 +543,14 @@ impl SettingsPage {
                             FieldKind::Text,
                             window,
                             cx,
+                        ))
+                        .child(self.text_row(
+                            &format!("{base}.claude_bot"),
+                            "Claude bot login",
+                            "Its reply after an @claude comment marks the mention answered.",
+                            FieldKind::Text,
+                            window,
+                            cx,
                         ));
                 }
                 Provider::Ado => {
@@ -595,6 +603,14 @@ impl SettingsPage {
                             "CA file",
                             "A private certificate authority, if your server uses one.",
                             FieldKind::Optional,
+                            window,
+                            cx,
+                        ))
+                        .child(self.text_row(
+                            &format!("{base}.claude_bot"),
+                            "Claude bot username",
+                            "Its reply after an @claude comment marks the mention answered.",
+                            FieldKind::Text,
                             window,
                             cx,
                         ));

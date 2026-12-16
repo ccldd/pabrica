@@ -795,6 +795,7 @@ mod tests {
             auto_track_review_requests: true,
             ignore_bot_comments: false,
             test_check_pattern: "test".into(),
+            claude_bot: "claude[bot]".into(),
         });
         let v = serde_json::to_value(&c).unwrap();
         let ctx = screen_context(Section::Agents, &v);

@@ -95,8 +95,12 @@ fn toolbar(
     }
     let counts = this.snapshot.as_ref().map(|s| {
         format!(
-            "{} rows · {} waiting · {} in progress · {} blocked",
-            s.counts.rows, s.counts.waiting, s.counts.in_progress, s.counts.blocked
+            "{} rows · {} waiting · {} in progress · {} blocked · {} answered",
+            s.counts.rows,
+            s.counts.waiting,
+            s.counts.in_progress,
+            s.counts.blocked,
+            s.counts.answered
         )
     });
     v_flex()
@@ -333,6 +337,9 @@ fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
                 }))
                 .on_action(cx.listener(|this, _: &FilterReviewing, _, cx| {
                     this.toggle_chip(Chip::Reviewing, cx)
+                }))
+                .on_action(cx.listener(|this, _: &FilterClaudeAnswered, _, cx| {
+                    this.toggle_chip(Chip::ClaudeAnswered, cx)
                 }))
                 .on_action(
                     cx.listener(|this, _: &ClearFilters, window, cx| {
@@ -596,6 +603,7 @@ fn card(
     let id = t.task.id.clone();
     let selected = is_selected(this, &Sel::Task(id.clone()));
     let blocked = t.task.status == TaskStatus::Blocked;
+    let answered = t.task.status == TaskStatus::Answered;
     let who = t.assignee_name.clone();
     let mut meta = h_flex().gap_1().items_center().child(
         div()
@@ -621,12 +629,13 @@ fn card(
                 .child(div().text_xs().child(name.clone()));
         }
         None => {
-            meta = meta.child(
-                div()
-                    .text_xs()
-                    .text_color(theme.muted_foreground)
-                    .child("Unassigned"),
-            )
+            meta = meta.child(div().text_xs().text_color(theme.muted_foreground).child(
+                if t.task.kind.runs_remotely() {
+                    "Claude app"
+                } else {
+                    "Unassigned"
+                },
+            ))
         }
     }
     let title: SharedString = t.task.title.clone().into();
@@ -642,6 +651,8 @@ fn card(
         .border_color(if selected { theme.primary } else { color })
         .bg(if blocked {
             theme.danger.opacity(0.10)
+        } else if answered {
+            color.opacity(0.10)
         } else {
             theme.secondary
         })
@@ -693,6 +704,9 @@ fn card(
                 .text_color(theme.danger)
                 .child(block.summary()),
         );
+    }
+    if answered {
+        card = card.child(div().text_xs().text_color(color).child("Claude answered"));
     }
     card
 }

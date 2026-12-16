@@ -391,6 +391,7 @@ pub const CONTROLLED: &[&str] = &[
     "integrations.github.*.auto_track_review_requests",
     "integrations.github.*.ignore_bot_comments",
     "integrations.github.*.test_check_pattern",
+    "integrations.github.*.claude_bot",
     "integrations.ado.*.id",
     "integrations.ado.*.base_url",
     "integrations.ado.*.project",
@@ -399,6 +400,7 @@ pub const CONTROLLED: &[&str] = &[
     "integrations.gitlab.*.id",
     "integrations.gitlab.*.base_url",
     "integrations.gitlab.*.tls_ca_file",
+    "integrations.gitlab.*.claude_bot",
     "keymap.**",
     "data.history_retention_days",
     "data.http_cache_days",
@@ -634,6 +636,7 @@ mod tests {
             auto_track_review_requests: true,
             ignore_bot_comments: false,
             test_check_pattern: "test".into(),
+            claude_bot: "claude[bot]".into(),
         });
         c.integrations.ado.push(AdoAccount {
             id: "ado:w".into(),
@@ -646,6 +649,7 @@ mod tests {
             id: "gitlab:x".into(),
             base_url: "https://x".into(),
             tls_ca_file: Some("ca.pem".into()),
+            claude_bot: "claude".into(),
         });
         c.keymap
             .insert("pabrica::ShowBoard".into(), "ctrl-1".into());

@@ -78,6 +78,25 @@ pub enum EventKind {
         rev: u32,
         fields: Vec<String>,
     },
+    /// A comment that says `@claude`, by anyone. The event time is the comment's.
+    ClaudeMention {
+        comment_id: String,
+        author: String,
+        excerpt: String,
+        url: String,
+    },
+    /// The Claude bot replied after the mention `comment_id`. The rest describes the reply.
+    ClaudeAnswered {
+        comment_id: String,
+        author: String,
+        excerpt: String,
+        url: String,
+    },
+}
+
+/// The dedupe key of the `ClaudeMention` event, and so of its task, for one comment.
+pub fn claude_mention_key(target: &EntityRef, comment_id: &str) -> String {
+    format!("{}:claude_mention:{comment_id}", target.key())
 }
 
 impl EventKind {
@@ -101,6 +120,10 @@ impl EventKind {
             EventKind::Mention { url, .. } => format!("mention:{url}"),
             EventKind::ReviewRequested => "review_requested".into(),
             EventKind::WorkItemChanged { rev, .. } => format!("rev:{rev}"),
+            EventKind::ClaudeMention { comment_id, .. } => format!("claude_mention:{comment_id}"),
+            EventKind::ClaudeAnswered { comment_id, .. } => {
+                format!("claude_answered:{comment_id}")
+            }
         }
     }
 }
@@ -396,6 +419,34 @@ mod tests {
             at,
         );
         assert_ne!(a.key, c.key);
+    }
+
+    #[test]
+    fn claude_keys_follow_the_mention_comment() {
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let m = IntegrationEvent::new(
+            pr(),
+            EventKind::ClaudeMention {
+                comment_id: "C1".into(),
+                author: "sam".into(),
+                excerpt: "@claude fix it".into(),
+                url: "u".into(),
+            },
+            at,
+        );
+        assert_eq!(m.key, "github:github.com/o/r#7:claude_mention:C1");
+        assert_eq!(m.key, claude_mention_key(&pr(), "C1"));
+        let a = IntegrationEvent::new(
+            pr(),
+            EventKind::ClaudeAnswered {
+                comment_id: "C1".into(),
+                author: "claude[bot]".into(),
+                excerpt: "Done".into(),
+                url: "v".into(),
+            },
+            at,
+        );
+        assert_eq!(a.key, "github:github.com/o/r#7:claude_answered:C1");
     }
 
     #[test]

@@ -98,6 +98,18 @@ impl State {
         // Add follow-ups first: closing the merge task may otherwise close the row before cleanup exists.
         let new = tasks_for_event(&row, &self.tasks, ev, &me);
         self.add_tasks(new, now);
+        if let Some((id, answer)) = claude_answer_for(row_id, &self.tasks, ev)
+            && self
+                .move_task(
+                    &id,
+                    TaskStatus::Answered,
+                    TransitionCause::Answered { answer },
+                    now,
+                )
+                .is_ok()
+        {
+            self.notify_answered(&id, now);
+        }
         match &ev.kind {
             EventKind::PrMerged => self.close_kind(row_id, TaskKind::Merge, Resolution::Done, now),
             EventKind::CiPassed { .. } => {

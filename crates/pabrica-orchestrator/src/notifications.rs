@@ -108,6 +108,39 @@ impl State {
         }
     }
 
+    /// Claude answered one of my `@claude` comments: say so, with a link to the reply.
+    pub(crate) fn notify_answered(&mut self, id: &TaskId, now: Timestamp) {
+        let Ok(i) = self.task_index(id) else {
+            return;
+        };
+        let t = self.tasks[i].clone();
+        let Some(answer) = &t.answer else {
+            return;
+        };
+        let title = self
+            .row(&t.row_id)
+            .map_or_else(|_| t.title.clone(), |r| r.title.clone());
+        let target = EntityRef::Task(t.id.clone());
+        let actions = vec![
+            open_action(target.clone()),
+            NotificationAction {
+                label: "Open in browser".into(),
+                command: Command::AppNavigate {
+                    route: Route::Entity(EntityRef::Url(answer.url.clone())),
+                },
+            },
+        ];
+        self.notify(
+            NotificationKind::ClaudeAnswered,
+            format!("Claude answered: {title}"),
+            answer.excerpt.clone(),
+            Some(target),
+            actions,
+            format!("claude-answered:{}", t.id),
+            now,
+        );
+    }
+
     /// A task just landed in Blocked on me: say so.
     pub(crate) fn notify_needs_me(&mut self, i: usize, now: Timestamp) {
         let t = self.tasks[i].clone();

@@ -48,6 +48,7 @@ pub struct Sidebar {
     focus: FocusHandle,
     recent: Vec<RecentItem>,
     blocked: u32,
+    answered: u32,
     todo_due: u32,
     unread: u32,
     queue: Option<OrchestratorState>,
@@ -92,6 +93,7 @@ impl Sidebar {
             focus: cx.focus_handle(),
             recent: Vec::new(),
             blocked: 0,
+            answered: 0,
             todo_due: 0,
             unread: 0,
             queue: None,
@@ -126,6 +128,7 @@ impl Sidebar {
             let _ = this.update(cx, |s, cx| {
                 if let Ok(Reply::Board(b)) = board {
                     s.blocked = b.counts.blocked;
+                    s.answered = b.counts.answered;
                     s.active = active_agents(&b);
                 }
                 if let Ok(Reply::Recent(r)) = recent {
@@ -328,13 +331,15 @@ impl Render for Sidebar {
         let focused = self.focus.contains_focused(window, cx);
         let collapsed = self.collapsed;
         let theme = cx.theme();
-        let (muted, danger_fg, warning, warning_fg) = (
+        let (muted, danger_fg, warning, warning_fg, success_fg) = (
             theme.muted_foreground,
             theme.danger_foreground,
             theme.warning,
             theme.warning_foreground,
+            theme.success_foreground,
         );
         let blocked_red = status_color(TaskStatus::Blocked, cx);
+        let answered_green = status_color(TaskStatus::Answered, cx);
 
         let mut nav = v_flex().gap_0p5();
         for (i, page) in Page::ALL.into_iter().enumerate() {
@@ -346,6 +351,9 @@ impl Render for Sidebar {
             let mut right = h_flex().gap_2();
             if count.0 > 0 {
                 right = right.child(badge(count.0, count.1, count.2));
+            }
+            if page == Page::Board && self.answered > 0 {
+                right = right.child(badge(self.answered, answered_green, success_fg));
             }
             if let Some(keys) = keys_of(page_action(page).as_ref(), cx) {
                 right = right.child(div().text_xs().text_color(muted).child(keys));

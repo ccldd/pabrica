@@ -40,7 +40,8 @@ pub struct Grid {
     task_row: HashMap<TaskId, usize>,
 }
 
-/// A board column. Blocked tasks have none of their own: they sit in In progress, in red.
+/// A board column. Blocked and Answered tasks have none of their own: they sit in In progress,
+/// in red and in green.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Column {
     Waiting,
@@ -62,7 +63,9 @@ impl Column {
     pub fn of(status: TaskStatus) -> Self {
         match status {
             TaskStatus::Waiting => Column::Waiting,
-            TaskStatus::InProgress | TaskStatus::Blocked => Column::InProgress,
+            TaskStatus::InProgress | TaskStatus::Blocked | TaskStatus::Answered => {
+                Column::InProgress
+            }
             TaskStatus::Closed => Column::Closed,
         }
     }
@@ -71,14 +74,19 @@ impl Column {
         self as usize
     }
 
-    /// The row's cards in this column in board order: blocked first, then by task order.
+    /// The row's cards in this column in board order: blocked first, then answered, then by
+    /// task order.
     pub fn tasks(self, row: &RowView) -> Vec<&TaskView> {
         let mut out: Vec<&TaskView> = row
             .tasks
             .iter()
             .filter(|t| Column::of(t.task.status) == self)
             .collect();
-        out.sort_by_key(|t| t.task.status != TaskStatus::Blocked);
+        out.sort_by_key(|t| match t.task.status {
+            TaskStatus::Blocked => 0,
+            TaskStatus::Answered => 1,
+            _ => 2,
+        });
         out
     }
 }
@@ -286,22 +294,25 @@ pub enum Chip {
     DraftPr,
     HasSession,
     Reviewing,
+    ClaudeAnswered,
 }
 
 impl Chip {
-    pub const ALL: [Chip; 6] = [
+    pub const ALL: [Chip; 7] = [
         Chip::AssignedToMe,
         Chip::BlockedOnMe,
         Chip::HasPr,
         Chip::DraftPr,
         Chip::HasSession,
         Chip::Reviewing,
+        Chip::ClaudeAnswered,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Chip::AssignedToMe => "Assigned to me",
             Chip::BlockedOnMe => "Blocked on me",
+            Chip::ClaudeAnswered => "Claude answered",
             Chip::HasPr => "Has PR",
             Chip::DraftPr => "Draft PR",
             Chip::HasSession => "Has Claude session",
@@ -313,6 +324,7 @@ impl Chip {
         match self {
             Chip::AssignedToMe => &mut f.assigned_to_me,
             Chip::BlockedOnMe => &mut f.blocked,
+            Chip::ClaudeAnswered => &mut f.answered,
             Chip::HasPr => &mut f.has_pr,
             Chip::DraftPr => &mut f.draft_pr,
             Chip::HasSession => &mut f.has_session,
@@ -480,13 +492,16 @@ mod tests {
         // Down within Waiting: Test, then Human review.
         let s = grid.step(Some(&s), Dir::Down).unwrap();
         assert_eq!(s, Sel::Task("task_5".into()));
-        // Right: In progress, keeping the index: blocked Address comment first, then Develop.
+        // Right: In progress, keeping the index: blocked Address comment, answered Claude
+        // mention, then Develop.
         let s = grid.step(Some(&s), Dir::Right).unwrap();
-        assert_eq!(s, Sel::Task("task_3".into()));
+        assert_eq!(s, Sel::Task("task_27".into()));
         assert_eq!(
             grid.step(Some(&s), Dir::Up),
             Some(Sel::Task("task_7".into()))
         );
+        let s = grid.step(Some(&s), Dir::Down).unwrap();
+        assert_eq!(s, Sel::Task("task_3".into()));
         // Right again stays, because Closed is collapsed.
         assert_eq!(grid.step(Some(&s), Dir::Right).unwrap(), s);
         // Down off the bottom of In progress lands in the next row, same column.
@@ -503,8 +518,9 @@ mod tests {
     }
 
     #[test]
-    fn blocked_tasks_sit_first_in_in_progress() {
+    fn blocked_then_answered_tasks_sit_first_in_in_progress() {
         assert_eq!(Column::of(TaskStatus::Blocked), Column::InProgress);
+        assert_eq!(Column::of(TaskStatus::Answered), Column::InProgress);
         assert_eq!(Column::of(TaskStatus::InProgress), Column::InProgress);
         assert_eq!(Column::of(TaskStatus::Waiting), Column::Waiting);
         assert_eq!(Column::of(TaskStatus::Closed), Column::Closed);
@@ -519,7 +535,11 @@ mod tests {
             .iter()
             .map(|t| t.task.id.0.as_str())
             .collect();
-        assert_eq!(ids, ["task_7", "task_3"], "blocked Address comment first");
+        assert_eq!(
+            ids,
+            ["task_7", "task_27", "task_3"],
+            "blocked Address comment, then the answered Claude mention, then Develop"
+        );
     }
 
     #[test]
