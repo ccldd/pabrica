@@ -138,6 +138,8 @@ pub enum FieldKind {
     Pipeline,
     /// Quiet hours as `22:00-07:00`; blank turns them off.
     QuietHours,
+    /// A comma-separated list of strings; blank is an empty list.
+    List,
 }
 
 /// Turns what was typed into the value written at the field's path.
@@ -164,6 +166,12 @@ pub fn parse_field(kind: FieldKind, raw: &str) -> Result<Value, String> {
             Ok(Value::Null)
         }
         FieldKind::Pipeline => parse_pipeline(s),
+        FieldKind::List => Ok(json!(
+            s.split(',')
+                .map(str::trim)
+                .filter(|t| !t.is_empty())
+                .collect::<Vec<_>>()
+        )),
         FieldKind::QuietHours => parse_quiet_hours(s),
         FieldKind::Optional => Ok(json!(s)),
         FieldKind::Url => {
@@ -538,6 +546,7 @@ pub const CONTROLLED: &[&str] = &[
     "agents.chat_model",
     "agents.models.**",
     "agents.claude_path",
+    "agents.allowed_tools",
     "pipelines.**",
     "notifications.**",
     "repos.*.id",
@@ -826,6 +835,14 @@ mod tests {
             default_pipeline_text(pabrica_core::RowKind::Bug),
             "investigate, fix, review, test, human_review"
         );
+    }
+
+    #[test]
+    fn lists_split_on_commas() {
+        let v = parse_field(FieldKind::List, " Bash(cargo test *), ,Read ").unwrap();
+        assert_eq!(v, json!(["Bash(cargo test *)", "Read"]));
+        assert_eq!(list_text(&v).unwrap(), "Bash(cargo test *), Read");
+        assert_eq!(parse_field(FieldKind::List, ""), Ok(json!([])));
     }
 
     #[test]

@@ -124,7 +124,7 @@ impl SettingsPage {
     ) -> gpui::Div {
         let width = match kind {
             FieldKind::Count { .. } | FieldKind::Fraction => 90.0,
-            FieldKind::Url | FieldKind::Optional => 360.0,
+            FieldKind::Url | FieldKind::Optional | FieldKind::List => 360.0,
             _ => 220.0,
         };
         let input = self.text(path, kind, width, window, cx);
@@ -294,6 +294,14 @@ impl SettingsPage {
                 "claude executable",
                 "Leave blank to find it on PATH.",
                 FieldKind::Optional,
+                window,
+                cx,
+            ))
+            .child(self.text_row(
+                "agents.allowed_tools",
+                "Allowed tools",
+                "Permission rules task sessions get on your own repos, comma separated, e.g. Bash(cargo test *). Each repo can add its own in the file.",
+                FieldKind::List,
                 window,
                 cx,
             ));
