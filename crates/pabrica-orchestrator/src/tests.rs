@@ -2680,3 +2680,51 @@ async fn a_report_stores_one_summary_and_a_resend_replaces_it() {
     assert!(titles.contains(&"Summary") && titles.contains(&"Findings"));
     assert!(a.iter().any(|a| a.content_md == "Long findings v2"));
 }
+
+#[tokio::test]
+async fn a_snoozed_merge_task_hides_until_its_time_then_comes_back() {
+    let store = Arc::new(MemoryStore::new());
+    let h = H::with(store.clone(), LiveDriver::default(), config());
+    merge_ready(&h).await;
+    let merge = h
+        .tasks()
+        .await
+        .into_iter()
+        .find(|t| t.kind == TaskKind::Merge)
+        .unwrap();
+    h.status_is(&merge.id, TaskStatus::Blocked).await;
+    let open = |n: &[Notification]| {
+        n.iter()
+            .filter(|n| {
+                n.target == Some(EntityRef::Task(merge.id.clone())) && n.resolved_at.is_none()
+            })
+            .count()
+    };
+    assert_eq!(open(&h.notifications().await), 1);
+
+    let until = t0() + chrono::Duration::hours(1);
+    let r = h
+        .call(Command::TaskSnooze {
+            id: merge.id.clone(),
+            until,
+        })
+        .await;
+    assert_eq!(r, Reply::Ok);
+    assert_eq!(h.task(&merge.id).await.status, TaskStatus::Waiting);
+    assert_eq!(h.board().await.counts.blocked, 0);
+    assert_eq!(open(&h.notifications().await), 0);
+
+    // Survives a restart, and stays hidden while the time has not come.
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let h = H::with(store, LiveDriver::default(), config());
+    h.clock.advance(chrono::Duration::minutes(30));
+    h.call(Command::Version).await;
+    assert_eq!(h.task(&merge.id).await.status, TaskStatus::Waiting);
+
+    h.clock.advance(chrono::Duration::minutes(31));
+    h.call(Command::Version).await;
+    h.status_is(&merge.id, TaskStatus::Blocked).await;
+    assert_eq!(h.board().await.counts.blocked, 1);
+    assert_eq!(open(&h.notifications().await), 1);
+}

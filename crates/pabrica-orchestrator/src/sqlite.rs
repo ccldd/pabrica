@@ -68,6 +68,7 @@ fn load(s: &Store) -> Result<Loaded, StoreError> {
         kv::DND,
         kv::FOREIGN_PRS,
         kv::PENDING_PROMPTS,
+        kv::SNOOZED_TASKS,
     ] {
         if let Some(v) = s.kv_get::<serde_json::Value>(key)? {
             kvs.insert(key.to_owned(), v);

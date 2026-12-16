@@ -83,6 +83,8 @@ pub struct State {
     pub live: HashSet<SessionId>,
     /// Text to send when a requeued task's session resumes.
     pub pending_prompt: HashMap<TaskId, String>,
+    /// Tasks I said "Not yet" to: kept Waiting, off the queue and quiet, until then.
+    pub task_snoozes: HashMap<TaskId, Timestamp>,
     /// The open permission request per session.
     pub pending_permissions: HashMap<SessionId, String>,
     /// The open ask-the-user request per session.
@@ -117,6 +119,7 @@ pub(crate) mod kv {
     pub const DND: &str = "notify.dnd_until";
     pub const FOREIGN_PRS: &str = "prs.foreign";
     pub const PENDING_PROMPTS: &str = "tasks.pending_prompt";
+    pub const SNOOZED_TASKS: &str = "tasks.snoozed";
 }
 
 impl State {
@@ -177,6 +180,11 @@ impl State {
             compacting: HashSet::new(),
             marked_ready: Default::default(),
             in_place: HashSet::new(),
+            task_snoozes: loaded
+                .kv
+                .get(kv::SNOOZED_TASKS)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
             foreign_prs: loaded
                 .kv
                 .get(kv::FOREIGN_PRS)
@@ -551,9 +559,89 @@ impl State {
             let Ok(i) = self.task_index(&id) else {
                 continue;
             };
+            // A snoozed task stays Waiting: not red, not counted, not toasted.
+            if self.task_snoozes.get(&id).is_some_and(|u| *u > now) {
+                self.tasks[i].status = TaskStatus::Waiting;
+                self.tasks[i].block = None;
+                continue;
+            }
             self.save_task(i);
             self.notify_needs_me(i, now);
         }
+    }
+
+    /// "Not yet": takes the task off the queue and out of "blocked on me" until `until`.
+    fn snooze_task(
+        &mut self,
+        id: &TaskId,
+        until: Timestamp,
+        now: Timestamp,
+    ) -> Result<(), EngineError> {
+        let task = self.task(id)?.clone();
+        if !task.is_open() {
+            return Err(EngineError::new(
+                ErrorCode::InvalidParams,
+                "the task is closed",
+            ));
+        }
+        self.task_snoozes.insert(id.clone(), until);
+        self.save_snoozes();
+        if task.status == TaskStatus::Blocked && task.is_assigned_to_me() {
+            self.move_task(id, TaskStatus::Waiting, TransitionCause::Requeue, now)?;
+        }
+        self.board_changed(EntityRef::Row(task.row_id));
+        Ok(())
+    }
+
+    /// Brings snoozed tasks back once their time has passed, with their notification.
+    pub fn wake_tasks(&mut self, now: Timestamp) {
+        let due: Vec<TaskId> = self
+            .task_snoozes
+            .iter()
+            .filter(|(id, until)| **until <= now || self.task(id).map_or(true, |t| !t.is_open()))
+            .map(|(id, _)| id.clone())
+            .collect();
+        if due.is_empty() {
+            return;
+        }
+        for id in &due {
+            self.task_snoozes.remove(id);
+        }
+        self.save_snoozes();
+        self.settle_all(now);
+        for id in due {
+            let Ok(t) = self.task(&id).cloned() else {
+                continue;
+            };
+            if t.status != TaskStatus::Blocked {
+                continue;
+            }
+            let target = EntityRef::Task(id);
+            // Its old notification was resolved by the snooze; show it again.
+            if let Some(n) = self
+                .notifications
+                .iter_mut()
+                .rev()
+                .find(|n| n.target.as_ref() == Some(&target) && n.resolved_at.is_some())
+            {
+                n.resolved_at = None;
+                n.read_at = None;
+                self.out.changes.push(Change::Notification(n.clone()));
+                self.out.events.push(Event::Notified {
+                    notification: Box::new(n.clone()),
+                    delivery: Delivery {
+                        in_app: true,
+                        os_toast: false,
+                    },
+                });
+            }
+            self.board_changed(EntityRef::Row(t.row_id));
+        }
+    }
+
+    fn save_snoozes(&mut self) {
+        let v = serde_json::to_value(&self.task_snoozes).unwrap_or_default();
+        self.kv(kv::SNOOZED_TASKS, v);
     }
 
     pub fn add_tasks(&mut self, new: Vec<NewTask>, now: Timestamp) -> Vec<TaskId> {
@@ -718,6 +806,7 @@ impl State {
             live: &self.live,
         })
         .into_iter()
+        .filter(|a| !self.task_snoozes.contains_key(&a.task))
         .map(|mut a| {
             let agent = self.agents.iter().find(|x| x.id == a.agent);
             if let (Some(agent), Ok(task)) = (agent, self.task(&a.task)) {
@@ -1027,6 +1116,10 @@ impl State {
             }
             TaskReply { id, text } => {
                 self.reply(&id, text, now)?;
+                Reply::Ok
+            }
+            TaskSnooze { id, until } => {
+                self.snooze_task(&id, until, now)?;
                 Reply::Ok
             }
             TaskStart { id } => {

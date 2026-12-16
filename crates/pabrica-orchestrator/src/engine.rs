@@ -756,6 +756,7 @@ impl Core {
     async fn after(&mut self) {
         let now = self.now();
         self.state.fire_reminders(now);
+        self.state.wake_tasks(now);
         self.expire_confirms(now);
         let launches: Vec<Launch> = self
             .state
