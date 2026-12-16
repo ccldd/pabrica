@@ -148,3 +148,20 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Spawned **UI integration (opus)**, owns all of `pabrica-ui`: whole-crate clippy/tests green, Terminal tab wired to S7's view, mermaid dependency + todo routing + badge, keymap overrides + Ctrl+Shift+J, board layout with detail + chat open, screenshots of every page.
 - Running: S8 (engine), UI integration.
 - Next after both: commit Cargo.lock, full workspace build/clippy/test, run the real engine end to end, then a review pass.
+
+## 2026-12-17 04:30 — HANDOVER (user heading off)
+**State:** 14 of 14 planned streams built; two finishing agents told to commit, push and stop: S8 orchestrator + engine (owns `crates/pabrica-orchestrator`, `src/main.rs`) and UI integration (owns `crates/pabrica-ui`). If the session ended before their hand-backs, their last work may be uncommitted on disk: run `git status` first.
+
+**Resume here, in order:**
+1. `git status` / `git log`. Commit any half-finished S8 or ui work only if `cargo build` and `cargo test -p <crate>` pass; otherwise finish it.
+2. Integration pass: `cargo clippy --workspace --all-targets`, `cargo test --workspace --all-features`, launch `target/debug/pabrica.exe` with the **real** engine (not `--fake`), screenshot every page.
+3. Engine wiring still to check: API server start + single instance (S9 notes), store-backed `SnapshotStore`/`WorkItemStore` adapters, terminal commands (S7 notes), `config.*`/`secret.*`/`chat.*` (S13 notes), `attachment.add` (S12), mark-ready idempotent (S11).
+4. Small items: core `EntityRef::Agent` (S1), `WorkItemDetail` area/links (S4), settings controls for `agents.models`/`pipelines`/`notifications`, board virtualisation for 200 rows.
+5. Run the `#[ignore]` real-claude test once on opus.
+6. Review pass (Fable may review plans only; Opus for code review).
+
+**Blocked on the user:**
+- CI: `gh auth refresh -h github.com -s workflow --user ccldd`, then `git mv .github/ci.yml.pending .github/workflows/ci.yml` and push.
+- Check the stray keystroke incident (03:10 entry).
+
+**Rules:** no `gh auth switch` (push with `GH_TOKEN=$(gh auth token --user ccldd) git push`); no synthetic input; Fable for design only, Opus for everything else, never Sonnet or Haiku.
