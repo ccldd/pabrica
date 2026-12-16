@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use crate::persist::{Change, StoredChat};
 
 /// Methods a chat may never run without asking, even with changes allowed.
-const ALWAYS_ASK: [&str; 15] = [
+pub(crate) const ALWAYS_ASK: [&str; 15] = [
     "pr.merge",
     "pr.mark_ready",
     "app.confirm",

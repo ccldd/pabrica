@@ -36,6 +36,15 @@ The implementer must confirm each flag against the installed CLI (`claude --help
 3. Record choices with `pabrica api decision.add`. Read `pabrica api docs` to learn the API.
 4. Stay inside your working folder and branch.
 
+## Someone else's code runs read-only
+
+A row is **untrusted** when it is a PR review row, or when its PR's author is not me. That is how review requests arrive. Its checkout holds code a stranger wrote, including any `.claude/` settings, hooks, `.mcp.json` and `CLAUDE.md`.
+
+- **Read-only flags.** Sessions on untrusted rows never get `acceptEdits` or `bypassPermissions`, whatever `agents.permission_mode` says. They start with `--restricted --safe-mode --strict-mcp-config --tools Read,Grep,Glob,Bash`. That skips the repo's settings, hooks, CLAUDE.md and MCP servers, and leaves no Edit or Write tool. "Take over in terminal" adds the same flags. All of these exist in Claude Code 2.1.348.
+- **Bash is only for `pabrica api`.** Every Bash call comes to pabrica as a permission request. A plain `pabrica api <method> ['<json>']` runs, unless the method is one the chat must always ask about. Anything else is denied with a note. The task is not blocked, and I am not asked.
+- **Review requests start on hold.** With `auto_track_review_requests` on, a review request creates the row with **hold** set. No agent starts until I release the hold.
+- **Authors are remembered.** The engine records PRs written by someone else in the `prs.foreign` key, so a restart keeps them untrusted.
+
 ## Key types
 
 ```rust
@@ -144,3 +153,4 @@ S6 driver done (2026-12-16). In `pabrica-agents`:
 - **U3:** per-turn usage parsing (`TurnResult::model_usage`, `turn_model_usage`, `StreamState::turn_usage`), the usage sink, `CLAUDE_KINDS`, `resolve_model`, and config overrides beating fixed agents in `pick_model`. Tests use both recorded fixtures.
 - **Left:** `real_claude_turn` has not been run.
 - **Left (U3):** the orchestrator must create the sink and record each `TurnUsage`.
+- **Review finding 2 (2026-12-17):** sessions on untrusted rows (PR review rows and PRs by others) run read-only with the flags above; auto-tracked review rows start on hold.

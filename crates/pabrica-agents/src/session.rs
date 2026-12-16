@@ -43,6 +43,7 @@ pub fn resume_spec(
         prompt: prompt.to_owned(),
         system_append,
         permission_mode,
+        untrusted: false,
         env: Vec::new(),
     })
 }

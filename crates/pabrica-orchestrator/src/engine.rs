@@ -631,6 +631,7 @@ impl Core {
         let deps = self.deps.clone();
         let tx = self.tx.clone();
         let lock = self.setup_lock.clone();
+        let untrusted = self.state.untrusted(&l.row);
         tokio::spawn(async move {
             let cfg = deps.config.current();
             let repo = l.row.repo.as_ref().and_then(|r| cfg.repo(r)).cloned();
@@ -658,6 +659,7 @@ impl Core {
                 prompt: l.prompt.clone(),
                 system_append: pabrica_agents::system_rules(&l.task),
                 permission_mode: permission_mode(&cfg.agents.permission_mode),
+                untrusted,
                 env: vec![
                     ("PABRICA_TASK_ID".into(), l.task.id.0.clone()),
                     ("PABRICA_ROW_ID".into(), l.row.id.0.clone()),
@@ -1265,6 +1267,9 @@ impl Core {
                     .as_ref()
                     .map_or_else(|| "claude".to_owned(), |p| p.to_string_lossy().into_owned());
                 let mut spec = PtySpec::claude_resume(claude, &t.claude_id, t.cwd, size);
+                if t.untrusted {
+                    spec.args.extend(pabrica_agents::UNTRUSTED_ARGS.map(String::from));
+                }
                 spec.env = t.env;
                 (spec, Some(id))
             }
@@ -1366,6 +1371,7 @@ impl Core {
                 prompt: l.prompt,
                 system_append: crate::chat::system_prompt(),
                 permission_mode: PermissionMode::Default,
+                untrusted: false,
                 env: vec![("PABRICA_CHAT_ID".into(), l.chat.0.clone())],
             };
             let (chat, epoch) = (l.chat, l.epoch);

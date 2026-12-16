@@ -85,6 +85,7 @@ fn spec(resume: Option<&str>) -> SessionSpec {
         prompt: "Write note.txt".into(),
         system_append: "rules".into(),
         permission_mode: PermissionMode::Default,
+        untrusted: false,
         env: vec![],
     }
 }

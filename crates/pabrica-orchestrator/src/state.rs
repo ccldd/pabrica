@@ -100,6 +100,8 @@ pub struct State {
     pub compacting: HashSet<SessionId>,
     /// PRs already asked to leave draft, so a second request is a no-op.
     pub marked_ready: HashSet<PrRef>,
+    /// PRs written by someone else: their code is untrusted (review finding 2).
+    pub foreign_prs: HashSet<PrRef>,
     pub last_toast: HashMap<RowId, Timestamp>,
     next_seq: u64,
     pub out: Outbox,
@@ -109,6 +111,7 @@ pub(crate) mod kv {
     pub const PAUSED: &str = "orchestrator.paused";
     pub const PINNED: &str = "history.pinned";
     pub const DND: &str = "notify.dnd_until";
+    pub const FOREIGN_PRS: &str = "prs.foreign";
 }
 
 impl State {
@@ -164,6 +167,11 @@ impl State {
             handoffs: HashSet::new(),
             compacting: HashSet::new(),
             marked_ready: Default::default(),
+            foreign_prs: loaded
+                .kv
+                .get(kv::FOREIGN_PRS)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
             last_toast: HashMap::new(),
             // Transcript sequence numbers stay increasing across restarts.
             next_seq: now.timestamp_micros().max(0) as u64,
@@ -372,6 +380,12 @@ impl State {
             Topic::Todo,
             vec![EntityRef::Todo(self.todos[i].id.clone())],
         ));
+    }
+
+    /// Rows whose checkout holds someone else's code: agents there run read-only.
+    pub fn untrusted(&self, row: &Row) -> bool {
+        row.kind == RowKind::PrReview
+            || row.pr.as_ref().is_some_and(|p| self.foreign_prs.contains(p))
     }
 
     pub(crate) fn kv(&mut self, key: &str, v: serde_json::Value) {

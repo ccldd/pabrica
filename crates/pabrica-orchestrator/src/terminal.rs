@@ -26,6 +26,7 @@ pub struct TakeOver {
     pub claude_id: String,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    pub untrusted: bool,
 }
 
 impl State {
@@ -57,16 +58,19 @@ impl State {
         }
         self.save_session(id);
         let mut env = vec![("PABRICA_SESSION_ID".into(), id.to_string())];
+        let mut untrusted = false;
         if let Some(t) = &s.task_id {
             env.push(("PABRICA_TASK_ID".into(), t.to_string()));
             if let Ok(t) = self.task(t) {
                 env.push(("PABRICA_ROW_ID".into(), t.row_id.to_string()));
+                untrusted = self.row(&t.row_id).is_ok_and(|r| self.untrusted(r));
             }
         }
         Ok(TakeOver {
             claude_id,
             cwd: s.cwd,
             env,
+            untrusted,
         })
     }
 

@@ -1151,6 +1151,63 @@ async fn review_requests_become_pr_review_rows_that_close_on_merge() {
 }
 
 #[tokio::test]
+async fn someone_elses_pr_is_reviewed_read_only_after_i_release_it() {
+    let h = H::new();
+    h.provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(pr_ref(), detail(PrState::Open, "feat", ""));
+    h.integrate(EventKind::ReviewRequested);
+    h.until(|| async { h.board().await.rows.len() == 1 }).await;
+    let row = h.board().await.rows.remove(0).row;
+    assert!(row.hold, "an auto-tracked review starts on hold");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(h.driver.count(), 0);
+    h.call(Command::RowUpdate {
+        id: row.id,
+        patch: RowPatch {
+            hold: Some(false),
+            ..Default::default()
+        },
+    })
+    .await;
+    h.sessions(1).await;
+    assert!(h.driver.spec(0).untrusted);
+    let id = h.driver.task_of(0);
+    h.driver.emit(0, bash("r1", "npm install"));
+    h.driver.emit(0, bash("r2", "pabrica api task.get '{}'"));
+    h.driver.emit(0, bash("r3", "pabrica api task.get & calc"));
+    let seen = Mutex::new(Vec::new());
+    h.until(|| async {
+        let mut s = seen.lock().unwrap();
+        s.extend(h.driver.controls(0));
+        s.len() >= 3
+    })
+    .await;
+    let allowed: Vec<(String, bool)> = seen
+        .into_inner()
+        .unwrap()
+        .into_iter()
+        .filter_map(|c| match c {
+            AgentControl::PermissionReply {
+                request_id, allow, ..
+            } => Some((request_id, allow)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        allowed,
+        vec![
+            ("r1".into(), false),
+            ("r2".into(), true),
+            ("r3".into(), false)
+        ]
+    );
+    assert_eq!(h.task(&id).await.status, TaskStatus::InProgress);
+}
+
+#[tokio::test]
 async fn a_pr_on_a_rows_branch_is_linked() {
     let h = H::new();
     h.feature("Branchy").await;

@@ -45,6 +45,8 @@ pub struct SessionSpec {
     pub prompt: String,
     pub system_append: String,
     pub permission_mode: PermissionMode,
+    /// Code from someone else (a PR I review): read-only tools, no repo settings, hooks or MCP.
+    pub untrusted: bool,
     pub env: Vec<(String, String)>,
 }
 
@@ -270,6 +272,16 @@ impl AgentDriver for ClaudeDriver {
     }
 }
 
+/// Flags for a session in someone else's code: no repo `.claude/`, CLAUDE.md, hooks or MCP
+/// servers, and only read tools plus Bash, whose every call comes to pabrica to decide.
+pub const UNTRUSTED_ARGS: [&str; 5] = [
+    "--restricted",
+    "--safe-mode",
+    "--strict-mcp-config",
+    "--tools",
+    "Read,Grep,Glob,Bash",
+];
+
 /// The CLI arguments for a session. The prompt goes over stdin, not argv.
 pub fn claude_args(spec: &SessionSpec) -> Vec<String> {
     let mut a: Vec<String> = [
@@ -289,7 +301,10 @@ pub fn claude_args(spec: &SessionSpec) -> Vec<String> {
     if let Some(id) = &spec.resume {
         a.extend(["--resume".into(), id.clone()]);
     }
-    if let Some(mode) = spec.permission_mode.cli_value() {
+    if spec.untrusted {
+        // Never acceptEdits or bypass here, whatever the config says.
+        a.extend(UNTRUSTED_ARGS.map(String::from));
+    } else if let Some(mode) = spec.permission_mode.cli_value() {
         a.extend(["--permission-mode".into(), mode.into()]);
     }
     if !spec.system_append.is_empty() {
@@ -374,6 +389,7 @@ mod tests {
             prompt: "go".into(),
             system_append: "rules".into(),
             permission_mode: PermissionMode::AcceptEdits,
+            untrusted: false,
             env: vec![],
         }
     }
@@ -389,6 +405,17 @@ mod tests {
         assert!(a.contains("--resume abc"));
         assert!(a.contains("--permission-mode acceptEdits"));
         assert!(a.ends_with("--append-system-prompt rules"));
+    }
+
+    #[test]
+    fn untrusted_sessions_drop_accept_edits_and_repo_settings() {
+        let mut s = spec();
+        s.untrusted = true;
+        s.permission_mode = PermissionMode::BypassPermissions;
+        let a = claude_args(&s).join(" ");
+        assert!(!a.contains("--permission-mode"));
+        assert!(a.contains("--restricted --safe-mode --strict-mcp-config"));
+        assert!(a.contains("--tools Read,Grep,Glob,Bash"));
     }
 
     #[test]

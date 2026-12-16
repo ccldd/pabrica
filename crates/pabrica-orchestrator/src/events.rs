@@ -1,6 +1,6 @@
 //! Integration events to tasks, PR and work item linking, row closing, and session outcomes.
 
-use pabrica_agents::{AgentEvent, COMPACT_COMMAND, ContextAction, ContextMonitor, handoff_request};
+use pabrica_agents::{AgentControl, AgentEvent, COMPACT_COMMAND, ContextAction, ContextMonitor, handoff_request};
 use pabrica_core::*;
 
 use crate::persist::Change;
@@ -233,6 +233,15 @@ impl State {
         }
         self.out.changes.push(Change::Pr(d.snapshot.clone()));
         self.board_changed(EntityRef::Pr(pr.clone()));
+        let me = self.me_on(&pr.provider);
+        if !me.login.is_empty()
+            && !me.login.eq_ignore_ascii_case(&d.author)
+            && self.foreign_prs.insert(pr.clone())
+        {
+            let all: Vec<&PrRef> = self.foreign_prs.iter().collect();
+            let v = serde_json::to_value(all).unwrap_or_default();
+            self.kv(crate::state::kv::FOREIGN_PRS, v);
+        }
 
         let waiting = self.unlinked.remove(&pr).unwrap_or_default();
         if !waiting.is_empty() && !self.rows.iter().any(|r| r.pr.as_ref() == Some(&pr)) {
@@ -291,6 +300,8 @@ impl State {
         if requested && track && !d.snapshot.is_done() {
             let mut new = NewRow::new(RowKind::PrReview, format!("Review: {}", d.snapshot.title));
             new.pr = Some(pr);
+            // Someone else's code: no agent starts until I release the hold.
+            new.hold = true;
             self.create_row(new, now);
         }
     }
@@ -536,6 +547,32 @@ impl State {
                     },
                     now,
                 );
+                let untrusted = task
+                    .as_ref()
+                    .and_then(|t| self.row(&t.row_id).ok())
+                    .is_some_and(|r| self.untrusted(r));
+                if untrusted && self.live.contains(id) {
+                    let allow = untrusted_may_run(&tool, &input);
+                    let note = (!allow).then(|| UNTRUSTED_NOTE.to_owned());
+                    self.transcript(
+                        id,
+                        TranscriptEvent::PermissionReply {
+                            request_id: request_id.clone(),
+                            allow,
+                            note: note.clone(),
+                        },
+                        now,
+                    );
+                    self.out.effects.push(Effect::Control(
+                        id.clone(),
+                        AgentControl::PermissionReply {
+                            request_id,
+                            allow,
+                            note,
+                        },
+                    ));
+                    return;
+                }
                 self.pending_permissions
                     .insert(id.clone(), request_id.clone());
                 self.set_session_state(id, SessionState::WaitingHuman, now);
@@ -650,6 +687,17 @@ impl State {
         }
         self.save_session(id);
     }
+}
+
+const UNTRUSTED_NOTE: &str =
+    "This is a review of someone else's code. You may only read files and run `pabrica api`.";
+
+/// In someone else's code, only a plain `pabrica api` call that never needs me may run.
+fn untrusted_may_run(tool: &str, input: &serde_json::Value) -> bool {
+    let command = input.get("command").and_then(|c| c.as_str()).unwrap_or("");
+    tool == "Bash"
+        && crate::chat::api_call(command)
+            .is_some_and(|(m, _)| !crate::chat::ALWAYS_ASK.contains(&m.as_str()))
 }
 
 fn input_summary(input: &serde_json::Value) -> String {
