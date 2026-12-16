@@ -92,5 +92,5 @@ Done (S7):
 Left:
 
 - **Engine side (S8):** handle the `terminal.*` commands with `spawn_pty`, pause the headless driver first (acceptance criterion 4), hold output until the view's first `terminal.resize`, and kill every PTY on shutdown.
-- **Detail pane (S11):** host the view in the Terminal tab and wire "Take over" and "Hand back".
+- **Detail pane:** done. The task Terminal tab hosts the view (`DetailPane::take_over`, `hand_back`). "Take over in terminal" on the Session tab opens it. Exited and Failed show in the pane footer, ReleaseFocus hands focus back. Switching tabs keeps the terminal; opening another target or "Hand back" drops it.
 - **Not built:** mouse reporting to programs, IME composition, a plain-shell `Ctrl+T` binding. Ctrl+Shift+Esc never reaches the app on Windows, because the OS opens Task Manager.

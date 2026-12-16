@@ -112,7 +112,7 @@ pub enum Route { Board, Todo, History, Settings(Option<SettingsSection>), Entity
 
 ## Status
 
-History page built by S12 (`pabrica-ui/src/history.rs`). The sidebar, `NavStack` and back/forward are S10's. Not yet shown by the shell: S10 wires `HistoryPage` in.
+History page built by S12 (`pabrica-ui/src/history.rs`). The sidebar, `NavStack` and back/forward are S10's. The shell shows it, focuses it when you switch to it, and opens its `OpenEntity` events. The page header no longer repeats the title.
 
 **Done**
 
@@ -122,6 +122,8 @@ History page built by S12 (`pabrica-ui/src/history.rs`). The sidebar, `NavStack`
 - **Paging**: 100 entries per page. More load when the selection reaches the end or on "Load older".
 - **Clear history** and "Clear older than 30 days". The engine keeps pinned items.
 - **Unit tests**: day labels and grouping, filter building, chip toggling.
+
+**Engine side done (S8):** `history.record` folds revisits within 60 s, `history.pin` survives `history.clear`, and retention trims by `data.history_retention_days` at start. Recent pins first.
 
 **Shell side done (S10):** the sidebar has Board, Todo, History and Settings with `Ctrl+1` to `Ctrl+4`, badges, Recent (pinned first, state dots, `p` pins), the agents summary and queue toggle, and a footer with the bell, search and Ask Claude. `Ctrl+B` collapses it, `Ctrl+0` focuses it, arrows and Enter drive it. `NavStack` gives `Alt+Left` and `Alt+Right`. The shell shows `HistoryPage` and opens its `OpenEntity` events. `Ctrl+Tab` is not bound yet.
 

@@ -104,7 +104,7 @@ The engine checks `due_reminders` on a 30 second timer and after any todo change
 
 ## Status
 
-UI side built by S12 (`pabrica-ui/src/todo/`, `markdown.rs`). Not yet shown by the shell: S10 wires `TodoPage` in.
+UI side built by S12 (`pabrica-ui/src/todo/`, `markdown.rs`). Wired into the shell (UI integration): `Route::Entity(Todo)` opens the todo in the editor, the page takes focus when shown, the sidebar badge uses `logic::badge_count`, and the shell top bar holds the page title.
 
 **Done**
 
@@ -117,7 +117,7 @@ UI side built by S12 (`pabrica-ui/src/todo/`, `markdown.rs`). Not yet shown by t
 
 **Left**
 
-- **Mermaid drawn in app**: `mermaid-rs-renderer` 0.3.1 passed a quick test. It waits on S10 adding the dependency. Until then every diagram shows as code with "Open rendered in browser".
+- **Mermaid drawn in app**: done. `markdown::InApp` calls `mermaid-rs-renderer` 0.3.1 (dark or modern theme) inside `catch_unwind`. A diagram it rejects shows as code with "Open rendered in browser".
 - **Lightbox**: a diagram click opens the SVG in the browser instead.
 - **`l` uses a text prompt**, not the palette's pick mode. ADO work item URLs become plain URL links.
 - **Engine side**: `attachment.add`, and deleting attachments with the todo (S8).
