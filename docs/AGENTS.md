@@ -1,0 +1,49 @@
+# Rules for agents building pabrica
+
+Read this before you change anything. It applies to every stream in `docs/PLAN.md`.
+
+## Before you start
+
+1. Read `docs/PLAN.md`, your spec in `docs/specs/`, and `docs/DECISIONS.md`.
+2. Read the public API of `pabrica-core` (`crates/pabrica-core/src/`). That is the shared contract.
+3. Check library docs before using a library. Use the context7 MCP tools if you have them, else `cargo info <crate>` and the source under `~/.cargo/registry/src/`. GPUI is pinned at `=0.3.0` with `gpui-component =1.0.0`: read their source, not your memory.
+
+## Ownership
+
+- **Edit only the files your stream owns** (stream table in `docs/PLAN.md`). Other agents work in the same folder at the same time.
+- **Only S0 edits** `pabrica-core`, any `Cargo.toml`, any `lib.rs` and `src/main.rs`. If you need a dependency, a core type or wiring, put the exact change in your hand-back. Do not make it yourself.
+- **Specs:** update only the Status section of your own spec: what is done, what is left.
+- **Never touch** `docs/LOG.md`, `docs/PLAN.md`, `docs/DECISIONS.md`. The coordinator owns them. Put new decisions in your hand-back.
+- **No git worktrees.** Stay on `main`.
+
+## Build and test
+
+- Toolchain is Rust 1.100.1 (`rust-toolchain.toml`). gpui does not build on older Rust.
+- Build and test your own crate: `cargo test -p <crate>` and `cargo clippy -p <crate> --all-targets`. A full-workspace build may fail because of another stream's half-done work. That is not your problem unless it is in a crate you depend on.
+- Cargo may print "Blocking waiting for file lock". That is another agent building. Wait.
+- Zero clippy warnings in code you own. Run `cargo fmt -p <crate>` (or `rustfmt` on your files only).
+- Tests use fakes behind traits. No test may hit the network, a real keyring, or a real `claude` process. Gate any such test behind `#[ignore]`.
+
+## Commit and push
+
+1. `git add <only your paths>`. Never `git add -A`.
+2. `git commit -m "<stream>: <what>" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`.
+3. `git pull --rebase -q && git push -q`.
+4. If git says `index.lock` exists, another agent is committing. Wait a few seconds and retry. Do not delete the lock.
+
+Commit and push after each working chunk, not only at the end.
+
+## Code style
+
+- Comments: one short line, only for the why. No block comments restating the code.
+- No `unwrap()` or `expect()` outside tests unless truly infallible.
+- Avoid speculative features. Build what the spec asks.
+- Errors: `thiserror` in libraries, `anyhow` at the edges.
+
+## Hand-back
+
+Under 300 words:
+- **Done:** what works, with the main types and functions.
+- **Needs S0:** exact dependency, type or wiring changes, if any.
+- **Decisions:** calls you made that could have gone the other way.
+- **Left:** what is not done.
