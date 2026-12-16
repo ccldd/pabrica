@@ -104,4 +104,20 @@ The engine checks `due_reminders` on a 30 second timer and after any todo change
 
 ## Status
 
-Not started.
+UI side built by S12 (`pabrica-ui/src/todo/`, `markdown.rs`). Not yet shown by the shell: S10 wires `TodoPage` in.
+
+**Done**
+
+- **List**: Overdue, Today, Upcoming, No date and Done (collapsed) sections, filter, due-soon colouring (within 2 hours), reminder count, link chips that open their target.
+- **Keys**: `n` quick add with a removable parsed-date chip, `e`/`Enter` edit, `x` done, `d` due, `r` reminder, `s` snooze (to tomorrow 09:00), `l` link, `o` open first link, `p` promote, `Delete` with `u`/`Ctrl+Z` undo, `Alt+↑↓` reorder, `/` filter, `Shift+D` show Done.
+- **Editor**: title, markdown source and preview, `Ctrl+E` view mode, `Ctrl+S` and `Esc` save. Reminders and links show as removable chips. Pasting or dropping an image calls `attachment.add` and inserts the link.
+- **Markdown pane** (`MarkdownPane`): gpui-component markdown, `attachment://` images, mermaid blocks behind `MermaidRenderer`.
+- **Opening a todo records a history visit.**
+- **Unit tests**: grouping, filtering, navigation, badge count, labels, reminder and link parsing, reorder, markdown splitting.
+
+**Left**
+
+- **Mermaid drawn in app**: `mermaid-rs-renderer` 0.3.1 passed a quick test. It waits on S10 adding the dependency. Until then every diagram shows as code with "Open rendered in browser".
+- **Lightbox**: a diagram click opens the SVG in the browser instead.
+- **`l` uses a text prompt**, not the palette's pick mode. ADO work item URLs become plain URL links.
+- **Engine side**: `attachment.add`, and deleting attachments with the todo (S8).

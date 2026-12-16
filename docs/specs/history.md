@@ -112,4 +112,18 @@ pub enum Route { Board, Todo, History, Settings(Option<SettingsSection>), Entity
 
 ## Status
 
-Not started.
+History page built by S12 (`pabrica-ui/src/history.rs`). The sidebar, `NavStack` and back/forward are S10's. Not yet shown by the shell: S10 wires `HistoryPage` in.
+
+**Done**
+
+- **List** grouped by local day (Today, Yesterday, then dates), newest first, with time, kind and subtitle.
+- **Filter** by kind chips (keys `1` to `5`) and by text (`/`). `Esc` clears both.
+- **Keys**: `↑↓`/`jk` move, `Enter` opens (emits `OpenEntity`), `o` opens PRs, work items and links in the browser.
+- **Paging**: 100 entries per page. More load when the selection reaches the end or on "Load older".
+- **Clear history** and "Clear older than 30 days". The engine keeps pinned items.
+- **Unit tests**: day labels and grouping, filter building, chip toggling.
+
+**Left**
+
+- **Deleted targets** are not greyed out yet. That needs an engine flag on `HistoryEntry`.
+- **"Turn into a row"** for an untracked PR or work item is not on this page yet.
