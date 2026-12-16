@@ -120,11 +120,12 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **Virtualised lanes (acceptance 9, 2026-12-17):** the lanes are a gpui `list` over `ListState`, so only rows in view are laid out. The header stays put while lanes scroll; the grid still scrolls sideways below 870 px. Moving the selection scrolls its row into view. Checked on the real engine with 200 rows and 2,000 tasks (screenshot), plus the test `a_big_board_builds_and_moves_quickly`.
 
+- **Saved filters (2026-12-17):** the chips and filter text are saved to `ui.board.filters` in config 500 ms after a change, and restored at start (`nav::saved_filter`, `nav::filter_patch`). `pabrica-config` gained `Config::ui` (`UiConfig`, `BoardUiConfig`) and a `ui` section in the file.
+
 **Left**
 
 - **Layout with chat open (done):** the board keeps at least 480 px. The detail pane narrows from 520 to 360 px first. A side panel (chat or notifications) docks only while the board and a detail pane still fit at their minimum widths; otherwise it overlays the detail pane from the right. The window cannot shrink below 1100 x 600.
 
-- Filters are not saved between runs (needs a config key from S2).
 - New row form has no repo picker.
 - Timeline tab, "Not yet" on a Merge task (no snooze command) and Ctrl+T shell.
 - The Terminal tab waits for S7; "Take over in terminal" is disabled.

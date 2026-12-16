@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use pabrica_core::{
-    AgentRole, Appearance, ConfigProblem, ModelPolicy, NotifyPrefs, Page, PipelineTemplates,
-    ProviderId, RepoId, SecretKey, TaskKind, default_model, default_pipelines,
+    AgentRole, Appearance, BoardFilter, ConfigProblem, ModelPolicy, NotifyPrefs, Page,
+    PipelineTemplates, ProviderId, RepoId, SecretKey, TaskKind, default_model, default_pipelines,
 };
 use serde::{Deserialize, Serialize};
 
@@ -25,6 +25,8 @@ pub struct Config {
     pub keymap: BTreeMap<String, String>,
     pub notifications: NotifyPrefs,
     pub data: DataConfig,
+    /// UI state kept between runs, such as the board filters.
+    pub ui: UiConfig,
 }
 
 impl Config {
@@ -605,4 +607,18 @@ mod tests {
         assert_eq!(t.name_for(Appearance::Light), "l");
         assert_eq!(t.name_for(Appearance::Dark), "d");
     }
+}
+
+/// UI state kept between runs. Written by the app, not usually by hand.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiConfig {
+    pub board: BoardUiConfig,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BoardUiConfig {
+    /// The toolbar chips and text filter, restored at start.
+    pub filters: BoardFilter,
 }

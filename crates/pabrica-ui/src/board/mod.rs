@@ -18,7 +18,7 @@ use pabrica_core::{
 };
 
 use crate::detail::{DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_WI};
-use nav::{Chip, Dir, Grid, Sel};
+use nav::{Chip, Dir, Grid, Sel, filter_patch, saved_filter};
 
 /// What the quick-add bar is creating.
 #[derive(Clone, Debug, PartialEq)]
@@ -48,6 +48,9 @@ pub struct BoardView {
     /// The kind a quick-added row gets without a `kind:` prefix.
     new_row_kind: RowKind,
     search: Option<Entity<InputState>>,
+    /// Saved filter text to put in the search box on the next render.
+    restore_text: Option<String>,
+    save_filter: Option<Task<()>>,
     focus: FocusHandle,
     /// Take keyboard focus on the next render.
     refocus: bool,
@@ -91,11 +94,14 @@ impl BoardView {
             form: None,
             new_row_kind: RowKind::Feature,
             search: None,
+            restore_text: None,
+            save_filter: None,
             focus: cx.focus_handle(),
             refocus: true,
             _subs: Vec::new(),
             _watch: watch,
         };
+        view.load_saved_filter(cx);
         view.refresh(cx);
         view.load_agents(cx);
         view
@@ -139,6 +145,41 @@ impl BoardView {
             .rows
             .iter()
             .position(|r| &r.row.id == id)
+    }
+
+    /// Restores `ui.board.filters` from config, unless you have filtered already.
+    fn load_saved_filter(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let Ok(Reply::Config(config)) = engine.call(Command::ConfigGet).await else {
+                return;
+            };
+            let Some(saved) = saved_filter(&config) else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.filter.is_empty() && !saved.is_empty() {
+                    this.restore_text = saved.text.clone();
+                    this.filter = saved;
+                    this.refresh(cx);
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Refetches, then saves the filter to config once typing pauses.
+    fn filter_changed(&mut self, cx: &mut Context<Self>) {
+        self.refresh(cx);
+        let engine = self.engine.clone();
+        let patch = filter_patch(&self.filter);
+        self.save_filter = Some(cx.spawn(async move |_, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(500))
+                .await;
+            let _ = engine.call(Command::ConfigPatch { patch }).await;
+        }));
     }
 
     fn load_agents(&mut self, cx: &mut Context<Self>) {
@@ -542,7 +583,7 @@ impl BoardView {
 
     pub(crate) fn toggle_chip(&mut self, chip: Chip, cx: &mut Context<Self>) {
         chip.toggle(&mut self.filter);
-        self.refresh(cx);
+        self.filter_changed(cx);
         cx.notify();
     }
 
@@ -551,7 +592,7 @@ impl BoardView {
         if let Some(s) = &self.search {
             s.update(cx, |s, cx| s.clean(window, cx));
         }
-        self.refresh(cx);
+        self.filter_changed(cx);
     }
 
     fn search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
@@ -565,8 +606,11 @@ impl BoardView {
             |this, input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Change => {
                     let text = input.read(cx).value().trim().to_owned();
-                    this.filter.text = (!text.is_empty()).then_some(text);
-                    this.refresh(cx);
+                    let text = (!text.is_empty()).then_some(text);
+                    if this.filter.text != text {
+                        this.filter.text = text;
+                        this.filter_changed(cx);
+                    }
                 }
                 InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
                 _ => {}
@@ -597,6 +641,9 @@ impl Render for BoardView {
             window.focus(&self.focus, cx);
         }
         let search = self.search_input(window, cx);
+        if let Some(text) = self.restore_text.take() {
+            search.update(cx, |s, cx| s.set_value(text, window, cx));
+        }
         view::render(self, search, window, cx)
     }
 }

@@ -426,6 +426,16 @@ pub fn initials(name: &str) -> String {
         .collect()
 }
 
+/// The board filters saved in config at `ui.board.filters`, if any.
+pub fn saved_filter(config: &serde_json::Value) -> Option<BoardFilter> {
+    serde_json::from_value(config.pointer("/ui/board/filters")?.clone()).ok()
+}
+
+/// The `config.patch` body that saves `filter`.
+pub fn filter_patch(filter: &BoardFilter) -> serde_json::Value {
+    serde_json::json!({ "ui": { "board": { "filters": filter } } })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -671,6 +681,20 @@ mod tests {
         assert_eq!(
             next_assignee(&agents, Some(&AgentId::me())),
             Some("architect".into())
+        );
+    }
+
+    #[test]
+    fn filters_round_trip_through_config() {
+        let mut f = BoardFilter::default();
+        Chip::BlockedOnMe.toggle(&mut f);
+        f.text = Some("login".into());
+        assert_eq!(saved_filter(&filter_patch(&f)), Some(f));
+        assert_eq!(saved_filter(&serde_json::json!({ "ui": {} })), None);
+        let cleared = filter_patch(&BoardFilter::default());
+        assert_eq!(
+            cleared.pointer("/ui/board/filters/text"),
+            Some(&serde_json::Value::Null)
         );
     }
 
