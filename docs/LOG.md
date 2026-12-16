@@ -185,3 +185,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - User: "I don't want a blocked column anymore. Any blocked tasks just should show as red."
 - Recorded as U1 in `docs/DECISIONS.md`. Columns: Waiting, In progress, Closed. Blocked tasks show red in In progress, sorted first. Model keeps `TaskStatus::Blocked`.
 - Sent to the running UI follow-up agent (owns `pabrica-ui` and `docs/specs/board.md`) as its top priority.
+
+## 2026-12-17 — UI follow-up done; keymap YAML bug fixed
+- **UI follow-up (opus) done**, commits 65e0696, 14e0af4, 5d3ac19, 74e7977, 2abe781. 113 ui tests, clippy clean.
+  - **No Blocked column (U1):** board shows Waiting / In progress / Closed; blocked cards are red and sort first in In progress. I checked the screenshot.
+  - Start page now reads `app.default_page`. The History start and double highlight did not reproduce; best guess was a stale hover, so hover is now fainter and the current page bold.
+  - Keymap overrides from `config.keymap` (live on change), Ctrl+Shift+J new chat. Board keeps ≥480 px; side panels overlay the detail pane when space runs out. Window min 1100×600.
+- **Bug it found, fixed by me (Opus) in pabrica-config:** a one-entry map (e.g. a single keymap override) was written on the same line as its key, giving invalid YAML. `render` now decides block vs inline from the value type. New test `one_entry_map_is_written_as_a_block`; config 35 tests pass.
+- Running: engine follow-up.

@@ -584,7 +584,13 @@ fn render(config: &Config, raw: &Value) -> String {
             out.push_str(c);
         }
         let yaml = yaml.trim_end();
-        if yaml.contains('\n') || yaml.starts_with("- ") {
+        // A one-entry map serialises to one line, but still needs its own block.
+        let nested = match serde_saphyr::from_str::<Value>(yaml) {
+            Ok(Value::Object(m)) => !m.is_empty(),
+            Ok(Value::Array(a)) => !a.is_empty(),
+            _ => false,
+        };
+        if nested || yaml.contains('\n') {
             out.push_str(&format!("{key}:\n"));
             for l in yaml.lines() {
                 out.push_str(&format!("  {l}\n"));
@@ -689,6 +695,17 @@ mod tests {
         let reopened = ConfigStore::open(s.path()).unwrap();
         assert_eq!(*reopened.current(), *patched);
         assert!(reopened.problems().is_empty(), "{:?}", reopened.problems());
+    }
+
+    #[test]
+    fn one_entry_map_is_written_as_a_block() {
+        let (dir, s) = store();
+        block_on(s.patch(json!({ "keymap": { "pabrica::ShowBoard": "ctrl-shift-b" } }))).unwrap();
+        let reopened = ConfigStore::open(dir.path().join("config.yaml")).unwrap();
+        assert_eq!(
+            reopened.get("keymap"),
+            Some(json!({ "pabrica::ShowBoard": "ctrl-shift-b" }))
+        );
     }
 
     #[test]
