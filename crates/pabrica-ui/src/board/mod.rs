@@ -1,4 +1,4 @@
-//! The board: rows as lanes, tasks as cards in four status columns. Owned by stream S11.
+//! The board: rows as lanes, tasks as cards in three status columns. Owned by stream S11.
 
 mod keys;
 mod nav;

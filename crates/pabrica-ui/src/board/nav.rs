@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use pabrica_core::{
-    Agent, AgentId, BoardFilter, BoardSnapshot, NewRow, NewTask, RowId, RowKind, TaskId, TaskPatch,
-    TaskStatus,
+    Agent, AgentId, BoardFilter, BoardSnapshot, NewRow, NewTask, RowId, RowKind, RowView, TaskId,
+    TaskPatch, TaskStatus, TaskView,
 };
 
 /// What the keyboard cursor is on: a row header or a card.
@@ -30,7 +30,7 @@ enum Pos {
 
 struct Lane {
     id: RowId,
-    cols: [Vec<TaskId>; 4],
+    cols: [Vec<TaskId>; 3],
 }
 
 /// The visible cards in board order. Closed cards count only for expanded rows.
@@ -40,12 +40,46 @@ pub struct Grid {
     task_row: HashMap<TaskId, usize>,
 }
 
-pub fn col_of(status: TaskStatus) -> usize {
-    match status {
-        TaskStatus::Waiting => 0,
-        TaskStatus::InProgress => 1,
-        TaskStatus::Blocked => 2,
-        TaskStatus::Closed => 3,
+/// A board column. Blocked tasks have none of their own: they sit in In progress, in red.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Waiting,
+    InProgress,
+    Closed,
+}
+
+impl Column {
+    pub const ALL: [Column; 3] = [Column::Waiting, Column::InProgress, Column::Closed];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Column::Waiting => "Waiting",
+            Column::InProgress => "In progress",
+            Column::Closed => "Closed",
+        }
+    }
+
+    pub fn of(status: TaskStatus) -> Self {
+        match status {
+            TaskStatus::Waiting => Column::Waiting,
+            TaskStatus::InProgress | TaskStatus::Blocked => Column::InProgress,
+            TaskStatus::Closed => Column::Closed,
+        }
+    }
+
+    fn index(self) -> usize {
+        self as usize
+    }
+
+    /// The row's cards in this column in board order: blocked first, then by task order.
+    pub fn tasks(self, row: &RowView) -> Vec<&TaskView> {
+        let mut out: Vec<&TaskView> = row
+            .tasks
+            .iter()
+            .filter(|t| Column::of(t.task.status) == self)
+            .collect();
+        out.sort_by_key(|t| t.task.status != TaskStatus::Blocked);
+        out
     }
 }
 
@@ -57,14 +91,15 @@ impl Grid {
             .iter()
             .enumerate()
             .map(|(i, rv)| {
-                let mut cols: [Vec<TaskId>; 4] = Default::default();
+                let mut cols: [Vec<TaskId>; 3] = Default::default();
                 for t in &rv.tasks {
                     task_row.insert(t.task.id.clone(), i);
-                    let c = col_of(t.task.status);
-                    if c == 3 && !expanded.contains(&rv.row.id) {
+                }
+                for col in Column::ALL {
+                    if col == Column::Closed && !expanded.contains(&rv.row.id) {
                         continue;
                     }
-                    cols[c].push(t.task.id.clone());
+                    cols[col.index()] = col.tasks(rv).iter().map(|t| t.task.id.clone()).collect();
                 }
                 Lane {
                     id: rv.row.id.clone(),
@@ -114,7 +149,7 @@ impl Grid {
     /// Lands in `row`, preferring column `col`, then the nearest non-empty one, else the header.
     fn land(&self, row: usize, col: usize, from_above: bool) -> Pos {
         let cols = &self.lanes[row].cols;
-        let mut order: Vec<usize> = (0..4).collect();
+        let mut order: Vec<usize> = (0..cols.len()).collect();
         order.sort_by_key(|c| (c.abs_diff(col), *c > col));
         for c in order {
             if !cols[c].is_empty() {
@@ -180,7 +215,7 @@ impl Grid {
             }
             (Pos::Card { row, col, idx }, Dir::Right) => {
                 let cols = &self.lanes[row].cols;
-                (col + 1..4)
+                (col + 1..cols.len())
                     .find(|c| !cols[*c].is_empty())
                     .map_or(pos, |c| Pos::Card {
                         row,
@@ -445,14 +480,16 @@ mod tests {
         // Down within Waiting: Test, then Human review.
         let s = grid.step(Some(&s), Dir::Down).unwrap();
         assert_eq!(s, Sel::Task("task_5".into()));
-        // Right: In progress (Develop), keeping the index clamped.
+        // Right: In progress, keeping the index: blocked Address comment first, then Develop.
         let s = grid.step(Some(&s), Dir::Right).unwrap();
         assert_eq!(s, Sel::Task("task_3".into()));
-        // Right again: Blocked (Address comment). Right again stays (Closed is collapsed).
-        let s = grid.step(Some(&s), Dir::Right).unwrap();
-        assert_eq!(s, Sel::Task("task_7".into()));
+        assert_eq!(
+            grid.step(Some(&s), Dir::Up),
+            Some(Sel::Task("task_7".into()))
+        );
+        // Right again stays, because Closed is collapsed.
         assert_eq!(grid.step(Some(&s), Dir::Right).unwrap(), s);
-        // Down off the bottom of Blocked lands in the next row, nearest column (In progress).
+        // Down off the bottom of In progress lands in the next row, same column.
         let s = grid.step(Some(&s), Dir::Down).unwrap();
         assert_eq!(s, Sel::Task("task_8".into()), "bug row investigate");
         // Left from the leftmost non-empty column goes to the header.
@@ -463,6 +500,26 @@ mod tests {
         let s = grid.step(Some(&s), Dir::Up).unwrap();
         assert_eq!(s, Sel::Row("row_feature".into()));
         assert_eq!(grid.step(Some(&s), Dir::Up).unwrap(), s);
+    }
+
+    #[test]
+    fn blocked_tasks_sit_first_in_in_progress() {
+        assert_eq!(Column::of(TaskStatus::Blocked), Column::InProgress);
+        assert_eq!(Column::of(TaskStatus::InProgress), Column::InProgress);
+        assert_eq!(Column::of(TaskStatus::Waiting), Column::Waiting);
+        assert_eq!(Column::of(TaskStatus::Closed), Column::Closed);
+        assert_eq!(
+            Column::ALL.map(Column::label),
+            ["Waiting", "In progress", "Closed"]
+        );
+        let snap = board();
+        let feature = &snap.rows[0];
+        let ids: Vec<&str> = Column::InProgress
+            .tasks(feature)
+            .iter()
+            .map(|t| t.task.id.0.as_str())
+            .collect();
+        assert_eq!(ids, ["task_7", "task_3"], "blocked Address comment first");
     }
 
     #[test]

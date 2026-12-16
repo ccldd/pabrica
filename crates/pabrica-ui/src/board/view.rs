@@ -12,7 +12,7 @@ use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 use pabrica_core::{AgentId, Phase, RowView, SessionState, TaskId, TaskStatus, TaskView};
 
 use super::keys::{self, *};
-use super::nav::{Chip, Dir, Sel, col_of, initials};
+use super::nav::{Chip, Column, Dir, Sel, initials};
 use super::{BoardView, FormKind};
 use crate::detail::remote_chip_text;
 use crate::theme::status_color;
@@ -199,21 +199,15 @@ fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
             .text_sm()
             .child("Work"),
     );
-    for status in TaskStatus::ALL {
-        let (color, bg) = if status == TaskStatus::Blocked {
-            (theme.danger, theme.danger.opacity(0.08))
-        } else {
-            (theme.muted_foreground, gpui::transparent_black())
-        };
+    for col in Column::ALL {
         header = header.child(
             div()
                 .flex_1()
                 .min_w(px(COL_MIN_W))
                 .p_2()
                 .text_sm()
-                .text_color(color)
-                .bg(bg)
-                .child(status.label()),
+                .text_color(theme.muted_foreground)
+                .child(col.label()),
         );
     }
 
@@ -372,13 +366,11 @@ fn lane(this: &BoardView, index: usize, view: &RowView, cx: &mut Context<BoardVi
             move |this, d: &DragRow, _, cx| this.move_row_before(d.0.clone(), id.clone(), cx)
         }))
         .child(row_header(this, index, view, cx));
-    for status in TaskStatus::ALL {
+    for col in Column::ALL {
         let mut cell = v_flex().flex_1().min_w(px(COL_MIN_W)).p_1().gap_1();
-        if status == TaskStatus::Blocked {
-            cell = cell.bg(theme.danger.opacity(0.04));
-        }
-        if status == TaskStatus::Closed && !this.expanded.contains(&id) {
-            let n = view.tasks_in(status).count();
+        let tasks = col.tasks(view);
+        if col == Column::Closed && !this.expanded.contains(&id) {
+            let n = tasks.len();
             if n > 0 {
                 let rid = id.clone();
                 cell = cell.child(
@@ -396,10 +388,10 @@ fn lane(this: &BoardView, index: usize, view: &RowView, cx: &mut Context<BoardVi
                 );
             }
         } else {
-            for task in view.tasks_in(status) {
+            for task in &tasks {
                 cell = cell.child(card(this, view, task, cx));
             }
-            if status == TaskStatus::Closed && view.tasks_in(status).next().is_some() {
+            if col == Column::Closed && !tasks.is_empty() {
                 let rid = id.clone();
                 cell = cell.child(
                     div()
@@ -686,7 +678,7 @@ fn card(
     for dep in &t.task.depends_on {
         if let Some(d) = row.tasks.iter().find(|x| &x.task.id == dep)
             && d.task.is_open()
-            && col_of(t.task.status) == 0
+            && Column::of(t.task.status) == Column::Waiting
         {
             card = card.child(chip(
                 format!("after {}", d.task.title),

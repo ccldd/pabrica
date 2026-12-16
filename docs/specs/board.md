@@ -2,14 +2,14 @@
 
 ## What it does
 
-The board is the main page. It shows every open row as a lane and every task as a card in one of four columns. You see what agents are doing and what waits on you, and you unblock it from the task detail pane.
+The board is the main page. It shows every open row as a lane and every task as a card in one of three columns. You see what agents are doing and what waits on you, and you unblock it from the task detail pane.
 
 ## Behaviour the user sees
 
 **Layout**
 
 - **Rows** run top to bottom in priority order. Drag a row, or press `Alt+Up` / `Alt+Down`, to change its rank.
-- **Columns**: Waiting, In progress, Blocked, Closed. Blocked cards and the Blocked column header are red.
+- **Columns**: Waiting, In progress, Closed. There is no Blocked column: a blocked task sits in In progress as a red card, and blocked cards sort first there.
 - **Row header** shows: kind icon, title, phase stepper, PR chip (draft / open / approved / merged, check status), work item chip, hold toggle, and avatars of agents working on it.
 - **Cards** show: task title, kind, assignee avatar, a spinner while a session runs, context size as a thin bar, and the block reason when blocked.
 - **Closed column** collapses to a count per row. Click to expand.
@@ -89,7 +89,7 @@ The view subscribes to `Topics::BOARD`. On `Event::Changed` it refetches `BoardG
 
 ## Acceptance criteria
 
-1. With `FakeEngine`, the board renders five rows and four columns, and blocked cards are red.
+1. With `FakeEngine`, the board renders five rows and three columns (Waiting, In progress, Closed), and blocked cards are red and first in In progress.
 2. Each filter narrows the rows as in the table, and filters combine with AND.
 3. Reordering a row persists and changes what the orchestrator picks next.
 4. Every action above has a keyboard shortcut and works without a mouse.
@@ -105,7 +105,7 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 **Done**
 
-- **Board**: lanes in rank order, four columns, red Blocked header, cells and cards. Row header has kind, phase stepper, PR chip (state and checks), work item chip, open row dependencies, hold toggle and agent badges. Cards show kind, assignee badge ("Me", "D"), a spinner while a session runs, the context bar, open task dependencies and the block reason. Closed collapses to a count per row; click or `x` expands it.
+- **Board**: lanes in rank order, three columns (Waiting, In progress, Closed; blocked cards are red and first in In progress), cells and cards. Row header has kind, phase stepper, PR chip (state and checks), work item chip, open row dependencies, hold toggle and agent badges. Cards show kind, assignee badge ("Me", "D"), a spinner while a session runs, the context bar, open task dependencies and the block reason. Closed collapses to a count per row; click or `x` expands it.
 - **Filters**: toolbar chips for assigned to me, blocked on me, has PR, draft PR, has session and reviewing (keys `1` to `6`, `0` clears), plus a text filter. Filtering runs in the engine through `board.get`.
 - **Keys** (context `Board`): arrows or `hjkl` move, `Enter` opens, `Esc` closes the pane, `n` new row, `t` new task, `c` close, `Shift+C` reopen, `s` start my task, `a` reassign (cycles the roster), `Shift+H` hold, `Shift+S` split, `Alt+Up/Down` (or `Alt+K/J`) move the row, `Alt+Shift+Up/Down` reorder a task in its row, `o` open in browser, `r` refresh the PR, `[` `]` switch detail tabs, `Shift+R` reply, `y` allow, `Shift+N` deny.
 - **Mouse**: drag a row header onto another row to rank it; drag a card onto a card in the same row to swap their order.
