@@ -144,6 +144,25 @@ impl BoardView {
         }
     }
 
+    /// Scrolls lane `ix` so its `card`th card is in view. Card heights are estimated, since
+    /// lanes off screen are not measured.
+    fn reveal(&self, ix: usize, card: usize) {
+        const CARD_H: f32 = 76.0;
+        let view = self.lanes.viewport_bounds();
+        let top = card as f32 * CARD_H;
+        if let Some(b) = self.lanes.bounds_for_item(ix) {
+            let card_top = b.top() + px(top);
+            if card_top >= view.top() && card_top + px(CARD_H) <= view.bottom() {
+                return;
+            }
+        }
+        let offset = (top - f32::from(view.size.height) / 3.0).max(0.0);
+        self.lanes.scroll_to(gpui::ListOffset {
+            item_ix: ix,
+            offset_in_item: px(offset),
+        });
+    }
+
     fn row_index(&self, id: &RowId) -> Option<usize> {
         self.snapshot
             .as_ref()?
@@ -258,9 +277,8 @@ impl BoardView {
     }
 
     pub(crate) fn select(&mut self, sel: Sel, cx: &mut Context<Self>) {
-        let row = self.grid().and_then(|g| g.row_of(&sel));
-        if let Some(ix) = row.and_then(|r| self.row_index(&r)) {
-            self.lanes.scroll_to_reveal_item(ix);
+        if let Some((ix, card)) = self.grid().and_then(|g| g.place(&sel)) {
+            self.reveal(ix, card);
         }
         self.sel = Some(sel);
         // An open pane follows the selection.

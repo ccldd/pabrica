@@ -118,7 +118,7 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **Claude mentions (U2, 2026-12-17)**: `Column::of` puts Answered in In progress; `Column::tasks` sorts blocked, then answered, then by order; `theme::status_slot` maps Answered to the kit's success green. The toolbar count line and the sidebar badge show Answered. Tests: column mapping and sort order on the sample board, keyboard movement through the green card, and the colour slot.
 
-- **Virtualised lanes (acceptance 9, 2026-12-17):** the lanes are a gpui `list` over `ListState`, so only rows in view are laid out. The header stays put while lanes scroll; the grid still scrolls sideways below 870 px. Moving the selection scrolls its row into view. Checked on the real engine with 200 rows and 2,000 tasks (screenshot), plus the test `a_big_board_builds_and_moves_quickly`.
+- **Virtualised lanes (acceptance 9, 2026-12-17):** the lanes are a gpui `list` over `ListState`, so only rows in view are laid out. The header stays put while lanes scroll; the grid still scrolls sideways below 870 px. Moving the selection scrolls the selected header or card into view (card heights are estimated for lanes not yet measured). Checked on the real engine with 200 rows and 2,000 tasks (screenshot), plus the test `a_big_board_builds_and_moves_quickly`.
 
 - **Saved filters (2026-12-17):** the chips and filter text are saved to `ui.board.filters` in config 500 ms after a change, and restored at start (`nav::saved_filter`, `nav::filter_patch`). `pabrica-config` gained `Config::ui` (`UiConfig`, `BoardUiConfig`) and a `ui` section in the file.
 

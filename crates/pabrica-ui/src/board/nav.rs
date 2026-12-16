@@ -118,6 +118,14 @@ impl Grid {
         Self { lanes, task_row }
     }
 
+    /// The lane index of `sel` and how many cards sit above it in its column (0 for a header).
+    pub fn place(&self, sel: &Sel) -> Option<(usize, usize)> {
+        match self.locate(sel)? {
+            Pos::Header(r) => Some((r, 0)),
+            Pos::Card { row, idx, .. } => Some((row, idx)),
+        }
+    }
+
     fn locate(&self, sel: &Sel) -> Option<Pos> {
         match sel {
             Sel::Row(id) => self.lanes.iter().position(|l| &l.id == id).map(Pos::Header),
