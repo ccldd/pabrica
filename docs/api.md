@@ -38,7 +38,7 @@ pabrica api subscribe board,sessions
 pabrica api events.subscribe '{"topics":["todo"]}'   # the same thing, long form
 ```
 
-- **Topics**: `board`, `sessions`, `todo`, `history`, `notifications`, `config`, `theme`, `chat`, `integrations`, `orchestrator`, `app`. Terminal output is only sent for `{"terminal": <id>}`.
+- **Topics**: `board`, `sessions`, `todo`, `history`, `notifications`, `config`, `theme`, `chat`, `integrations`, `orchestrator`, `app`, `usage`. Terminal output is only sent for `{"terminal": <id>}`.
 - **Events** have a `type`: `changed` (with `topic` and `refs`), `session_progress`, `notified`, `notifications_changed`, `theme_changed`, `config_changed`, `chat_delta`, `terminal_output`, `terminal_exited`, `navigate`, `focus`, `confirm_request`, `orchestrator_changed`.
 - **On `changed`**, refetch what you care about, for example `board.get` or `row.get` with an id from `refs`.
 - **A slow reader** misses events rather than slowing the app down. Refetch after a gap.
@@ -644,6 +644,16 @@ Clear the HTTP cache. Changes state.
 
 ```sh
 pabrica api cache.clear
+```
+
+### usage
+
+#### `usage.summary`
+
+Claude tokens and cost by model, operation, row and day. Read-only.
+
+```sh
+pabrica api usage.summary '{"range":"30d"}'
 ```
 
 ### orchestrator

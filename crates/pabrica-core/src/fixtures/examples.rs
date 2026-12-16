@@ -265,6 +265,9 @@ pub fn examples() -> Vec<Command> {
         AutostartGet,
         AutostartSet { enabled: true },
         CacheClear,
+        UsageSummary {
+            range: crate::usage::UsageRange::Month,
+        },
         OrchestratorStatus,
         OrchestratorPause,
         OrchestratorResume,

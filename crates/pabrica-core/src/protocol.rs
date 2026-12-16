@@ -19,6 +19,7 @@ use crate::screen::*;
 use crate::search::*;
 use crate::theme::*;
 use crate::todo::*;
+use crate::usage::*;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params")]
@@ -255,6 +256,14 @@ pub enum Command {
     AutostartSet { enabled: bool },
     #[serde(rename = "cache.clear")]
     CacheClear,
+
+    // ---- usage ----
+    /// Claude usage of the sessions pabrica ran, over a range.
+    #[serde(rename = "usage.summary")]
+    UsageSummary {
+        #[serde(default)]
+        range: UsageRange,
+    },
 
     // ---- orchestrator ----
     #[serde(rename = "orchestrator.status")]
@@ -552,6 +561,11 @@ impl Command {
         m("autostart.set", "Start pabrica at login, or not", true),
         m("cache.clear", "Clear the HTTP cache", true),
         m(
+            "usage.summary",
+            "Claude tokens and cost by model, operation, row and day",
+            false,
+        ),
+        m(
             "orchestrator.status",
             "Queue state, running agents and limits",
             false,
@@ -687,6 +701,7 @@ impl Command {
             AutostartGet => "autostart.get",
             AutostartSet { .. } => "autostart.set",
             CacheClear => "cache.clear",
+            UsageSummary { .. } => "usage.summary",
             OrchestratorStatus => "orchestrator.status",
             OrchestratorPause => "orchestrator.pause",
             OrchestratorResume => "orchestrator.resume",
@@ -810,6 +825,7 @@ pub enum Reply {
     Notifications(Vec<Notification>),
     Chats(Vec<Chat>),
     Chat(Box<ChatDetail>),
+    Usage(Box<UsageSummary>),
     Terminal {
         id: TerminalId,
     },
@@ -969,13 +985,15 @@ pub enum Topic {
     Integrations,
     Orchestrator,
     App,
+    /// New Claude usage was recorded.
+    Usage,
     /// Only that terminal's bytes.
     Terminal(TerminalId),
 }
 
 impl Topic {
     /// Every topic except per-terminal ones.
-    pub const SHARED: [Topic; 11] = [
+    pub const SHARED: [Topic; 12] = [
         Topic::Board,
         Topic::Sessions,
         Topic::Todo,
@@ -987,6 +1005,7 @@ impl Topic {
         Topic::Integrations,
         Topic::Orchestrator,
         Topic::App,
+        Topic::Usage,
     ];
 }
 

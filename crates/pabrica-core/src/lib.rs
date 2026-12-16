@@ -15,6 +15,7 @@ pub mod screen;
 pub mod search;
 pub mod theme;
 pub mod todo;
+pub mod usage;
 
 #[cfg(any(test, feature = "fixtures"))]
 pub mod fixtures;
@@ -32,3 +33,4 @@ pub use screen::*;
 pub use search::*;
 pub use theme::*;
 pub use todo::*;
+pub use usage::*;
