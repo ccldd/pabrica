@@ -774,4 +774,12 @@ impl Provider for GitlabProvider {
     fn rate(&self) -> RateState {
         self.client.rate()
     }
+
+    async fn refresh_pr(&self, pr: &PrRef) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        if pr.provider != self.cfg.id {
+            return Err(ProviderError::Unsupported);
+        }
+        let me = self.identity().await?;
+        self.poll_mr(pr, &me).await
+    }
 }

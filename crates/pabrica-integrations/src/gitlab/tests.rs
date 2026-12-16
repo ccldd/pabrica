@@ -1036,3 +1036,25 @@ fn issue_urls_parse_with_sub_paths_and_anchors() {
     );
     assert_eq!(p.issue_of("https://github.com/acme/web/issues/5"), None);
 }
+
+#[tokio::test(start_paused = true)]
+async fn refresh_pr_polls_only_that_mr_now() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    fake.on(Method::Get, P42, ok("mr_42"))
+        .on(Method::Get, &format!("{P42}/approvals"), ok("approvals_42"))
+        .on(
+            Method::Get,
+            &format!("{P42}/discussions?per_page=100"),
+            ok("discussions_42"),
+        )
+        .on(Method::Get, JOBS_FAILED, ok("jobs_failed_901"));
+    let p = provider(&fake);
+
+    let evs = p.refresh_pr(&web42()).await.unwrap();
+
+    assert!(!evs.is_empty());
+    assert_eq!(fake.count(Method::Get, P42), 1);
+    assert_eq!(fake.count(Method::Get, TODOS), 0, "no to-dos or discovery");
+    assert_eq!(fake.count(Method::Get, EVENTS), 0);
+}

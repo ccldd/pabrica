@@ -59,6 +59,11 @@ pub trait Provider: Send + Sync {
     async fn search(&self, query: &str) -> Result<Vec<RemoteHit>, ProviderError>;
     async fn act(&self, action: ProviderAction) -> Result<(), ProviderError>;
     fn rate(&self) -> RateState;
+    /// Polls one PR now, outside its hot/cold schedule (`pr.refresh`). Returns its new events
+    /// and stores its snapshot, as a poll would; nothing else (notifications, discovery) runs.
+    async fn refresh_pr(&self, _pr: &PrRef) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
 }
 
 impl From<crate::http::HttpError> for ProviderError {

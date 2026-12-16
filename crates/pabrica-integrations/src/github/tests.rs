@@ -826,3 +826,31 @@ async fn a_pr_with_one_page_costs_one_query() {
     p.poll(&only).await.unwrap();
     assert_eq!(fake.count(Method::Post, GQL), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn refresh_pr_polls_only_that_pr_now() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    fake.on(Method::Post, GQL, p0_with(|_| {}));
+    let p = provider(&fake);
+
+    let evs = p.refresh_pr(&pr("acme/web", 12)).await.unwrap();
+
+    assert!(!evs.is_empty(), "first sight reports standing conditions");
+    assert_eq!(fake.count(Method::Post, GQL), 1);
+    assert_eq!(
+        fake.count(Method::Get, NOTIFS),
+        0,
+        "no notifications or discovery"
+    );
+    assert_eq!(fake.count(Method::Get, REVIEW), 0);
+    assert!(p.refresh_pr(&pr("acme/web", 12)).await.unwrap().is_empty());
+    let other = PrRef {
+        provider: "gitlab:gitlab.com".into(),
+        ..pr("acme/web", 12)
+    };
+    assert!(matches!(
+        p.refresh_pr(&other).await,
+        Err(ProviderError::Unsupported)
+    ));
+}

@@ -771,6 +771,14 @@ impl Provider for GithubProvider {
     fn rate(&self) -> RateState {
         self.client.rate()
     }
+
+    async fn refresh_pr(&self, pr: &PrRef) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        if pr.provider != self.cfg.id {
+            return Err(ProviderError::Unsupported);
+        }
+        let me = self.identity().await?;
+        self.poll_prs(std::slice::from_ref(pr), &me).await
+    }
 }
 
 /// The browser URL of a notification subject, built from its API URL.
