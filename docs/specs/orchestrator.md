@@ -107,14 +107,14 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 
 ## Status
 
-**Engine done (S8)** in `crates/pabrica-orchestrator`. 49 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
+**Engine done (S8)** in `crates/pabrica-orchestrator`. 50 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
 
 - **Loop:** `Engine::spawn(EngineDeps)` owns a sync `State`; every message runs reminders, `plan`, `begin`, launch, then persists through `EngineStore` (`SqliteEngineStore` over S1, or `MemoryStore`).
 - **Scheduler:** ready tasks, started rows first, focus rule, WIP limit, row write lock, role matching, repair-first, resume of the develop session for repairs.
 - **Sessions:** one retry with resume, then Blocked AgentFailed. A silent turn end asks me (D9). Questions and permissions block on me and resume the same session.
 - **Restart:** Running sessions with a Claude id resume with "Continue where you stopped."
 - **Integrations:** event dedupe, PR linking by branch, PR review rows from review requests (auto-close on merge), AB# links, cleanup after merge, CI repair superseded by a green commit.
-- **Merge** only after `app.confirm` (D11). `pr.mark_ready` is idempotent; closing human review marks the PR ready once.
+- **Merge** only after `app.confirm` (D11). `pr.mark_ready` is idempotent; closing human review marks the PR ready once. A failed mark-ready forgets the attempt, so `pr.mark_ready` retries it without a restart; a failure in the background raises a notification.
 - **Send back:** `task.reopen` with a note passes the note to the agent.
 - **Terminal:** `terminal.*` takes a session over (headless stopped, D8), buffers output until the first resize, and hands the task back when the PTY exits. PTYs die on shutdown.
 - **App wiring:** `start_from_system()` builds config, store, GitHub, GitLab and ADO providers, the Claude driver, worktrees, toasts and autostart.

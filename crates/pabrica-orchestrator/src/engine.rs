@@ -105,6 +105,13 @@ enum Internal {
     PrDetail(Box<PrDetail>),
     WorkItemDetail(Box<WorkItemDetail>),
     TerminalGone(TerminalId),
+    /// Clears the "already asked" mark so a retry can try again.
+    MarkReadyFailed {
+        pr: PrRef,
+        error: String,
+        /// Raise a notification: nobody is waiting on a reply.
+        notify: bool,
+    },
     ChatLaunched {
         chat: ChatId,
         epoch: u64,
@@ -376,6 +383,9 @@ impl Core {
             }
             Internal::PrDetail(d) => self.state.on_pr_detail(*d, now),
             Internal::WorkItemDetail(d) => self.state.on_work_item_detail(*d),
+            Internal::MarkReadyFailed { pr, error, notify } => {
+                self.state.mark_ready_failed(&pr, error, notify, now);
+            }
             Internal::TerminalGone(id) => {
                 if let Some(s) = self.terminals.remove(&id).and_then(|t| t.session) {
                     self.state.hand_back(&s, now);
@@ -573,11 +583,23 @@ impl Core {
                     ProviderAction::MarkReady(pr) | ProviderAction::Merge { pr, .. } => pr.clone(),
                 };
                 if let Some(p) = self.provider(&pr.provider) {
+                    let tx = self.tx.clone();
+                    let ready = matches!(action, ProviderAction::MarkReady(_));
                     tokio::spawn(async move {
                         if let Err(e) = p.act(action).await {
                             tracing::warn!("provider action on {pr} failed: {e}");
+                            if ready {
+                                let error = e.to_string();
+                                let _ = tx.send(Internal::MarkReadyFailed {
+                                    pr,
+                                    error,
+                                    notify: true,
+                                });
+                            }
                         }
                     });
+                } else {
+                    self.state.marked_ready.remove(&pr);
                 }
             }
             Effect::FetchPr(pr) => self.fetch_pr(pr, false, None),
@@ -663,7 +685,9 @@ impl Core {
                 if !self.state.needs_mark_ready(&pr) {
                     Ok(Reply::Ok)
                 } else {
-                    self.state.marked_ready.insert(pr.clone());
+                    if self.provider(&pr.provider).is_some() {
+                        self.state.marked_ready.insert(pr.clone());
+                    }
                     return self.act(ProviderAction::MarkReady(pr), reply, None);
                 }
             }
@@ -855,7 +879,16 @@ impl Core {
         };
         let tx = self.tx.clone();
         tokio::spawn(async move {
+            let ready = matches!(action, ProviderAction::MarkReady(_));
             let r = p.act(action).await.map_err(remote);
+            if ready && let Err(e) = &r {
+                let error = e.message.clone();
+                let _ = tx.send(Internal::MarkReadyFailed {
+                    pr,
+                    error,
+                    notify: false,
+                });
+            }
             if r.is_ok()
                 && let Some(ev) = then
             {

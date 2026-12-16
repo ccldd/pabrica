@@ -1676,6 +1676,22 @@ impl State {
     pub fn needs_mark_ready(&self, pr: &PrRef) -> bool {
         !self.marked_ready.contains(pr) && self.pr_snapshot(pr).is_none_or(|p| p.draft)
     }
+
+    /// Mark-ready failed: forget the attempt so `pr.mark_ready` can retry it.
+    pub fn mark_ready_failed(&mut self, pr: &PrRef, error: String, notify: bool, now: Timestamp) {
+        self.marked_ready.remove(pr);
+        if notify {
+            self.notify(
+                NotificationKind::Custom,
+                format!("Could not mark {} #{} ready", pr.repo, pr.number),
+                format!("{error}. Retry from the PR pane."),
+                Some(EntityRef::Pr(pr.clone())),
+                vec![open_action(EntityRef::Pr(pr.clone()))],
+                format!("mark-ready-failed:{pr}:{}", now.timestamp_micros()),
+                now,
+            );
+        }
+    }
 }
 
 /// Appends a note for the agent to a fresh prompt.

@@ -117,6 +117,8 @@ impl Workspaces for Arc<FakeWorkspaces> {
 struct FakeProvider {
     details: Arc<Mutex<HashMap<PrRef, PrDetail>>>,
     actions: Arc<Mutex<Vec<ProviderAction>>>,
+    /// How many of the next actions fail.
+    fail_acts: Arc<Mutex<u32>>,
     /// Refuses every sign-in, like a bad token.
     refuse: bool,
 }
@@ -159,6 +161,11 @@ impl Provider for FakeProvider {
     }
     async fn act(&self, action: ProviderAction) -> Result<(), ProviderError> {
         self.actions.lock().unwrap().push(action);
+        let mut fails = self.fail_acts.lock().unwrap();
+        if *fails > 0 {
+            *fails -= 1;
+            return Err(ProviderError::Http("502 Bad Gateway".into()));
+        }
         Ok(())
     }
     fn rate(&self) -> RateState {
@@ -1482,4 +1489,57 @@ async fn full_sessions_compact_then_hand_off_to_a_fresh_one() {
     assert_eq!(spec.resume, None);
     assert!(spec.prompt.contains("CSV"));
     assert_eq!(h.task(&task).await.status, TaskStatus::InProgress);
+}
+
+#[tokio::test]
+async fn a_failed_mark_ready_can_be_retried() {
+    let h = H::new();
+    let row = h.feature("ready").await;
+    h.call(Command::RowUpdate {
+        id: row,
+        patch: RowPatch {
+            pr: Some(Some(pr_ref())),
+            ..Default::default()
+        },
+    })
+    .await;
+    *h.provider.fail_acts.lock().unwrap() = 2;
+    let human = h
+        .tasks()
+        .await
+        .into_iter()
+        .find(|t| t.kind == TaskKind::HumanReview)
+        .unwrap();
+    h.call(Command::TaskClose {
+        id: human.id,
+        resolution: Resolution::Done,
+        note: None,
+    })
+    .await;
+    // The background attempt fails and says so.
+    h.until(|| async {
+        h.notifications()
+            .await
+            .iter()
+            .any(|n| n.title.starts_with("Could not mark o/app #7 ready"))
+    })
+    .await;
+    // An explicit retry fails with the reason, and a second one goes through.
+    let err = h
+        .engine
+        .call(Command::PrMarkReady { pr: pr_ref() })
+        .await
+        .unwrap_err();
+    assert!(err.message.contains("502"), "{}", err.message);
+    h.until(|| async { h.provider.actions.lock().unwrap().len() == 2 })
+        .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        h.call(Command::PrMarkReady { pr: pr_ref() }).await,
+        Reply::Ok
+    );
+    assert_eq!(h.provider.actions.lock().unwrap().len(), 3);
+    // Done now: a further request is a no-op.
+    h.call(Command::PrMarkReady { pr: pr_ref() }).await;
+    assert_eq!(h.provider.actions.lock().unwrap().len(), 3);
 }
