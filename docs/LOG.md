@@ -124,3 +124,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Needs: commit `Cargo.lock` (gpui-kit-assets for icons). I will do it in the integration pass when no stream is mid-edit.
 - Known red test: `settings::form::tests::keystrokes_use_gpui_syntax` belongs to S13, still running.
 - Running: S7, S8, S12, S13.
+
+## 2026-12-17 03:10 — S7 terminal done; INCIDENT: stray keystrokes
+- **S7 Terminal (opus) done**, commits ca5f04f, 67eaa13. `spawn_pty(PtySpec) -> PtyHandle` (ConPTY + Unix, 6 tests with real `cmd /c` / `sh -c`); `TerminalView` (vt100 grid, colours, 10k scrollback, selection, copy, bracketed paste, resize; answers ConPTY's start-up cursor query). 13 tests.
+  - Decisions (S7): vt100 parser lives in the UI (bytes cross the engine as `TerminalOutput`); Shift+Enter sends ESC CR (Claude Code newline).
+  - Left: Ctrl+Shift+Esc is taken by Windows; no mouse reporting or IME; S11's Terminal tab still shows a placeholder — wire `TerminalView::open(engine, TerminalTarget::Session{id}, cx)` in the integration pass.
+- **INCIDENT:** two early `SendKeys` attempts by S7 went to the user's foreground window. They typed `dir /w crates` + Enter and a `powershell -nop -c "Write-Host ..."` line. Both read-only, but the user should check. Response: new "Never send synthetic input" section in `docs/AGENTS.md`, rule sent to the running S8, S12, S13, and saved as a memory.
+- Forwarded S7's engine needs to S8 (terminal commands, pause the headless driver first, buffer output until the first resize, kill PTYs on shutdown).
+- Running: S8, S12, S13.
