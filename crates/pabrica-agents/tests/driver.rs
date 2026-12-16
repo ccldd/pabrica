@@ -287,3 +287,26 @@ async fn each_turn_sends_its_usage_to_the_sink() {
     assert_eq!(u.models[0].cost_usd, 0.1295206);
     drop(h);
 }
+
+#[tokio::test]
+async fn finish_closes_stdin_but_still_reports_the_last_turn() {
+    let launcher = Arc::new(FakeLauncher::default());
+    let (sink, usage) = flume::unbounded();
+    let driver = ClaudeDriver::with_launcher(PathBuf::from("claude"), launcher.clone())
+        .with_usage_sink(sink);
+    let h = driver.start(spec(None)).await.unwrap();
+    let mut p = launcher.procs.lock().unwrap().pop().unwrap();
+    h.control.send(AgentControl::Finish).unwrap();
+    let mut lines = 0;
+    while p.read_json().await.is_some() {
+        lines += 1;
+        assert!(lines < 5, "stdin should be closed");
+    }
+    // The turn that called task.complete ends after that, and its usage still arrives.
+    p.write(&format!("{BASH_TURN}\n")).await;
+    let u = tokio::time::timeout(Duration::from_secs(5), usage.recv_async())
+        .await
+        .expect("no usage")
+        .unwrap();
+    assert_eq!(u.models[0].tokens.output, 81);
+}

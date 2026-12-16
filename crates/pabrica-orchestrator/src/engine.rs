@@ -796,7 +796,7 @@ impl Core {
     fn effect(&mut self, e: Effect) {
         match e {
             Effect::Control(s, msg) => {
-                let stop = msg == AgentControl::Stop;
+                let stop = msg.ends_session();
                 if let Some(c) = self.controls.get(&s) {
                     let _ = c.send(msg);
                 }

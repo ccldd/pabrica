@@ -716,6 +716,16 @@ async fn task_agents_may_report_without_asking_and_cards_show_one_tool_name() {
 }
 
 #[tokio::test]
+async fn a_completed_task_lets_its_last_turn_finish_so_usage_is_kept() {
+    let h = H::new();
+    h.feature("u").await;
+    h.sessions(1).await;
+    h.finish(0).await;
+    h.control_sent(0, |c| *c == AgentControl::Finish).await;
+    assert!(!h.driver.controls(0).contains(&AgentControl::Stop));
+}
+
+#[tokio::test]
 async fn a_heredoc_report_runs_without_asking_but_other_commands_still_ask() {
     let h = H::new();
     h.feature("h").await;

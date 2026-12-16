@@ -157,6 +157,15 @@ pub enum AgentControl {
     Interrupt,
     /// Ends the process.
     Stop,
+    /// Ends the process once its turn is over, so the turn's usage is still reported.
+    Finish,
+}
+
+impl AgentControl {
+    /// Stop or Finish: the engine lets go of the session either way.
+    pub fn ends_session(&self) -> bool {
+        matches!(self, AgentControl::Stop | AgentControl::Finish)
+    }
 }
 
 #[derive(Debug, thiserror::Error)]

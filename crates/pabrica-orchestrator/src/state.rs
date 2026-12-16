@@ -637,12 +637,12 @@ impl State {
 
     // ---- sessions ----
 
-    /// A session whose task is done: stop the process and free its slot.
+    /// A session whose task is done: free its slot, and end the process after its turn.
     fn finish_session(&mut self, id: &SessionId, now: Timestamp) {
         if self.live.contains(id) {
             self.out
                 .effects
-                .push(Effect::Control(id.clone(), AgentControl::Stop));
+                .push(Effect::Control(id.clone(), AgentControl::Finish));
         }
         self.end_session(id, now);
     }

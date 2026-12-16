@@ -19,6 +19,8 @@ pub const TAKEOVER_RESUME_PROMPT: &str =
     "The human took over for a while. Check the current state and continue.";
 /// How long `Stop` waits for a clean exit before killing the process.
 pub const STOP_GRACE: Duration = Duration::from_secs(5);
+/// How long `Finish` lets the last turn run before killing the process.
+pub const FINISH_GRACE: Duration = Duration::from_secs(120);
 
 /// What a stored session becomes when pabrica starts.
 pub fn state_after_restart(state: SessionState) -> SessionState {
@@ -252,6 +254,11 @@ pub(crate) async fn run_session(
                         // Closing stdin ends a stream-json session cleanly.
                         stdin = None;
                         kill_at.get_or_insert(tokio::time::Instant::now() + STOP_GRACE);
+                    }
+                    AgentControl::Finish => {
+                        // The same, but the turn after `task.complete` gets time to end and report usage.
+                        stdin = None;
+                        kill_at.get_or_insert(tokio::time::Instant::now() + FINISH_GRACE);
                     }
                 }
             },
