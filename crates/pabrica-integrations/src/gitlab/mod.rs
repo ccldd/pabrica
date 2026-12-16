@@ -614,7 +614,7 @@ impl Provider for GitlabProvider {
                     None => Ok(()),
                 }
             }
-            ProviderAction::Merge { pr, method } => {
+            ProviderAction::Merge { pr, method, sha } => {
                 let squash = match method {
                     MergeMethod::Merge => false,
                     MergeMethod::Squash => true,
@@ -627,8 +627,13 @@ impl Provider for GitlabProvider {
                 };
                 let mut body = serde_json::json!({ "squash": squash });
                 // Refuse to merge a commit we have not seen: GitLab answers 409 if the head moved.
-                if let Some(s) = self.snapshots.get(&pr).filter(|s| !s.head_sha.is_empty()) {
-                    body["sha"] = s.head_sha.into();
+                let seen = self
+                    .snapshots
+                    .get(&pr)
+                    .map(|s| s.head_sha)
+                    .filter(|s| !s.is_empty());
+                if let Some(s) = sha.or(seen) {
+                    body["sha"] = s.into();
                 }
                 let url = self.mr_api(&pr, "/merge");
                 match self.client.send(Method::Put, &url, Some(&body)).await {

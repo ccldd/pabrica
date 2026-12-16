@@ -689,6 +689,7 @@ async fn merge_puts_to_the_merge_endpoint_pinned_to_the_seen_sha() {
     gl.act(ProviderAction::Merge {
         pr: web42(),
         method: MergeMethod::Squash,
+        sha: None,
     })
     .await
     .unwrap();
@@ -699,6 +700,7 @@ async fn merge_puts_to_the_merge_endpoint_pinned_to_the_seen_sha() {
         .act(ProviderAction::Merge {
             pr: web42(),
             method: MergeMethod::Rebase,
+            sha: None,
         })
         .await;
     assert!(rebase.is_err());
@@ -714,6 +716,7 @@ async fn merge_puts_to_the_merge_endpoint_pinned_to_the_seen_sha() {
         .act(ProviderAction::Merge {
             pr: web42(),
             method: MergeMethod::Merge,
+            sha: None,
         })
         .await
         .unwrap_err();

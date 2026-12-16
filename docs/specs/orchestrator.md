@@ -116,7 +116,7 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **Sessions:** one retry with resume, then Blocked AgentFailed. A silent turn end asks me (D9). Questions and permissions block on me and resume the same session.
 - **Restart:** Running sessions with a Claude id resume with "Continue where you stopped."
 - **Integrations:** event dedupe, PR linking by branch, PR review rows from review requests (auto-close on merge), AB# links, cleanup after merge, CI repair superseded by a green commit.
-- **Merge** only after `app.confirm` (D11). `pr.mark_ready` is idempotent; closing human review marks the PR ready once. A failed mark-ready forgets the attempt, so `pr.mark_ready` retries it without a restart; a failure in the background raises a notification.
+- **Merge** only from the app window, only with an open Merge task, and only after `app.confirm` (D11). The merge sends the head SHA of that task's merge-ready event. If the head moved since, the Merge task is superseded and `pr.merge` fails with `conflict`; a new Merge task comes with the next merge-ready event. Fresh PR detail with a new head also supersedes it. `pr.mark_ready` is idempotent; closing human review marks the PR ready once. A failed mark-ready forgets the attempt, so `pr.mark_ready` retries it without a restart; a failure in the background raises a notification.
 - **Send back:** `task.reopen` with a note passes the note to the agent.
 - **Terminal:** `terminal.*` takes a session over (headless stopped, D8), buffers output until the first resize, and hands the task back when the PTY exits. PTYs die on shutdown.
 - **App wiring:** `start_from_system()` builds config, store, a `StoreProviders` factory, the Claude driver, worktrees, toasts and autostart.

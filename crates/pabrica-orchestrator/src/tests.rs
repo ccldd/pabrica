@@ -1001,6 +1001,7 @@ async fn a_refused_token_is_not_polled_every_interval() {
 #[tokio::test]
 async fn an_unanswered_merge_confirm_expires() {
     let h = H::new();
+    merge_ready(&h).await;
     let engine = h.engine.clone();
     let merge = tokio::spawn(async move {
         engine
@@ -2056,6 +2057,7 @@ async fn the_socket_cannot_merge_confirm_or_close_my_review() {
         assert_eq!(e.code, ErrorCode::Forbidden, "{m}");
     }
     assert_eq!(h.task(&review).await.status, TaskStatus::Waiting);
+    merge_ready(&h).await;
     // A merge from the window asks the window, not socket clients.
     let engine = h.engine.clone();
     tokio::spawn(async move {
@@ -2075,5 +2077,101 @@ async fn the_socket_cannot_merge_confirm_or_close_my_review() {
         !socket_events
             .drain()
             .any(|e| matches!(e, Event::ConfirmRequest { .. }))
+    );
+}
+
+/// A feature row whose PR is merge-ready at `abc`, with only the Merge task open.
+async fn merge_ready(h: &H) -> RowId {
+    let row = h.feature("merge me").await;
+    h.provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(pr_ref(), detail(PrState::Open, "x", ""));
+    h.call(Command::RowUpdate {
+        id: row.clone(),
+        patch: RowPatch {
+            pr: Some(Some(pr_ref())),
+            ..Default::default()
+        },
+    })
+    .await;
+    for t in h.tasks().await {
+        let _ = h
+            .engine
+            .call(Command::TaskClose {
+                id: t.id,
+                resolution: Resolution::Done,
+                note: None,
+            })
+            .await;
+    }
+    h.integrate(EventKind::PrMergeReady {
+        head_sha: "abc".into(),
+    });
+    h.until(|| async {
+        h.tasks()
+            .await
+            .iter()
+            .any(|t| t.kind == TaskKind::Merge && t.is_open())
+    })
+    .await;
+    row
+}
+
+#[tokio::test]
+async fn merge_sends_the_approved_head_and_refuses_a_moved_one() {
+    let h = H::new();
+    merge_ready(&h).await;
+    // A repair agent pushed after merge-ready: the PR head is now `def`.
+    let mut moved = detail(PrState::Open, "x", "");
+    moved.snapshot.head_sha = "def".into();
+    h.provider.details.lock().unwrap().insert(pr_ref(), moved);
+    h.call(Command::PrRefresh { pr: pr_ref() }).await;
+    let merge = Command::PrMerge {
+        pr: pr_ref(),
+        method: MergeMethod::Squash,
+    };
+    h.until(|| async {
+        h.tasks()
+            .await
+            .iter()
+            .all(|t| t.kind != TaskKind::Merge || t.resolution == Some(Resolution::Superseded))
+    })
+    .await;
+    let err = h.engine.call(merge.clone()).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Conflict);
+    assert!(h.provider.actions.lock().unwrap().is_empty());
+    // The new head turns merge-ready: Merge is raised again, pinned to `def`.
+    h.integrate(EventKind::PrMergeReady {
+        head_sha: "def".into(),
+    });
+    h.until(|| async {
+        h.tasks()
+            .await
+            .iter()
+            .any(|t| t.kind == TaskKind::Merge && t.is_open())
+    })
+    .await;
+    let engine = h.engine.clone();
+    let pending = tokio::spawn(async move { engine.call(merge).await });
+    let confirm = loop {
+        if let Ok(Event::ConfirmRequest { id, .. }) = h.events.recv_async().await {
+            break id;
+        }
+    };
+    h.call(Command::AppConfirm {
+        id: confirm,
+        allow: true,
+    })
+    .await;
+    let _ = pending.await;
+    assert_eq!(
+        h.provider.actions.lock().unwrap()[0],
+        ProviderAction::Merge {
+            pr: pr_ref(),
+            method: MergeMethod::Squash,
+            sha: Some("def".into()),
+        }
     );
 }

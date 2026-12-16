@@ -713,16 +713,24 @@ impl Provider for GithubProvider {
                     None => Ok(()),
                 }
             }
-            ProviderAction::Merge { pr, method } => {
+            ProviderAction::Merge { pr, method, sha } => {
                 let url = self.api(&format!("/repos/{}/pulls/{}/merge", pr.repo, pr.number));
                 let method = match method {
                     pabrica_core::MergeMethod::Merge => "merge",
                     pabrica_core::MergeMethod::Squash => "squash",
                     pabrica_core::MergeMethod::Rebase => "rebase",
                 };
-                let body = serde_json::json!({ "merge_method": method });
-                self.client.send(Method::Put, &url, Some(&body)).await?;
-                Ok(())
+                let mut body = serde_json::json!({ "merge_method": method });
+                if let Some(sha) = sha {
+                    body["sha"] = sha.into();
+                }
+                match self.client.send(Method::Put, &url, Some(&body)).await {
+                    Ok(_) => Ok(()),
+                    Err(crate::HttpError::Status { status: 409, .. }) => Err(ProviderError::Other(
+                        "merge refused: the PR head changed since you approved it".into(),
+                    )),
+                    Err(e) => Err(e.into()),
+                }
             }
         }
     }

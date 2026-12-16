@@ -235,6 +235,15 @@ impl State {
         }
         self.out.changes.push(Change::Pr(d.snapshot.clone()));
         self.board_changed(EntityRef::Pr(pr.clone()));
+        // New commits since merge-ready: that Merge task no longer matches what I would merge.
+        if !d.from_cache
+            && self
+                .tasks
+                .iter()
+                .any(|t| t.kind == TaskKind::Merge && t.is_open())
+        {
+            let _ = self.approved_merge_sha(&pr, now);
+        }
         let me = self.me_on(&pr.provider);
         if !me.login.is_empty()
             && !me.login.eq_ignore_ascii_case(&d.author)

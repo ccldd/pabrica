@@ -20,7 +20,12 @@ pub struct Tracked {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ProviderAction {
     MarkReady(PrRef),
-    Merge { pr: PrRef, method: MergeMethod },
+    /// `sha` is the head I approved; the host refuses the merge if the head moved.
+    Merge {
+        pr: PrRef,
+        method: MergeMethod,
+        sha: Option<String>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]

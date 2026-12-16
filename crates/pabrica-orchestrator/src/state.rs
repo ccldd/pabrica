@@ -338,6 +338,61 @@ impl State {
         self.prs.iter().find(|p| &p.pr == pr)
     }
 
+    /// The head I was asked to merge: the commit of the open Merge task's merge-ready event.
+    ///
+    /// If new commits landed since, the task is superseded: a fresh one comes with the next
+    /// merge-ready event, so I review the new head first (review finding 5).
+    pub fn approved_merge_sha(
+        &mut self,
+        pr: &PrRef,
+        now: Timestamp,
+    ) -> Result<String, EngineError> {
+        let merges: Vec<(TaskId, Option<String>)> = self
+            .tasks
+            .iter()
+            .filter(|t| t.kind == TaskKind::Merge && t.is_open())
+            .filter(|t| self.row(&t.row_id).is_ok_and(|r| r.pr.as_ref() == Some(pr)))
+            .map(|t| (t.id.clone(), merge_sha(t)))
+            .collect();
+        if merges.is_empty() {
+            return Err(EngineError::new(
+                ErrorCode::Conflict,
+                "This PR has no open Merge task",
+            ));
+        }
+        let head = self
+            .pr_snapshot(pr)
+            .map(|s| s.head_sha.clone())
+            .filter(|h| !h.is_empty());
+        let mut approved = None;
+        for (id, sha) in merges {
+            match (&head, sha) {
+                (Some(h), Some(s)) if *h != s => {
+                    let _ = self.move_task(
+                        &id,
+                        TaskStatus::Closed,
+                        TransitionCause::Close {
+                            resolution: Resolution::Superseded,
+                        },
+                        now,
+                    );
+                }
+                (_, Some(s)) => approved = Some(s),
+                (_, None) => {}
+            }
+        }
+        approved.ok_or_else(|| {
+            EngineError::new(
+                ErrorCode::Conflict,
+                format!(
+                    "New commits landed after this PR was ready to merge. Merge comes back for \
+                     your review when {} is ready.",
+                    short_sha(head.as_deref().unwrap_or_default())
+                ),
+            )
+        })
+    }
+
     pub fn orchestrator(&self) -> OrchestratorState {
         OrchestratorState {
             paused: self.paused,
@@ -1731,5 +1786,20 @@ fn with_note(prompt: String, note: Option<String>) -> String {
     match note {
         Some(n) => format!("{prompt}\n\n{n}"),
         None => prompt,
+    }
+}
+
+fn short_sha(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
+}
+
+/// The commit a Merge task was raised for, from its merge-ready event key.
+fn merge_sha(t: &Task) -> Option<String> {
+    match &t.origin {
+        TaskOrigin::Event { key } => key
+            .rsplit_once("merge_ready@")
+            .map(|(_, s)| s.to_owned())
+            .filter(|s| !s.is_empty()),
+        _ => None,
     }
 }

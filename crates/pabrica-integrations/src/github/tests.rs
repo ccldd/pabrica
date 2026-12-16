@@ -581,12 +581,32 @@ async fn merge_puts_to_the_merge_endpoint() {
     gh.act(ProviderAction::Merge {
         pr: pr("acme/web", 12),
         method: MergeMethod::Squash,
+        sha: Some("abc123".into()),
     })
     .await
     .unwrap();
     let req = &fake.requests()[0];
     let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
-    assert_eq!(body, serde_json::json!({"merge_method": "squash"}));
+    assert_eq!(
+        body,
+        serde_json::json!({"merge_method": "squash", "sha": "abc123"})
+    );
+
+    let moved = FakeTransport::new();
+    moved.on(
+        Method::Put,
+        &url,
+        json(409, r#"{"message":"Head branch was modified"}"#),
+    );
+    let err = provider(&moved)
+        .act(ProviderAction::Merge {
+            pr: pr("acme/web", 12),
+            method: MergeMethod::Squash,
+            sha: Some("abc123".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("head changed"));
 
     let refused = FakeTransport::new();
     refused.on(
@@ -598,6 +618,7 @@ async fn merge_puts_to_the_merge_endpoint() {
         .act(ProviderAction::Merge {
             pr: pr("acme/web", 12),
             method: MergeMethod::Merge,
+            sha: None,
         })
         .await
         .unwrap_err();

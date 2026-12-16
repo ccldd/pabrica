@@ -155,7 +155,7 @@ struct Core {
     controls: HashMap<SessionId, flume::Sender<AgentControl>>,
     tracked: watch::Sender<Tracked>,
     /// Merges waiting for the human to confirm, with when each was asked.
-    confirms: HashMap<String, (PrRef, MergeMethod, ReplyTx, Timestamp)>,
+    confirms: HashMap<String, (PrRef, MergeMethod, String, ReplyTx, Timestamp)>,
     last_orch: Option<OrchestratorState>,
     setup_lock: Arc<tokio::sync::Mutex<()>>,
     terminals: HashMap<TerminalId, Term>,
@@ -252,6 +252,10 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
     for t in core.terminals.values() {
         let _ = t.input.send(PtyInput::Kill);
     }
+}
+
+fn short(sha: &str) -> &str {
+    sha.get(..7).unwrap_or(sha)
 }
 
 fn permission_mode(s: &str) -> PermissionMode {
@@ -433,11 +437,11 @@ impl Core {
         let old: Vec<String> = self
             .confirms
             .iter()
-            .filter(|(_, c)| c.3 < cutoff)
+            .filter(|(_, c)| c.4 < cutoff)
             .map(|(id, _)| id.clone())
             .collect();
         for id in old {
-            if let Some((_, _, reply, _)) = self.confirms.remove(&id) {
+            if let Some((_, _, _, reply, _)) = self.confirms.remove(&id) {
                 let msg = "The merge was not confirmed in time";
                 let _ = reply.send(Err(EngineError::new(ErrorCode::Denied, msg)));
             }
@@ -894,33 +898,58 @@ impl Core {
                 }
             }
             PrMerge { pr, method } => {
-                // Only the human merges (D11): every merge waits for an `app.confirm`.
+                // Only the human merges (D11), only the head they approved, after an `app.confirm`.
+                let sha = match self.state.approved_merge_sha(&pr, now) {
+                    Ok(sha) => sha,
+                    Err(e) => {
+                        let _ = reply.send(Err(e));
+                        return;
+                    }
+                };
                 let id = NotificationId::new().0;
                 self.bus.publish(Event::ConfirmRequest {
                     id: id.clone(),
-                    title: format!("Merge {} #{}?", pr.repo, pr.number),
+                    title: format!("Merge {} #{} at {}?", pr.repo, pr.number, short(&sha)),
                     command: Box::new(PrMerge {
                         pr: pr.clone(),
                         method,
                     }),
                 });
-                self.confirms.insert(id, (pr, method, reply, now));
+                self.confirms.insert(id, (pr, method, sha, reply, now));
                 return;
             }
             AppConfirm { id, allow } => match self.confirms.remove(&id) {
-                Some((pr, method, waiting, _)) => {
-                    if allow {
-                        let merged = IntegrationEvent::new(
-                            EntityRef::Pr(pr.clone()),
-                            EventKind::PrMerged,
-                            now,
-                        );
-                        self.act(ProviderAction::Merge { pr, method }, waiting, Some(merged));
+                Some((pr, method, sha, waiting, _)) => {
+                    // The head may have moved while the dialog was open.
+                    let check = if allow {
+                        self.state.approved_merge_sha(&pr, now)
                     } else {
-                        let _ = waiting.send(Err(EngineError::new(
+                        Err(EngineError::new(
                             ErrorCode::Denied,
                             "The merge was not confirmed",
-                        )));
+                        ))
+                    };
+                    match check {
+                        Ok(now_sha) if now_sha == sha => {
+                            let merged = IntegrationEvent::new(
+                                EntityRef::Pr(pr.clone()),
+                                EventKind::PrMerged,
+                                now,
+                            );
+                            let sha = Some(sha);
+                            self.act(
+                                ProviderAction::Merge { pr, method, sha },
+                                waiting,
+                                Some(merged),
+                            );
+                        }
+                        Ok(_) => {
+                            let e = EngineError::new(ErrorCode::Conflict, "The PR head changed");
+                            let _ = waiting.send(Err(e));
+                        }
+                        Err(e) => {
+                            let _ = waiting.send(Err(e));
+                        }
                     }
                     Ok(Reply::Ok)
                 }
