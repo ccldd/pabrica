@@ -1001,8 +1001,15 @@ impl State {
                     content_md: summary,
                     path: None,
                 };
-                for a in std::iter::once(summary).chain(artifacts) {
-                    self.add_artifact(row_id.clone(), Some(id.clone()), a, now);
+                // One copy per report: skip a Summary that repeats a named artifact, and
+                // replace rather than add when the same report arrives again.
+                let repeats = artifacts
+                    .iter()
+                    .any(|a| a.content_md.trim() == summary.content_md.trim());
+                let summary =
+                    (!repeats && !summary.content_md.trim().is_empty()).then_some(summary);
+                for a in summary.into_iter().chain(artifacts) {
+                    self.put_artifact(row_id.clone(), Some(id.clone()), a, now);
                 }
                 self.move_task(
                     &id,

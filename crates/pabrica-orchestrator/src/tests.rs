@@ -2643,3 +2643,40 @@ async fn sending_back_develop_reruns_review_and_test_before_human_review() {
     h.status_is(&human, TaskStatus::Blocked).await;
     assert_eq!(h.driver.count(), 8);
 }
+
+#[tokio::test]
+async fn a_report_stores_one_summary_and_a_resend_replaces_it() {
+    let h = H::new();
+    let row = h.feature("Export").await;
+    h.sessions(1).await;
+    let id = h.driver.task_of(0);
+    let report = |summary: &str, body: &str| Command::TaskComplete {
+        id: id.clone(),
+        summary: summary.into(),
+        artifacts: vec![NewArtifact {
+            row_id: None,
+            task_id: None,
+            kind: ArtifactKind::Research,
+            title: "Findings".into(),
+            content_md: body.into(),
+            path: None,
+        }],
+    };
+    h.call(report("CSV needs a writer.", "CSV needs a writer.\n"))
+        .await;
+    let a = h.artifacts(&row).await;
+    assert_eq!(a.len(), 1, "the Summary repeated the named artifact: {a:?}");
+    assert_eq!(a[0].title, "Findings");
+
+    h.call(Command::TaskReopen {
+        id: id.clone(),
+        note: None,
+    })
+    .await;
+    h.call(report("Short version.", "Long findings v2")).await;
+    let a = h.artifacts(&row).await;
+    let titles: Vec<&str> = a.iter().map(|a| a.title.as_str()).collect();
+    assert_eq!(titles.len(), 2, "{titles:?}");
+    assert!(titles.contains(&"Summary") && titles.contains(&"Findings"));
+    assert!(a.iter().any(|a| a.content_md == "Long findings v2"));
+}
