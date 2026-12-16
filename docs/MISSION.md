@@ -31,3 +31,7 @@ The user will switch this session off and resume it later. Keep `docs/LOG.md` as
 - **Fable** is allowed for planning and design only: PLAN.md, specs, architecture, orchestrator design, reviewing plans.
 - **Opus** strictly for everything else: implementation, tests, CI, docs, refactors. Set `model: "opus"` on every implementation or test subagent. Never use Sonnet or Haiku.
 - Record which model did what in docs/LOG.md.
+
+## GitHub account (added by Butler)
+
+NEVER run `gh auth switch`. It changes the active account for every session on this PC and broke work sessions. Use the ccldd account per command only: `GH_TOKEN=$(gh auth token --user ccldd) gh ...` (PowerShell: `$env:GH_TOKEN = gh auth token --user ccldd`, scoped to that command or script), and push with `git -c credential.helper= -c credential.helper='!gh auth git-credential' ...` using that token, or the repo-local credential.username override. Leave the active account as lindsenC-gallagher.

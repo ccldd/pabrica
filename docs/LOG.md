@@ -44,3 +44,10 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Checked: without `GH_TOKEN`, the helper returns no credential for username ccldd, so a plain push fails rather than pushing as the work account.
 - Updated `docs/AGENTS.md` push step and messaged the running S0 agent.
 - The CI scope fix for the user changes to: `gh auth refresh -h github.com -s workflow --user ccldd`. I did not run it, because it's interactive and it's their account.
+
+## 2026-12-16 23:00 — S0 landed; wave 1 starting
+- **S0 (opus) done**: commits b9228fe, 1cac93d, fed183d. pabrica-core has the types, rules, 90-variant `Command` protocol, `EngineHandle` and `FakeEngine` (feature `fixtures`). Every crate is scaffolded with stub files. Deps: rusqlite 0.44, serde-saphyr 3.1 (serde_yaml is archived), keyring 4.2, reqwest 0.13, tokio 1.54, flume 0.12, interprocess 2.4, portable-pty 0.9, vt100 0.18, notify 9, notify-rust 4.19, auto-launch 0.6.
+- Verified by me: 66 tests pass, the build is clean, and the window shows the four status columns with phase steppers and red blocked cards (screenshot checked).
+- Committed the user's `docs/MISSION.md` edit (GitHub account section).
+- Spawning **wave 1 (all opus)**: S1 store, S2 config, S3 GitHub, S6 Claude driver, S8 orchestrator + engine, S9 API, S10 UI shell, S11 board + detail.
+- Held for wave 2 (to limit pabrica-ui churn and wait on S3's http.rs): S4 ADO, S5 GitLab, S7 terminal, S12 todo/history, S13 settings/chat.
