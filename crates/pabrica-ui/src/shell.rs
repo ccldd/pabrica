@@ -255,10 +255,11 @@ impl Workspace {
         self.detail = detail_target(self.open.as_ref()).map(|target| {
             let pane = cx.new(|cx| DetailPane::new(self.engine.clone(), target, cx));
             let sub = cx.subscribe_in(&pane, window, |this, _, ev: &DetailEvent, window, cx| {
-                this.detail = None;
-                if *ev == DetailEvent::FocusBoard || *ev == DetailEvent::Close {
-                    window.focus(&this.focus, cx);
+                // FocusBoard only moves focus, so a released terminal keeps its pane.
+                if *ev == DetailEvent::Close {
+                    this.detail = None;
                 }
+                window.focus(&this.focus, cx);
                 cx.notify();
             });
             window.focus(&pane.focus_handle(cx), cx);

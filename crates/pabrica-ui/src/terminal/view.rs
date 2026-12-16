@@ -91,10 +91,10 @@ impl TerminalView {
                     Outgoing::Bytes(bytes) => Command::TerminalInput { id, bytes },
                     Outgoing::Resize(size) => Command::TerminalResize { id, size },
                 };
-                if let Err(e) = engine.call(command).await {
-                    if e.code == pabrica_core::ErrorCode::Stopped {
-                        return;
-                    }
+                if let Err(e) = engine.call(command).await
+                    && e.code == pabrica_core::ErrorCode::Stopped
+                {
+                    return;
                 }
             }
             let _ = engine.call(Command::TerminalClose { id }).await;
@@ -154,16 +154,6 @@ impl TerminalView {
             _intercept: intercept,
             _watch: watch,
         }
-    }
-
-    /// Whether the program has ended, and its exit code if known.
-    pub fn exited(&self) -> Option<Option<i32>> {
-        self.exited
-    }
-
-    /// The whole screen as plain text, for tests and copy-all.
-    pub fn screen_text(&self) -> String {
-        self.parser.screen().contents()
     }
 
     fn apply(&mut self, batch: Vec<Event>, cx: &mut Context<Self>) {

@@ -153,14 +153,55 @@ pub(super) fn task_body(
     match pane.tab {
         0 => task_overview(pane, reply, cx).into_any_element(),
         1 => task_session(pane, reply, cx).into_any_element(),
-        _ => v_flex()
+        _ => task_terminal(pane, cx),
+    }
+}
+
+fn task_terminal(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyElement {
+    let has_session = pane.task.as_ref().is_some_and(|t| t.session.is_some());
+    let Some(term) = pane.terminal().cloned() else {
+        return v_flex()
             .gap_2()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
-            .child("The embedded terminal is not here yet.")
-            .child("It will run `claude --resume` on this session in a terminal you can type in.")
-            .into_any_element(),
-    }
+            .child(if has_session {
+                "Take over runs `claude --resume` on this session in a terminal you can type in."
+            } else {
+                "This task has no session yet, so there is nothing to take over."
+            })
+            .child(
+                h_flex().child(
+                    Button::new("take-over-tab")
+                        .label("Take over")
+                        .small()
+                        .primary()
+                        .disabled(!has_session)
+                        .on_click(cx.listener(|this, _, window, cx| this.take_over(window, cx))),
+                ),
+            )
+            .into_any_element();
+    };
+    v_flex()
+        .size_full()
+        .child(
+            h_flex()
+                .px_2()
+                .py_1()
+                .gap_2()
+                .justify_between()
+                .text_xs()
+                .text_color(cx.theme().muted_foreground)
+                .child("You have this session. Hand back to let the agent carry on.")
+                .child(
+                    Button::new("hand-back")
+                        .label("Hand back")
+                        .small()
+                        .ghost()
+                        .on_click(cx.listener(|this, _, _, cx| this.hand_back(cx))),
+                ),
+        )
+        .child(div().flex_1().min_h_0().child(term))
+        .into_any_element()
 }
 
 fn task_overview(
@@ -507,8 +548,8 @@ fn task_session(
                 .label("Take over in terminal")
                 .small()
                 .ghost()
-                .disabled(true)
-                .tooltip("Arrives with the embedded terminal"),
+                .disabled(t.session.is_none())
+                .on_click(cx.listener(|this, _, window, cx| this.take_over(window, cx))),
         ),
     )
 }

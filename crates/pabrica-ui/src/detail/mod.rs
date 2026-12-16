@@ -14,11 +14,13 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{ActiveTheme, v_flex};
 use pabrica_core::{
     AgentEventRecord, Command, EngineError, EngineHandle, EntityRef, PrDetail, PrRef, PrSnapshot,
-    Reply, Resolution, RowDetail, RowId, TaskDetail, TaskId, TaskKind, Topic, Topics,
-    WorkItemDetail, WorkItemRef, WorkItemSnapshot,
+    Reply, Resolution, RowDetail, RowId, TaskDetail, TaskId, TaskKind, TerminalTarget, Topic,
+    Topics, WorkItemDetail, WorkItemRef, WorkItemSnapshot,
 };
 
 pub use session::{PendingPermission, pending_permission};
+
+use crate::terminal::{TerminalEvent, TerminalView};
 
 /// What the pane shows. PR and work item targets are for history and the palette to open.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -62,6 +64,10 @@ pub const TASK_TABS: [&str; 3] = ["Overview", "Session", "Terminal"];
 pub const ROW_TAB_PR: usize = 4;
 pub const ROW_TAB_WI: usize = 5;
 pub const TASK_TAB_SESSION: usize = 1;
+pub const TASK_TAB_TERMINAL: usize = 2;
+/// Preferred and smallest width of the pane.
+pub const DETAIL_W: f32 = 520.0;
+pub const DETAIL_MIN_W: f32 = 360.0;
 
 /// What the pane tells its host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +92,8 @@ pub struct DetailPane {
     error: Option<String>,
     status: Option<String>,
     reply: Option<Entity<InputState>>,
+    /// The taken-over session; dropping it hands the session back.
+    terminal: Option<(Entity<TerminalView>, Subscription)>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _watch: Task<()>,
@@ -132,6 +140,7 @@ impl DetailPane {
             error: None,
             status: None,
             reply: None,
+            terminal: None,
             focus: cx.focus_handle(),
             _subs: Vec::new(),
             _watch: watch,
@@ -157,6 +166,7 @@ impl DetailPane {
             self.remote_note = None;
             self.status = None;
             self.tab = 0;
+            self.terminal = None;
         }
         self.target = target;
         self.error = None;
@@ -421,6 +431,56 @@ impl DetailPane {
         self.run(vec![cmd], if allow { "Allowed" } else { "Denied" }, cx);
     }
 
+    /// Opens `claude --resume` on the task's session in the Terminal tab and focuses it.
+    pub fn take_over(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let session = self
+            .task
+            .as_ref()
+            .and_then(|t| t.session.as_ref())
+            .map(|s| s.id.clone());
+        let Some(id) = session else {
+            self.status = Some("This task has no session to take over".into());
+            cx.notify();
+            return;
+        };
+        self.tab = TASK_TAB_TERMINAL;
+        if self.terminal.is_none() {
+            let engine = self.engine.clone();
+            let term = cx.new(|cx| TerminalView::open(engine, TerminalTarget::Session { id }, cx));
+            let sub = cx.subscribe(&term, |this, _, ev: &TerminalEvent, cx| {
+                match ev {
+                    TerminalEvent::Exited { code } => {
+                        this.status = Some(match code {
+                            Some(c) => format!("Terminal exited with code {c}"),
+                            None => "Terminal exited".into(),
+                        })
+                    }
+                    TerminalEvent::Failed(e) => this.error = Some(e.clone()),
+                    TerminalEvent::ReleaseFocus => cx.emit(DetailEvent::FocusBoard),
+                }
+                cx.notify();
+            });
+            self.terminal = Some((term, sub));
+        }
+        if let Some((term, _)) = &self.terminal {
+            term.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// Closes the terminal, which gives the session back to the headless driver.
+    pub fn hand_back(&mut self, cx: &mut Context<Self>) {
+        if self.terminal.take().is_some() {
+            self.status = Some("Handed back".into());
+        }
+        self.tab = TASK_TAB_SESSION;
+        cx.notify();
+    }
+
+    pub(crate) fn terminal(&self) -> Option<&Entity<TerminalView>> {
+        self.terminal.as_ref().map(|(t, _)| t)
+    }
+
     /// Shows the reply box and puts the cursor in it.
     pub fn focus_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let DetailTarget::Task(_) = self.target {
@@ -577,27 +637,41 @@ impl Render for DetailPane {
                     .child(s.clone()),
             );
         }
+        let terminal_tab =
+            matches!(self.target, DetailTarget::Task(_)) && self.tab == TASK_TAB_TERMINAL;
+        // A terminal sizes itself to its slot, so it must not sit in a scroll view.
+        let body = if terminal_tab && self.terminal.is_some() {
+            div()
+                .id("detail-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_hidden()
+                .child(body)
+        } else {
+            div()
+                .id("detail-body")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .p_3()
+                .child(body)
+        };
         v_flex()
             .id("detail-pane")
             .track_focus(&self.focus)
             .key_context("Detail")
-            .w(px(520.0))
+            // Narrows before the board does; see the layout notes in docs/specs/board.md.
+            .w(px(DETAIL_W))
+            .min_w(px(DETAIL_MIN_W))
+            .flex_shrink(1.)
             .h_full()
-            .flex_none()
+            .overflow_hidden()
             .border_l_1()
             .border_color(theme.border)
             .bg(theme.background)
             .child(views::header(self, cx))
             .child(views::tab_bar(self, cx))
-            .child(
-                div()
-                    .id("detail-body")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p_3()
-                    .child(body),
-            )
+            .child(body)
             .child(footer.pb_2())
     }
 }
