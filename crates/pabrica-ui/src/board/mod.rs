@@ -1,43 +1,74 @@
 //! The board: rows as lanes, tasks as cards in four status columns. Owned by stream S11.
 
+mod keys;
+mod nav;
+mod view;
+
+use std::collections::HashSet;
+use std::time::Duration;
+
 use gpui::{
-    Context, Hsla, IntoElement, ParentElement, Render, Styled, Task, Window, div, prelude::*, px,
+    AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Render, Subscription, Task,
+    Window,
 };
-use gpui_component::{ActiveTheme, h_flex, v_flex};
+use gpui_component::input::{InputEvent, InputState};
 use pabrica_core::{
-    BoardFilter, BoardSnapshot, Command, EngineHandle, Phase, Reply, RowView, TaskStatus, TaskView,
-    Topics,
+    Agent, BoardFilter, BoardSnapshot, Command, EngineHandle, Reply, Resolution, RowId, RowKind,
+    RowPatch, RowView, TaskId, TaskPatch, TaskStatus, TaskView, Topics,
 };
 
-use crate::theme::status_color;
+use crate::detail::{DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_WI};
+use nav::{Chip, Dir, Grid, Sel};
 
-const COL_W: f32 = 230.0;
-const ROW_HEADER_W: f32 = 300.0;
+/// What the quick-add bar is creating.
+#[derive(Clone, Debug, PartialEq)]
+enum FormKind {
+    Row,
+    Task(RowId),
+}
 
-/// Pipeline phases shown on the stepper; Proposed and Complete are its ends.
-const STEPS: [Phase; 6] = [
-    Phase::Research,
-    Phase::Plan,
-    Phase::Development,
-    Phase::Review,
-    Phase::Test,
-    Phase::HumanReview,
-];
+struct Form {
+    kind: FormKind,
+    input: Entity<InputState>,
+}
 
 pub struct BoardView {
     engine: EngineHandle,
     filter: BoardFilter,
     snapshot: Option<BoardSnapshot>,
     error: Option<String>,
+    status: Option<String>,
+    sel: Option<Sel>,
+    expanded: HashSet<RowId>,
+    agents: Vec<Agent>,
+    detail: Option<Entity<DetailPane>>,
+    form: Option<Form>,
+    /// The kind a quick-added row gets without a `kind:` prefix.
+    new_row_kind: RowKind,
+    search: Option<Entity<InputState>>,
+    focus: FocusHandle,
+    /// Take keyboard focus on the next render.
+    refocus: bool,
+    _subs: Vec<Subscription>,
     _watch: Task<()>,
+}
+
+impl Focusable for BoardView {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
 }
 
 impl BoardView {
     pub fn new(engine: EngineHandle, cx: &mut Context<Self>) -> Self {
+        keys::bind(cx);
         let events = engine.subscribe(Topics::board());
         let watch = cx.spawn(async move |this, cx| {
             while events.recv_async().await.is_ok() {
-                // Coalesce a burst of events into one refetch.
+                // Coalesce a burst of events into one refetch, as the spec's 100 ms debounce.
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
                 while events.try_recv().is_ok() {}
                 if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
                     break;
@@ -49,9 +80,21 @@ impl BoardView {
             filter: BoardFilter::default(),
             snapshot: None,
             error: None,
+            status: None,
+            sel: None,
+            expanded: HashSet::new(),
+            agents: Vec::new(),
+            detail: None,
+            form: None,
+            new_row_kind: RowKind::Feature,
+            search: None,
+            focus: cx.focus_handle(),
+            refocus: true,
+            _subs: Vec::new(),
             _watch: watch,
         };
         view.refresh(cx);
+        view.load_agents(cx);
         view
     }
 
@@ -63,6 +106,7 @@ impl BoardView {
             let _ = this.update(cx, |this, cx| {
                 match result {
                     Ok(Reply::Board(b)) => {
+                        this.sel = Grid::build(&b, &this.expanded).normalize(this.sel.as_ref());
                         this.snapshot = Some(b);
                         this.error = None;
                     }
@@ -74,185 +118,452 @@ impl BoardView {
         })
         .detach();
     }
+
+    fn load_agents(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Reply::Agents(a)) = engine.call(Command::AgentList).await {
+                let _ = this.update(cx, |this, _| this.agents = a);
+            }
+        })
+        .detach();
+    }
+
+    /// Sends commands in order and reports the first error; the engine's events trigger the refetch.
+    fn send(&mut self, cmds: Vec<Command>, done: impl Into<String>, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        let done = done.into();
+        cx.spawn(async move |this, cx| {
+            let mut failed = None;
+            for cmd in cmds {
+                if let Err(e) = engine.call(cmd).await {
+                    failed = Some(e.to_string());
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                match failed {
+                    Some(e) => this.error = Some(e),
+                    None => {
+                        this.error = None;
+                        this.status = Some(done);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn grid(&self) -> Option<Grid> {
+        self.snapshot
+            .as_ref()
+            .map(|s| Grid::build(s, &self.expanded))
+    }
+
+    fn row_view(&self, id: &RowId) -> Option<&RowView> {
+        self.snapshot
+            .as_ref()?
+            .rows
+            .iter()
+            .find(|r| &r.row.id == id)
+    }
+
+    fn task_view(&self, id: &TaskId) -> Option<(&RowView, &TaskView)> {
+        self.snapshot
+            .as_ref()?
+            .rows
+            .iter()
+            .find_map(|r| r.tasks.iter().find(|t| &t.task.id == id).map(|t| (r, t)))
+    }
+
+    fn selected_row(&self) -> Option<RowId> {
+        self.grid()?.row_of(self.sel.as_ref()?)
+    }
+
+    fn selected_task(&self) -> Option<TaskId> {
+        match &self.sel {
+            Some(Sel::Task(id)) => Some(id.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn select(&mut self, sel: Sel, cx: &mut Context<Self>) {
+        self.sel = Some(sel);
+        // An open pane follows the selection.
+        if self.detail.is_some() {
+            self.open_selected(cx);
+        }
+        cx.notify();
+    }
+
+    fn step(&mut self, dir: Dir, cx: &mut Context<Self>) {
+        if let Some(next) = self.grid().and_then(|g| g.step(self.sel.as_ref(), dir)) {
+            self.select(next, cx);
+        }
+    }
+
+    fn target_of(sel: &Sel) -> DetailTarget {
+        match sel {
+            Sel::Row(id) => DetailTarget::Row(id.clone()),
+            Sel::Task(id) => DetailTarget::Task(id.clone()),
+        }
+    }
+
+    fn open_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(sel) = self.sel.clone() {
+            self.open_detail(Self::target_of(&sel), None, cx);
+        }
+    }
+
+    pub(crate) fn open_detail(
+        &mut self,
+        target: DetailTarget,
+        tab: Option<usize>,
+        cx: &mut Context<Self>,
+    ) {
+        match &self.detail {
+            Some(d) => d.update(cx, |d, cx| {
+                if d.target() != &target {
+                    d.open(target, cx);
+                }
+            }),
+            None => {
+                let engine = self.engine.clone();
+                let pane = cx.new(|cx| DetailPane::new(engine, target, cx));
+                let sub = cx.subscribe(&pane, |this, _, ev: &DetailEvent, cx| match ev {
+                    DetailEvent::Close => this.close_detail(cx),
+                    DetailEvent::FocusBoard => this.refocus = true,
+                });
+                self._subs.push(sub);
+                self.detail = Some(pane);
+            }
+        }
+        if let (Some(tab), Some(d)) = (tab, &self.detail) {
+            d.update(cx, |d, cx| d.set_tab(tab, cx));
+        }
+        cx.notify();
+    }
+
+    fn close_detail(&mut self, cx: &mut Context<Self>) {
+        self.detail = None;
+        self.refocus = true;
+        cx.notify();
+    }
+
+    fn with_detail(
+        &mut self,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&mut DetailPane, &mut Context<DetailPane>),
+    ) {
+        if let Some(d) = &self.detail {
+            d.update(cx, f);
+        }
+    }
+
+    // ---- Actions ----
+
+    fn open_form(&mut self, kind: FormKind, window: &mut Window, cx: &mut Context<Self>) {
+        let placeholder = match &kind {
+            FormKind::Row => "New row: title, \"bug: title\", or paste a PR / work item URL",
+            FormKind::Task(_) => "New task: title, or \"@developer title\" to assign",
+        };
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(placeholder));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.submit_form(window, cx);
+            }
+        });
+        self._subs.push(sub);
+        input.update(cx, |s, cx| s.focus(window, cx));
+        self.form = Some(Form { kind, input });
+        cx.notify();
+    }
+
+    fn submit_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(form) = self.form.take() else { return };
+        let text = form.input.read(cx).value().to_string();
+        match form.kind.clone() {
+            FormKind::Row => match nav::parse_new_row(&text, self.new_row_kind) {
+                Some(row) => self.send(vec![Command::RowCreate(row)], "Row added", cx),
+                None => self.form = Some(form),
+            },
+            FormKind::Task(row) => match nav::parse_new_task(&text, row, &self.agents) {
+                Some(task) => self.send(vec![Command::TaskCreate(task)], "Task added", cx),
+                None => self.form = Some(form),
+            },
+        }
+        if self.form.is_none() {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.form = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn close_task(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_task() {
+            let cmd = Command::TaskClose {
+                id,
+                resolution: Resolution::Done,
+                note: None,
+            };
+            self.send(vec![cmd], "Task closed", cx);
+        }
+    }
+
+    fn reopen(&mut self, cx: &mut Context<Self>) {
+        match self.sel.clone() {
+            Some(Sel::Task(id)) => self.send(
+                vec![Command::TaskReopen { id, note: None }],
+                "Task reopened",
+                cx,
+            ),
+            Some(Sel::Row(id)) if self.row_view(&id).is_some_and(|r| !r.row.is_open()) => {
+                self.send(vec![Command::RowReopen { id }], "Row reopened", cx)
+            }
+            _ => {}
+        }
+    }
+
+    fn start_task(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_task() else {
+            return;
+        };
+        let mine = self.task_view(&id).is_some_and(|(_, t)| {
+            t.task.is_assigned_to_me() && t.task.status == TaskStatus::Waiting
+        });
+        if mine {
+            self.send(vec![Command::TaskStart { id }], "Started", cx);
+        } else {
+            self.status = Some("Only a waiting task assigned to you can be started by hand".into());
+            cx.notify();
+        }
+    }
+
+    fn reassign(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_task() else {
+            return;
+        };
+        let Some((_, t)) = self.task_view(&id) else {
+            return;
+        };
+        let Some(next) = nav::next_assignee(&self.agents, t.task.assignee.as_ref()) else {
+            return;
+        };
+        let name = self
+            .agents
+            .iter()
+            .find(|a| a.id == next)
+            .map_or_else(|| next.0.clone(), |a| a.name.clone());
+        let patch = TaskPatch {
+            assignee: Some(Some(next)),
+            ..Default::default()
+        };
+        self.send(
+            vec![Command::TaskUpdate { id, patch }],
+            format!("Assigned to {name}"),
+            cx,
+        );
+    }
+
+    fn toggle_hold(&mut self, row: Option<RowId>, cx: &mut Context<Self>) {
+        let Some(id) = row.or_else(|| self.selected_row()) else {
+            return;
+        };
+        let Some(hold) = self.row_view(&id).map(|r| !r.row.hold) else {
+            return;
+        };
+        let patch = RowPatch {
+            hold: Some(hold),
+            ..Default::default()
+        };
+        let msg = if hold { "Row on hold" } else { "Row released" };
+        self.send(vec![Command::RowUpdate { id, patch }], msg, cx);
+    }
+
+    fn split(&mut self, cx: &mut Context<Self>) {
+        if let Some(id) = self.selected_row()
+            && self
+                .row_view(&id)
+                .is_some_and(|r| r.row.kind == RowKind::Feature)
+        {
+            self.send(
+                vec![Command::RowSplit { id }],
+                "Split queued for the architect",
+                cx,
+            );
+        }
+    }
+
+    pub(crate) fn move_row(&mut self, id: Option<RowId>, up: bool, cx: &mut Context<Self>) {
+        let Some(id) = id.or_else(|| self.selected_row()) else {
+            return;
+        };
+        let Some(snap) = &self.snapshot else { return };
+        let rows: Vec<RowId> = snap.rows.iter().map(|r| r.row.id.clone()).collect();
+        if let Some(before) = nav::row_move_target(&rows, &id, up) {
+            self.send(vec![Command::RowMove { id, before }], "Row moved", cx);
+        }
+    }
+
+    pub(crate) fn move_row_before(&mut self, id: RowId, before: RowId, cx: &mut Context<Self>) {
+        if id != before {
+            let cmd = Command::RowMove {
+                id,
+                before: Some(before),
+            };
+            self.send(vec![cmd], "Row moved", cx);
+        }
+    }
+
+    fn move_task(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_task() else {
+            return;
+        };
+        let Some((row, _)) = self.task_view(&id) else {
+            return;
+        };
+        let ordered: Vec<(TaskId, i64)> = row
+            .tasks
+            .iter()
+            .map(|t| (t.task.id.clone(), t.task.order))
+            .collect();
+        self.apply_swap(nav::task_swap(&ordered, &id, up), cx);
+    }
+
+    /// Drop of one card on another in the same row swaps their order.
+    pub(crate) fn swap_tasks(&mut self, a: TaskId, b: TaskId, cx: &mut Context<Self>) {
+        let (Some((ra, ta)), Some((rb, tb))) = (self.task_view(&a), self.task_view(&b)) else {
+            return;
+        };
+        if ra.row.id != rb.row.id || a == b {
+            return;
+        }
+        let ordered = [(a.clone(), ta.task.order), (b, tb.task.order)];
+        let up = ta.task.order > tb.task.order;
+        let patches = nav::task_swap(&ordered, &a, up);
+        self.apply_swap(patches, cx);
+    }
+
+    fn apply_swap(&mut self, patches: Vec<(TaskId, TaskPatch)>, cx: &mut Context<Self>) {
+        if patches.is_empty() {
+            return;
+        }
+        let cmds = patches
+            .into_iter()
+            .map(|(id, patch)| Command::TaskUpdate { id, patch })
+            .collect();
+        self.send(cmds, "Task moved", cx);
+    }
+
+    pub(crate) fn toggle_closed(&mut self, row: Option<RowId>, cx: &mut Context<Self>) {
+        let Some(id) = row.or_else(|| self.selected_row()) else {
+            return;
+        };
+        if !self.expanded.remove(&id) {
+            self.expanded.insert(id);
+        }
+        if let Some(g) = self.grid() {
+            self.sel = g.normalize(self.sel.as_ref());
+        }
+        cx.notify();
+    }
+
+    fn open_in_browser(&mut self, cx: &mut Context<Self>) {
+        if let Some(d) = &self.detail {
+            d.update(cx, |d, cx| d.open_in_browser(cx));
+            return;
+        }
+        let url = match &self.sel {
+            Some(Sel::Task(id)) => self.task_view(id).and_then(|(r, t)| {
+                t.task
+                    .url
+                    .clone()
+                    .or_else(|| r.pr.as_ref().map(|p| p.url.clone()))
+            }),
+            Some(Sel::Row(id)) => self.row_view(id).and_then(|r| {
+                r.pr.as_ref()
+                    .map(|p| p.url.clone())
+                    .or_else(|| r.work_item.as_ref().map(|w| w.url.clone()))
+            }),
+            None => None,
+        };
+        if let Some(url) = url {
+            cx.open_url(&url);
+        }
+    }
+
+    fn refresh_pr(&mut self, cx: &mut Context<Self>) {
+        let pr = self
+            .selected_row()
+            .and_then(|id| self.row_view(&id).and_then(|r| r.row.pr.clone()));
+        if let Some(pr) = pr {
+            self.send(vec![Command::PrRefresh { pr }], "PR refresh requested", cx);
+        }
+    }
+
+    pub(crate) fn toggle_chip(&mut self, chip: Chip, cx: &mut Context<Self>) {
+        chip.toggle(&mut self.filter);
+        self.refresh(cx);
+        cx.notify();
+    }
+
+    fn clear_filters(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.filter = BoardFilter::default();
+        if let Some(s) = &self.search {
+            s.update(cx, |s, cx| s.clean(window, cx));
+        }
+        self.refresh(cx);
+    }
+
+    fn search_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(s) = &self.search {
+            return s.clone();
+        }
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Filter text"));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => {
+                    let text = input.read(cx).value().trim().to_owned();
+                    this.filter.text = (!text.is_empty()).then_some(text);
+                    this.refresh(cx);
+                }
+                InputEvent::PressEnter { .. } => window.focus(&this.focus, cx),
+                _ => {}
+            },
+        );
+        self._subs.push(sub);
+        self.search = Some(input.clone());
+        input
+    }
+
+    fn open_row_tab(&mut self, id: RowId, tab: usize, cx: &mut Context<Self>) {
+        self.sel = Some(Sel::Row(id.clone()));
+        self.open_detail(DetailTarget::Row(id), Some(tab), cx);
+    }
+
+    pub(crate) fn open_pr_tab(&mut self, id: RowId, cx: &mut Context<Self>) {
+        self.open_row_tab(id, ROW_TAB_PR, cx);
+    }
+
+    pub(crate) fn open_wi_tab(&mut self, id: RowId, cx: &mut Context<Self>) {
+        self.open_row_tab(id, ROW_TAB_WI, cx);
+    }
 }
 
 impl Render for BoardView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        let mut header = h_flex()
-            .border_b_1()
-            .border_color(theme.border)
-            .child(div().w(px(ROW_HEADER_W)).p_2().child("Work"));
-        for status in TaskStatus::ALL {
-            let color = if status == TaskStatus::Blocked {
-                theme.danger
-            } else {
-                theme.muted_foreground
-            };
-            header = header.child(
-                div()
-                    .w(px(COL_W))
-                    .p_2()
-                    .text_sm()
-                    .text_color(color)
-                    .child(status.label()),
-            );
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.refocus) {
+            window.focus(&self.focus, cx);
         }
-
-        let body = match (&self.snapshot, &self.error) {
-            (_, Some(err)) => div()
-                .p_4()
-                .text_color(theme.danger)
-                .child(err.clone())
-                .into_any_element(),
-            (None, None) => div()
-                .p_4()
-                .text_color(theme.muted_foreground)
-                .child("Loading...")
-                .into_any_element(),
-            (Some(snap), None) => {
-                let mut rows = v_flex();
-                for row in &snap.rows {
-                    rows = rows.child(lane(row, cx));
-                }
-                rows.into_any_element()
-            }
-        };
-
-        v_flex()
-            .id("board")
-            .size_full()
-            .overflow_y_scroll()
-            .child(header)
-            .child(body)
+        let search = self.search_input(window, cx);
+        view::render(self, search, window, cx)
     }
-}
-
-fn lane(view: &RowView, cx: &Context<BoardView>) -> impl IntoElement {
-    let theme = cx.theme();
-    let mut line = h_flex()
-        .items_start()
-        .border_b_1()
-        .border_color(theme.border)
-        .child(row_header(view, cx));
-    for status in TaskStatus::ALL {
-        let mut cell = v_flex().w(px(COL_W)).p_1().gap_1();
-        if status == TaskStatus::Closed {
-            let n = view.tasks_in(status).count();
-            if n > 0 {
-                cell = cell.child(
-                    div()
-                        .p_2()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child(format!("{n} closed")),
-                );
-            }
-        } else {
-            for task in view.tasks_in(status) {
-                cell = cell.child(card(task, cx));
-            }
-        }
-        line = line.child(cell);
-    }
-    if view.row.hold {
-        line.opacity(0.5)
-    } else {
-        line
-    }
-}
-
-fn row_header(view: &RowView, cx: &Context<BoardView>) -> impl IntoElement {
-    let theme = cx.theme();
-    let mut chips = vec![view.row.kind.label().to_owned()];
-    if let Some(pr) = &view.pr {
-        chips.push(format!("#{} {:?}", pr.pr.number, pr.remote_state()));
-    } else if let Some(pr) = &view.row.pr {
-        chips.push(format!("#{}", pr.number));
-    }
-    if let Some(wi) = &view.row.work_item {
-        chips.push(format!("AB#{}", wi.id));
-    }
-    if view.row.hold {
-        chips.push("On hold".into());
-    }
-    v_flex()
-        .w(px(ROW_HEADER_W))
-        .p_2()
-        .gap_1()
-        .child(view.row.title.clone())
-        .child(stepper(view.phase, cx))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(chips.join(" · ")),
-        )
-}
-
-fn stepper(phase: Phase, cx: &Context<BoardView>) -> impl IntoElement {
-    let theme = cx.theme();
-    let mut steps = h_flex().gap_1();
-    for step in STEPS {
-        let color: Hsla = if phase == Phase::Complete || step < phase {
-            theme.success
-        } else if step == phase {
-            theme.primary
-        } else {
-            theme.muted
-        };
-        steps = steps.child(div().w(px(18.0)).h(px(4.0)).rounded_sm().bg(color));
-    }
-    h_flex().gap_2().items_center().child(steps).child(
-        div()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(phase.label()),
-    )
-}
-
-fn card(t: &TaskView, cx: &Context<BoardView>) -> impl IntoElement {
-    let theme = cx.theme();
-    let color = status_color(t.task.status, cx);
-    let who = t
-        .assignee_name
-        .clone()
-        .unwrap_or_else(|| "Unassigned".into());
-    let mut card = v_flex()
-        .p_2()
-        .gap_1()
-        .rounded_md()
-        .border_1()
-        .border_l_4()
-        .border_color(color)
-        .bg(theme.secondary)
-        .child(div().text_sm().child(t.task.title.clone()))
-        .child(
-            div()
-                .text_xs()
-                .text_color(theme.muted_foreground)
-                .child(format!("{} · {who}", t.task.kind.label())),
-        );
-    if let Some(s) = &t.session {
-        let ratio = if s.context_limit == 0 {
-            0.0
-        } else {
-            (s.context_tokens as f32 / s.context_limit as f32).min(1.0)
-        };
-        card = card.child(
-            div()
-                .h(px(2.0))
-                .w(px((COL_W - 30.0) * ratio))
-                .bg(theme.info),
-        );
-    }
-    if let Some(block) = &t.task.block {
-        card = card.child(
-            div()
-                .text_xs()
-                .text_color(theme.danger)
-                .child(block.summary()),
-        );
-    }
-    card
 }

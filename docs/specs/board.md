@@ -101,4 +101,22 @@ The view subscribes to `Topics::BOARD`. On `Event::Changed` it refetches `BoardG
 
 ## Status
 
-Not started.
+S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/**`, verified against `FakeEngine` with screenshots.
+
+**Done**
+
+- **Board**: lanes in rank order, four columns, red Blocked header, cells and cards. Row header has kind, phase stepper, PR chip (state and checks), work item chip, open row dependencies, hold toggle and agent badges. Cards show kind, assignee badge ("Me", "D"), a spinner while a session runs, the context bar, open task dependencies and the block reason. Closed collapses to a count per row; click or `x` expands it.
+- **Filters**: toolbar chips for assigned to me, blocked on me, has PR, draft PR, has session and reviewing (keys `1` to `6`, `0` clears), plus a text filter. Filtering runs in the engine through `board.get`.
+- **Keys** (context `Board`): arrows or `hjkl` move, `Enter` opens, `Esc` closes the pane, `n` new row, `t` new task, `c` close, `Shift+C` reopen, `s` start my task, `a` reassign (cycles the roster), `Shift+H` hold, `Shift+S` split, `Alt+Up/Down` (or `Alt+K/J`) move the row, `Alt+Shift+Up/Down` reorder a task in its row, `o` open in browser, `r` refresh the PR, `[` `]` switch detail tabs, `Shift+R` reply, `y` allow, `Shift+N` deny.
+- **Mouse**: drag a row header onto another row to rank it; drag a card onto a card in the same row to swap their order.
+- **Quick add**: `bug: title` picks the kind; a pasted PR or ADO URL becomes a PR review or work item row; `@developer title` assigns a new task.
+- **Detail pane**: task tabs Overview (block reason, reply box, Approve and mark ready, Send back, Merge, Start, Close, Reopen), Session (session state, context, transcript, Allow / Deny on a pending permission request, reply box) and Terminal (placeholder). Row tabs Overview, Tasks, Artifacts, Decisions, PR and Work item. PR and work item panes show the snapshot at once, then `pr.get` / `workitem.get` from cache and fresh. Opening records history. The pane follows the selection and refetches on `Event::Changed`.
+- **Tests**: filters (each chip and AND), keyboard movement, closed expansion, row move targets (and that `row.move` reorders the fake engine), task swaps, quick-add parsing, reassign cycling, transcript lines and pending permission.
+
+**Left**
+
+- Filters are not saved between runs (needs a config key from S2).
+- New row form has no repo picker.
+- Timeline tab, "Not yet" on a Merge task (no snooze command) and Ctrl+T shell.
+- The Terminal tab waits for S7; "Take over in terminal" is disabled.
+- Board rows are not virtualised; check acceptance 9 (200 rows, 2,000 tasks) once the real engine lands.

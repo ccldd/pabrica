@@ -1,0 +1,680 @@
+//! Task and row detail content.
+
+use gpui::{
+    AnyElement, Context, Div, Entity, Hsla, InteractiveElement, IntoElement, ParentElement,
+    SharedString, StatefulInteractiveElement, Styled, div, px,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{Input, InputState};
+use gpui_component::text::TextView;
+use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use pabrica_core::{BlockReason, SessionState, TaskKind, TaskStatus};
+
+use super::session::{LineKind, lines};
+use super::{DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_WI, remote};
+use crate::theme::status_color;
+
+pub(super) fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .px_1p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(color)
+        .text_xs()
+        .text_color(color)
+        .child(text.into())
+}
+
+pub(super) fn section(title: &'static str, cx: &Context<DetailPane>) -> Div {
+    div()
+        .pt_3()
+        .pb_1()
+        .text_xs()
+        .text_color(cx.theme().muted_foreground)
+        .child(title)
+}
+
+pub(super) fn markdown(
+    id: impl Into<SharedString>,
+    text: &str,
+    cx: &Context<DetailPane>,
+) -> AnyElement {
+    if text.trim().is_empty() {
+        div()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("Nothing written yet.")
+            .into_any_element()
+    } else {
+        TextView::markdown(id.into(), text.to_owned())
+            .selectable(true)
+            .into_any_element()
+    }
+}
+
+pub(super) fn header(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl IntoElement {
+    let theme = cx.theme();
+    let (kind, title) = match &pane.target {
+        DetailTarget::Task(_) => (
+            "Task",
+            pane.task.as_ref().map(|t| t.view.task.title.clone()),
+        ),
+        DetailTarget::Row(_) => ("Row", pane.row.as_ref().map(|r| r.view.row.title.clone())),
+        DetailTarget::Pr(pr) => (
+            "Pull request",
+            Some(
+                pane.pr_snap
+                    .as_ref()
+                    .map_or_else(|| format!("#{}", pr.number), |p| p.title.clone()),
+            ),
+        ),
+        DetailTarget::WorkItem(wi) => (
+            "Work item",
+            Some(
+                pane.wi_snap
+                    .as_ref()
+                    .map_or_else(|| format!("AB#{}", wi.id), |w| w.title.clone()),
+            ),
+        ),
+    };
+    h_flex()
+        .p_3()
+        .gap_2()
+        .items_start()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            v_flex()
+                .flex_1()
+                .min_w_0()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(kind),
+                )
+                .child(
+                    div()
+                        .text_lg()
+                        .child(title.unwrap_or_else(|| "Loading...".into())),
+                ),
+        )
+        .child(
+            Button::new("detail-browser")
+                .label("Open in browser")
+                .small()
+                .ghost()
+                .tooltip("o")
+                .disabled(pane.url().is_none())
+                .on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))),
+        )
+        .child(
+            Button::new("detail-close")
+                .label("Close")
+                .small()
+                .ghost()
+                .tooltip("Esc")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(DetailEvent::Close))),
+        )
+}
+
+pub(super) fn tab_bar(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl IntoElement {
+    let tabs = pane.target.tabs();
+    let mut bar = h_flex()
+        .px_2()
+        .gap_1()
+        .border_b_1()
+        .border_color(cx.theme().border);
+    if tabs.len() < 2 {
+        return bar;
+    }
+    for (i, name) in tabs.iter().enumerate() {
+        let selected = i == pane.tab;
+        let mut b = Button::new(("detail-tab", i))
+            .label(*name)
+            .small()
+            .on_click(cx.listener(move |this, _, _, cx| this.set_tab(i, cx)));
+        b = if selected { b.primary() } else { b.ghost() };
+        bar = bar.child(div().py_1().child(b));
+    }
+    bar
+}
+
+// ---- Task ----
+
+pub(super) fn task_body(
+    pane: &DetailPane,
+    reply: Option<Entity<InputState>>,
+    cx: &mut Context<DetailPane>,
+) -> AnyElement {
+    let Some(_) = &pane.task else {
+        return div().child("Loading...").into_any_element();
+    };
+    match pane.tab {
+        0 => task_overview(pane, reply, cx).into_any_element(),
+        1 => task_session(pane, reply, cx).into_any_element(),
+        _ => v_flex()
+            .gap_2()
+            .text_sm()
+            .text_color(cx.theme().muted_foreground)
+            .child("The embedded terminal is not here yet.")
+            .child("It will run `claude --resume` on this session in a terminal you can type in.")
+            .into_any_element(),
+    }
+}
+
+fn task_overview(
+    pane: &DetailPane,
+    reply: Option<Entity<InputState>>,
+    cx: &mut Context<DetailPane>,
+) -> impl IntoElement {
+    let Some(t) = pane.task.clone() else {
+        return v_flex();
+    };
+    let theme = cx.theme().clone();
+    let task = &t.view.task;
+    let mut meta = h_flex()
+        .gap_2()
+        .flex_wrap()
+        .child(chip(task.status.label(), status_color(task.status, cx)))
+        .child(chip(task.kind.label(), theme.muted_foreground))
+        .child(chip(
+            format!(
+                "Assignee: {}",
+                t.view.assignee_name.as_deref().unwrap_or("nobody yet")
+            ),
+            theme.muted_foreground,
+        ))
+        .child(chip(
+            format!("Row: {}", t.row.title),
+            theme.muted_foreground,
+        ));
+    if !task.depends_on.is_empty() {
+        meta = meta.child(chip(
+            format!("Waits on {} task(s)", task.depends_on.len()),
+            theme.warning,
+        ));
+    }
+    let mut body = v_flex().gap_1().child(meta);
+
+    if let Some(block) = &task.block {
+        body = body.child(
+            div()
+                .mt_2()
+                .p_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.danger)
+                .text_sm()
+                .text_color(theme.danger)
+                .child(block.summary()),
+        );
+    }
+
+    body = body.child(task_actions(pane, reply, cx));
+
+    body = body
+        .child(section("Description", cx))
+        .child(markdown("task-body", &task.body_md, cx));
+    if let Some(url) = &task.url {
+        let url = url.clone();
+        body = body.child(section("Source", cx)).child(
+            div()
+                .id("task-url")
+                .text_sm()
+                .text_color(theme.link)
+                .cursor_pointer()
+                .child(url.clone())
+                .on_click(move |_, _, cx| cx.open_url(&url)),
+        );
+    }
+    if !t.artifacts.is_empty() {
+        body = body.child(section("Artifacts", cx));
+        for (i, a) in t.artifacts.iter().enumerate() {
+            body = body
+                .child(div().text_sm().child(format!("{:?}: {}", a.kind, a.title)))
+                .child(markdown(format!("task-art-{i}"), &a.content_md, cx));
+        }
+    }
+    body
+}
+
+/// The buttons a task offers, by kind and status.
+fn task_actions(
+    pane: &DetailPane,
+    reply: Option<Entity<InputState>>,
+    cx: &mut Context<DetailPane>,
+) -> impl IntoElement {
+    let mut row = h_flex().gap_2().pt_2().flex_wrap();
+    let Some(t) = &pane.task else { return row };
+    let task = &t.view.task;
+    let open = task.status != TaskStatus::Closed;
+    match (task.kind, open) {
+        (TaskKind::HumanReview, true) => {
+            row = row
+                .child(
+                    Button::new("approve")
+                        .label("Approve and mark ready")
+                        .small()
+                        .primary()
+                        .on_click(cx.listener(|this, _, _, cx| this.approve(cx))),
+                )
+                .child(
+                    Button::new("send-back")
+                        .label("Send back")
+                        .small()
+                        .tooltip("Reopens Develop with the note in the reply box")
+                        .on_click(cx.listener(|this, _, _, cx| this.send_back(cx))),
+                );
+        }
+        (TaskKind::Merge, true) => {
+            row = row.child(
+                Button::new("merge")
+                    .label("Merge")
+                    .small()
+                    .primary()
+                    .on_click(cx.listener(|this, _, _, cx| this.merge(cx))),
+            );
+        }
+        (_, true) => {
+            if task.is_assigned_to_me() && task.status == TaskStatus::Waiting {
+                let id = task.id.clone();
+                row = row.child(
+                    Button::new("start")
+                        .label("Start")
+                        .small()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.run(
+                                vec![pabrica_core::Command::TaskStart { id: id.clone() }],
+                                "Started",
+                                cx,
+                            )
+                        })),
+                );
+            }
+            row = row.child(
+                Button::new("close-task")
+                    .label("Close task")
+                    .small()
+                    .tooltip("c")
+                    .on_click(cx.listener(|this, _, _, cx| this.close_task(cx))),
+            );
+        }
+        (_, false) => {
+            let id = task.id.clone();
+            row = row.child(
+                Button::new("reopen-task")
+                    .label("Reopen")
+                    .small()
+                    .tooltip("Shift+C")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.run(
+                            vec![pabrica_core::Command::TaskReopen {
+                                id: id.clone(),
+                                note: None,
+                            }],
+                            "Reopened",
+                            cx,
+                        )
+                    })),
+            );
+        }
+    }
+    // A question or a human review note is answered from the overview too.
+    if matches!(
+        task.block,
+        Some(BlockReason::Question { .. } | BlockReason::HumanReview)
+    ) && let Some(reply) = reply
+    {
+        return h_flex().child(
+            v_flex()
+                .w_full()
+                .gap_2()
+                .child(row)
+                .child(reply_box(reply, cx)),
+        );
+    }
+    row
+}
+
+fn reply_box(reply: Entity<InputState>, cx: &mut Context<DetailPane>) -> impl IntoElement {
+    h_flex()
+        .w_full()
+        .gap_2()
+        .child(div().flex_1().child(Input::new(&reply).small()))
+        .child(
+            Button::new("send-reply")
+                .label("Send")
+                .small()
+                .primary()
+                .on_click(cx.listener(|this, _, window, cx| this.send_reply(window, cx))),
+        )
+}
+
+fn task_session(
+    pane: &DetailPane,
+    reply: Option<Entity<InputState>>,
+    cx: &mut Context<DetailPane>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let Some(t) = &pane.task else { return v_flex() };
+    let mut body = v_flex().gap_2();
+    match &t.session {
+        None => {
+            body = body.child(
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("No Claude session yet. One starts when an agent picks the task up."),
+            );
+        }
+        Some(s) => {
+            let ratio = s.context_ratio().clamp(0.0, 1.0);
+            body = body
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .flex_wrap()
+                        .child(chip(format!("{:?}", s.state), session_color(s.state, cx)))
+                        .child(chip(s.model.clone(), theme.muted_foreground))
+                        .child(chip(
+                            format!(
+                                "{}k / {}k context",
+                                s.context_tokens / 1000,
+                                s.context_limit / 1000
+                            ),
+                            theme.muted_foreground,
+                        ))
+                        .child(chip(format!("${:.2}", s.cost_usd), theme.muted_foreground)),
+                )
+                .child(
+                    div()
+                        .h(px(3.0))
+                        .w_full()
+                        .bg(theme.muted)
+                        .child(div().h_full().w(gpui::relative(ratio)).bg(theme.info)),
+                );
+            if let Some(a) = &s.last_action {
+                body = body.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("Last: {a}")),
+                );
+            }
+        }
+    }
+
+    if let Some(p) = pane.pending() {
+        body = body.child(
+            v_flex()
+                .p_2()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(theme.danger)
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(theme.danger)
+                        .child(format!("Wants to run {}: {}", p.tool, p.input)),
+                )
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("allow")
+                                .label("Allow")
+                                .small()
+                                .primary()
+                                .tooltip("y")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.answer_permission(true, cx)),
+                                ),
+                        )
+                        .child(
+                            Button::new("deny")
+                                .label("Deny")
+                                .small()
+                                .danger()
+                                .tooltip("Shift+N")
+                                .on_click(
+                                    cx.listener(|this, _, _, cx| this.answer_permission(false, cx)),
+                                ),
+                        ),
+                ),
+        );
+    } else if let Some(BlockReason::PermissionRequest { tool, detail }) = &t.view.task.block {
+        body = body.child(
+            div()
+                .text_sm()
+                .text_color(theme.danger)
+                .child(format!("Wants to run {tool}: {detail}")),
+        );
+    }
+
+    let mut log = v_flex().gap_1().pt_2();
+    let shown = lines(&pane.transcript);
+    if shown.is_empty() {
+        log = log.child(
+            div()
+                .text_sm()
+                .text_color(theme.muted_foreground)
+                .child("The transcript is empty."),
+        );
+    }
+    for (i, line) in shown.iter().enumerate() {
+        let (who, color) = match line.kind {
+            LineKind::You => ("You", theme.primary),
+            LineKind::Claude => ("Claude", theme.foreground),
+            LineKind::Tool => ("Tool", theme.muted_foreground),
+            LineKind::Permission => ("Asks", theme.danger),
+            LineKind::Meta => ("", theme.muted_foreground),
+            LineKind::Error => ("Error", theme.danger),
+        };
+        let text: AnyElement = if line.kind == LineKind::Claude {
+            markdown(format!("tx-{i}"), &line.text, cx)
+        } else {
+            div()
+                .text_sm()
+                .text_color(color)
+                .child(line.text.clone())
+                .into_any_element()
+        };
+        log = log.child(
+            h_flex()
+                .gap_2()
+                .items_start()
+                .child(
+                    div()
+                        .w(px(48.0))
+                        .flex_none()
+                        .text_xs()
+                        .text_color(color)
+                        .child(who),
+                )
+                .child(div().flex_1().min_w_0().child(text)),
+        );
+    }
+    body = body.child(log);
+
+    if let Some(reply) = reply {
+        body = body.child(section("Reply", cx)).child(reply_box(reply, cx));
+    }
+    body.child(
+        h_flex().pt_2().child(
+            Button::new("take-over")
+                .label("Take over in terminal")
+                .small()
+                .ghost()
+                .disabled(true)
+                .tooltip("Arrives with the embedded terminal"),
+        ),
+    )
+}
+
+fn session_color(state: SessionState, cx: &Context<DetailPane>) -> Hsla {
+    let t = cx.theme();
+    match state {
+        SessionState::Running | SessionState::Starting => t.info,
+        SessionState::WaitingHuman => t.danger,
+        SessionState::Interactive => t.warning,
+        _ => t.muted_foreground,
+    }
+}
+
+// ---- Row ----
+
+pub(super) fn row_body(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyElement {
+    let Some(r) = pane.row.clone() else {
+        return div().child("Loading...").into_any_element();
+    };
+    let theme = cx.theme().clone();
+    match pane.tab {
+        0 => {
+            let row = &r.view.row;
+            let mut meta = h_flex()
+                .gap_2()
+                .flex_wrap()
+                .child(chip(row.kind.label(), theme.muted_foreground))
+                .child(chip(r.view.phase.label(), theme.primary));
+            if row.hold {
+                meta = meta.child(chip("On hold", theme.warning));
+            }
+            if let Some(repo) = &row.repo {
+                meta = meta.child(chip(format!("Repo: {}", repo.0), theme.muted_foreground));
+            }
+            if let Some(b) = &row.branch {
+                meta = meta.child(chip(format!("Branch: {b}"), theme.muted_foreground));
+            }
+            if let Some(p) = &r.view.pr {
+                meta = meta.child(remote::pr_chip(p, cx));
+            } else if let Some(p) = &row.pr {
+                meta = meta.child(chip(format!("#{}", p.number), theme.muted_foreground));
+            }
+            if let Some(w) = &row.work_item {
+                meta = meta.child(chip(format!("AB#{}", w.id), theme.muted_foreground));
+            }
+            let mut body = v_flex()
+                .gap_1()
+                .child(meta)
+                .child(section("Description", cx))
+                .child(markdown("row-body", &row.body_md, cx));
+            if !row.depends_on.is_empty() {
+                body = body.child(section("Depends on", cx)).child(
+                    div().text_sm().child(
+                        row.depends_on
+                            .iter()
+                            .map(|d| d.0.clone())
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    ),
+                );
+            }
+            if !r.children.is_empty() {
+                body = body
+                    .child(section("Split into", cx))
+                    .child(div().text_sm().child(format!("{} rows", r.children.len())));
+            }
+            if !r.todos.is_empty() {
+                body = body.child(section("Linked todos", cx));
+                for t in &r.todos {
+                    body = body.child(div().text_sm().child(format!("• {}", t.title)));
+                }
+            }
+            body.into_any_element()
+        }
+        1 => {
+            let mut list = v_flex().gap_1();
+            for (i, tv) in r.view.tasks.iter().enumerate() {
+                let id = tv.task.id.clone();
+                let color = status_color(tv.task.status, cx);
+                list =
+                    list.child(
+                        h_flex()
+                            .id(("row-task", i))
+                            .gap_2()
+                            .p_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(theme.secondary))
+                            .child(div().w(px(8.0)).h(px(8.0)).rounded_full().bg(color))
+                            .child(div().flex_1().text_sm().child(tv.task.title.clone()))
+                            .child(div().text_xs().text_color(theme.muted_foreground).child(
+                                format!(
+                                    "{} · {}",
+                                    tv.task.status.label(),
+                                    tv.assignee_name.as_deref().unwrap_or("unassigned")
+                                ),
+                            ))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.open(DetailTarget::Task(id.clone()), cx)
+                            })),
+                    );
+            }
+            list.into_any_element()
+        }
+        2 => {
+            let mut list = v_flex().gap_2();
+            if r.artifacts.is_empty() {
+                list = list.child(muted("No artifacts yet.", cx));
+            }
+            for (i, a) in r.artifacts.iter().enumerate() {
+                list = list
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .child(chip(format!("{:?}", a.kind), theme.muted_foreground))
+                            .child(div().text_sm().child(a.title.clone())),
+                    )
+                    .child(markdown(format!("row-art-{i}"), &a.content_md, cx));
+            }
+            list.into_any_element()
+        }
+        3 => {
+            let mut list = v_flex().gap_2();
+            if r.decisions.is_empty() {
+                list = list.child(muted("No decisions recorded.", cx));
+            }
+            for d in &r.decisions {
+                list = list.child(
+                    v_flex()
+                        .p_2()
+                        .rounded_md()
+                        .border_1()
+                        .border_color(theme.border)
+                        .child(div().text_sm().child(d.question.clone()))
+                        .child(
+                            div()
+                                .text_sm()
+                                .text_color(theme.primary)
+                                .child(d.choice.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(theme.muted_foreground)
+                                .child(format!("{} · by {}", d.why, d.made_by.0)),
+                        ),
+                );
+            }
+            list.into_any_element()
+        }
+        ROW_TAB_PR => match &r.view.row.pr {
+            Some(_) => remote::pr_view(pane, cx).into_any_element(),
+            None => muted("This row has no pull request.", cx).into_any_element(),
+        },
+        ROW_TAB_WI => match &r.view.row.work_item {
+            Some(_) => remote::wi_view(pane, cx).into_any_element(),
+            None => muted("This row has no work item.", cx).into_any_element(),
+        },
+        _ => div().into_any_element(),
+    }
+}
+
+pub(super) fn muted(text: &'static str, cx: &Context<DetailPane>) -> Div {
+    div()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child(text)
+}

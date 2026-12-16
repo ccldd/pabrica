@@ -1,1 +1,630 @@
-//! Row and task detail panes, PR and work item tabs. Owned by stream S11.
+//! Row and task detail panes, with native PR and work item panes. Owned by stream S11.
+
+mod remote;
+mod session;
+mod views;
+
+use std::time::Duration;
+
+use gpui::{
+    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, ParentElement, Render, Styled, Subscription, Task, Window, div, prelude::*, px,
+};
+use gpui_component::input::{InputEvent, InputState};
+use gpui_component::{ActiveTheme, v_flex};
+use pabrica_core::{
+    AgentEventRecord, Command, EngineError, EngineHandle, EntityRef, PrDetail, PrRef, PrSnapshot,
+    Reply, Resolution, RowDetail, RowId, TaskDetail, TaskId, TaskKind, Topic, Topics,
+    WorkItemDetail, WorkItemRef, WorkItemSnapshot,
+};
+
+pub use session::{PendingPermission, pending_permission};
+
+/// What the pane shows. PR and work item targets are for history and the palette to open.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum DetailTarget {
+    Row(RowId),
+    Task(TaskId),
+    Pr(PrRef),
+    WorkItem(WorkItemRef),
+}
+
+impl DetailTarget {
+    pub fn entity(&self) -> EntityRef {
+        match self {
+            DetailTarget::Row(id) => EntityRef::Row(id.clone()),
+            DetailTarget::Task(id) => EntityRef::Task(id.clone()),
+            DetailTarget::Pr(pr) => EntityRef::Pr(pr.clone()),
+            DetailTarget::WorkItem(wi) => EntityRef::WorkItem(wi.clone()),
+        }
+    }
+
+    pub fn tabs(&self) -> &'static [&'static str] {
+        match self {
+            DetailTarget::Row(_) => &ROW_TABS,
+            DetailTarget::Task(_) => &TASK_TABS,
+            DetailTarget::Pr(_) => &["Pull request"],
+            DetailTarget::WorkItem(_) => &["Work item"],
+        }
+    }
+}
+
+pub const ROW_TABS: [&str; 6] = [
+    "Overview",
+    "Tasks",
+    "Artifacts",
+    "Decisions",
+    "PR",
+    "Work item",
+];
+pub const TASK_TABS: [&str; 3] = ["Overview", "Session", "Terminal"];
+pub const ROW_TAB_PR: usize = 4;
+pub const ROW_TAB_WI: usize = 5;
+pub const TASK_TAB_SESSION: usize = 1;
+
+/// What the pane tells its host.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DetailEvent {
+    Close,
+    /// Give keyboard focus back to the board.
+    FocusBoard,
+}
+
+pub struct DetailPane {
+    engine: EngineHandle,
+    target: DetailTarget,
+    tab: usize,
+    task: Option<TaskDetail>,
+    transcript: Vec<AgentEventRecord>,
+    row: Option<RowDetail>,
+    pr: Option<PrDetail>,
+    pr_snap: Option<PrSnapshot>,
+    wi: Option<WorkItemDetail>,
+    wi_snap: Option<WorkItemSnapshot>,
+    remote_note: Option<String>,
+    error: Option<String>,
+    status: Option<String>,
+    reply: Option<Entity<InputState>>,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+    _watch: Task<()>,
+}
+
+impl EventEmitter<DetailEvent> for DetailPane {}
+
+impl Focusable for DetailPane {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl DetailPane {
+    pub fn new(engine: EngineHandle, target: DetailTarget, cx: &mut Context<Self>) -> Self {
+        let events = engine.subscribe(Topics::of(&[
+            Topic::Board,
+            Topic::Sessions,
+            Topic::Integrations,
+        ]));
+        let watch = cx.spawn(async move |this, cx| {
+            while events.recv_async().await.is_ok() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                while events.try_recv().is_ok() {}
+                if this.update(cx, |this, cx| this.load(false, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut pane = Self {
+            engine,
+            target: target.clone(),
+            tab: 0,
+            task: None,
+            transcript: Vec::new(),
+            row: None,
+            pr: None,
+            pr_snap: None,
+            wi: None,
+            wi_snap: None,
+            remote_note: None,
+            error: None,
+            status: None,
+            reply: None,
+            focus: cx.focus_handle(),
+            _subs: Vec::new(),
+            _watch: watch,
+        };
+        pane.open(target, cx);
+        pane
+    }
+
+    pub fn target(&self) -> &DetailTarget {
+        &self.target
+    }
+
+    /// Shows something else in the same pane and records the visit.
+    pub fn open(&mut self, target: DetailTarget, cx: &mut Context<Self>) {
+        if self.target != target || self.task.is_none() && self.row.is_none() {
+            self.task = None;
+            self.row = None;
+            self.transcript.clear();
+            self.pr = None;
+            self.pr_snap = None;
+            self.wi = None;
+            self.wi_snap = None;
+            self.remote_note = None;
+            self.status = None;
+            self.tab = 0;
+        }
+        self.target = target;
+        self.error = None;
+        let engine = self.engine.clone();
+        let entity = self.target.entity();
+        cx.spawn(async move |_, _| {
+            // History is best effort; a failure must not block the pane.
+            let _ = engine.call(Command::HistoryRecord { target: entity }).await;
+        })
+        .detach();
+        self.load(true, cx);
+        cx.notify();
+    }
+
+    pub fn set_tab(&mut self, tab: usize, cx: &mut Context<Self>) {
+        self.tab = tab.min(self.target.tabs().len() - 1);
+        self.load_remote_for_tab(false, cx);
+        cx.notify();
+    }
+
+    pub fn step_tab(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let n = self.target.tabs().len();
+        let tab = if forward {
+            (self.tab + 1) % n
+        } else {
+            (self.tab + n - 1) % n
+        };
+        self.set_tab(tab, cx);
+    }
+
+    fn load(&mut self, first: bool, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        match self.target.clone() {
+            DetailTarget::Task(id) => {
+                cx.spawn(async move |this, cx| {
+                    let detail = engine.call(Command::TaskGet { id }).await;
+                    let session = match &detail {
+                        Ok(Reply::Task(t)) => t.session.as_ref().map(|s| s.id.clone()),
+                        _ => None,
+                    };
+                    let transcript = match session {
+                        Some(id) => engine
+                            .call(Command::SessionTranscript { id, after: None })
+                            .await
+                            .ok(),
+                        None => None,
+                    };
+                    let _ = this.update(cx, |this, cx| {
+                        match detail {
+                            Ok(Reply::Task(t)) => {
+                                this.task = Some(*t);
+                                this.error = None;
+                            }
+                            other => this.error = Some(describe(other)),
+                        }
+                        this.transcript = match transcript {
+                            Some(Reply::Transcript(t)) => t,
+                            _ => Vec::new(),
+                        };
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            DetailTarget::Row(id) => {
+                cx.spawn(async move |this, cx| {
+                    let detail = engine.call(Command::RowGet { id }).await;
+                    let _ = this.update(cx, |this, cx| {
+                        match detail {
+                            Ok(Reply::Row(r)) => {
+                                this.pr_snap = r.view.pr.clone();
+                                this.wi_snap = r.view.work_item.clone();
+                                this.row = Some(*r);
+                                this.error = None;
+                                this.load_remote_for_tab(false, cx);
+                            }
+                            other => this.error = Some(describe(other)),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            DetailTarget::Pr(_) | DetailTarget::WorkItem(_) => {
+                // Cached first so the pane fills at once, then a fresh fetch.
+                self.load_remote(false, cx);
+                if first {
+                    self.load_remote(true, cx);
+                }
+            }
+        }
+    }
+
+    fn load_remote_for_tab(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        let wanted = match (&self.target, self.tab) {
+            (DetailTarget::Row(_), ROW_TAB_PR) => self.pr.is_none() || fresh,
+            (DetailTarget::Row(_), ROW_TAB_WI) => self.wi.is_none() || fresh,
+            _ => false,
+        };
+        if wanted {
+            self.load_remote(fresh, cx);
+            if !fresh {
+                self.load_remote(true, cx);
+            }
+        }
+    }
+
+    fn remote_ref(&self) -> Option<EntityRef> {
+        match (&self.target, self.tab) {
+            (DetailTarget::Pr(pr), _) => Some(EntityRef::Pr(pr.clone())),
+            (DetailTarget::WorkItem(wi), _) => Some(EntityRef::WorkItem(wi.clone())),
+            (DetailTarget::Row(_), ROW_TAB_PR) => self
+                .row
+                .as_ref()
+                .and_then(|r| r.view.row.pr.clone())
+                .map(EntityRef::Pr),
+            (DetailTarget::Row(_), ROW_TAB_WI) => self
+                .row
+                .as_ref()
+                .and_then(|r| r.view.row.work_item.clone())
+                .map(EntityRef::WorkItem),
+            _ => None,
+        }
+    }
+
+    fn load_remote(&mut self, fresh: bool, cx: &mut Context<Self>) {
+        let Some(target) = self.remote_ref() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let cmd = match &target {
+                EntityRef::Pr(pr) => Command::PrGet {
+                    pr: pr.clone(),
+                    fresh,
+                },
+                EntityRef::WorkItem(wi) => Command::WorkItemGet {
+                    wi: wi.clone(),
+                    fresh,
+                },
+                _ => return,
+            };
+            let result = engine.call(cmd).await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Reply::Pr(p)) => {
+                        this.pr_snap = Some(p.snapshot.clone());
+                        this.pr = Some(*p);
+                        this.remote_note = None;
+                    }
+                    Ok(Reply::WorkItem(w)) => {
+                        this.wi_snap = Some(w.snapshot.clone());
+                        this.wi = Some(*w);
+                        this.remote_note = None;
+                    }
+                    // A failed fresh fetch keeps what the cache gave.
+                    other if this.pr.is_none() && this.wi.is_none() => {
+                        this.remote_note = Some(describe(other));
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Runs commands in order, stopping at the first error, then reloads.
+    fn run(&mut self, cmds: Vec<Command>, done: &'static str, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        self.status = None;
+        cx.spawn(async move |this, cx| {
+            let mut failed = None;
+            for cmd in cmds {
+                if let Err(e) = engine.call(cmd).await {
+                    failed = Some(e.to_string());
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                match failed {
+                    Some(e) => this.error = Some(e),
+                    None => {
+                        this.error = None;
+                        this.status = Some(done.into());
+                    }
+                }
+                this.load(false, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn refresh_remote(&mut self, cx: &mut Context<Self>) {
+        if let Some(EntityRef::Pr(pr)) = self.remote_ref() {
+            self.run(vec![Command::PrRefresh { pr }], "Refresh requested", cx);
+        }
+        self.load_remote(true, cx);
+    }
+
+    pub fn url(&self) -> Option<String> {
+        match &self.target {
+            DetailTarget::Task(_) => self.task.as_ref().and_then(|t| {
+                t.view
+                    .task
+                    .url
+                    .clone()
+                    .or_else(|| t.row.pr.as_ref().and_then(remote::pr_web_url))
+            }),
+            DetailTarget::Row(_) if self.tab == ROW_TAB_WI => {
+                self.wi_snap.as_ref().map(|w| w.url.clone())
+            }
+            DetailTarget::Row(_) => self
+                .pr_snap
+                .as_ref()
+                .map(|p| p.url.clone())
+                .or_else(|| {
+                    let row = &self.row.as_ref()?.view.row;
+                    row.pr.as_ref().and_then(remote::pr_web_url)
+                })
+                .or_else(|| self.wi_snap.as_ref().map(|w| w.url.clone())),
+            DetailTarget::Pr(pr) => self
+                .pr_snap
+                .as_ref()
+                .map(|p| p.url.clone())
+                .or_else(|| remote::pr_web_url(pr)),
+            DetailTarget::WorkItem(_) => self.wi_snap.as_ref().map(|w| w.url.clone()),
+        }
+    }
+
+    pub fn open_in_browser(&mut self, cx: &mut Context<Self>) {
+        match self.url() {
+            Some(url) => cx.open_url(&url),
+            None => self.status = Some("Nothing to open in the browser".into()),
+        }
+        cx.notify();
+    }
+
+    pub fn pending(&self) -> Option<PendingPermission> {
+        pending_permission(&self.transcript)
+    }
+
+    pub fn answer_permission(&mut self, allow: bool, cx: &mut Context<Self>) {
+        let (Some(p), Some(session)) = (
+            self.pending(),
+            self.task
+                .as_ref()
+                .and_then(|t| t.session.as_ref())
+                .map(|s| s.id.clone()),
+        ) else {
+            self.status = Some("No permission request is waiting".into());
+            cx.notify();
+            return;
+        };
+        let cmd = Command::SessionPermission {
+            id: session,
+            request_id: p.request_id,
+            allow,
+            note: None,
+        };
+        self.run(vec![cmd], if allow { "Allowed" } else { "Denied" }, cx);
+    }
+
+    /// Shows the reply box and puts the cursor in it.
+    pub fn focus_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let DetailTarget::Task(_) = self.target {
+            self.tab = TASK_TAB_SESSION;
+            let input = self.reply_input(window, cx);
+            input.update(cx, |s, cx| s.focus(window, cx));
+            cx.notify();
+        }
+    }
+
+    fn reply_input(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Entity<InputState> {
+        if let Some(i) = &self.reply {
+            return i.clone();
+        }
+        let input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Reply to the agent, then Enter"));
+        let sub = cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+            if let InputEvent::PressEnter { .. } = ev {
+                this.send_reply(window, cx);
+            }
+        });
+        self._subs.push(sub);
+        self.reply = Some(input.clone());
+        input
+    }
+
+    fn send_reply(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (Some(input), DetailTarget::Task(id)) = (self.reply.clone(), self.target.clone())
+        else {
+            return;
+        };
+        let text = input.read(cx).value().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        input.update(cx, |s, cx| s.clean(window, cx));
+        self.run(vec![Command::TaskReply { id, text }], "Reply sent", cx);
+        cx.emit(DetailEvent::FocusBoard);
+    }
+
+    fn close_task(&mut self, cx: &mut Context<Self>) {
+        if let Some(t) = &self.task {
+            let id = t.view.task.id.clone();
+            self.run(
+                vec![Command::TaskClose {
+                    id,
+                    resolution: Resolution::Done,
+                    note: None,
+                }],
+                "Closed",
+                cx,
+            );
+        }
+    }
+
+    /// Human review: close it, then mark the PR ready.
+    fn approve(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.task else { return };
+        let mut cmds = vec![Command::TaskClose {
+            id: t.view.task.id.clone(),
+            resolution: Resolution::Done,
+            note: None,
+        }];
+        if let Some(pr) = t.row.pr.clone() {
+            cmds.push(Command::PrMarkReady { pr });
+        }
+        self.run(cmds, "Approved; PR marked ready for review", cx);
+    }
+
+    /// Human review: reopen the row's develop or fix task with the note from the reply box.
+    fn send_back(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.task else { return };
+        let row = t.row.id.clone();
+        let note = self
+            .reply
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let develop = match engine.call(Command::RowGet { id: row }).await {
+                Ok(Reply::Row(r)) => r
+                    .view
+                    .tasks
+                    .iter()
+                    .rev()
+                    .find(|t| matches!(t.task.kind, TaskKind::Develop | TaskKind::Fix))
+                    .map(|t| t.task.id.clone()),
+                _ => None,
+            };
+            let _ = this.update(cx, |this, cx| match develop {
+                Some(id) => this.run(vec![Command::TaskReopen { id, note }], "Sent back", cx),
+                None => {
+                    this.error = Some("This row has no develop or fix task to send back".into());
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Merge task: merge the PR, then close the task.
+    fn merge(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = &self.task else { return };
+        let Some(pr) = t.row.pr.clone() else {
+            self.error = Some("This row has no PR".into());
+            cx.notify();
+            return;
+        };
+        let cmds = vec![
+            Command::PrMerge {
+                pr,
+                method: pabrica_core::MergeMethod::Squash,
+            },
+            Command::TaskClose {
+                id: t.view.task.id.clone(),
+                resolution: Resolution::Done,
+                note: None,
+            },
+        ];
+        self.run(cmds, "Merged", cx);
+    }
+}
+
+fn describe(r: Result<Reply, EngineError>) -> String {
+    match r {
+        Ok(other) => format!("Unexpected reply: {other:?}"),
+        Err(e) => e.message,
+    }
+}
+
+impl Render for DetailPane {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let reply = match self.target {
+            DetailTarget::Task(_) => Some(self.reply_input(window, cx)),
+            _ => None,
+        };
+        let body = match &self.target {
+            DetailTarget::Task(_) => views::task_body(self, reply, cx).into_any_element(),
+            DetailTarget::Row(_) => views::row_body(self, cx).into_any_element(),
+            DetailTarget::Pr(_) => remote::pr_body(self, cx).into_any_element(),
+            DetailTarget::WorkItem(_) => remote::wi_body(self, cx).into_any_element(),
+        };
+        let mut footer = v_flex().px_3().gap_1();
+        if let Some(e) = &self.error {
+            footer = footer.child(div().text_xs().text_color(theme.danger).child(e.clone()));
+        }
+        if let Some(s) = &self.status {
+            footer = footer.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(s.clone()),
+            );
+        }
+        v_flex()
+            .id("detail-pane")
+            .track_focus(&self.focus)
+            .key_context("Detail")
+            .w(px(520.0))
+            .h_full()
+            .flex_none()
+            .border_l_1()
+            .border_color(theme.border)
+            .bg(theme.background)
+            .child(views::header(self, cx))
+            .child(views::tab_bar(self, cx))
+            .child(
+                div()
+                    .id("detail-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p_3()
+                    .child(body),
+            )
+            .child(footer.pb_2())
+    }
+}
+
+/// How a PR chip should read at a glance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChipTone {
+    Good,
+    Bad,
+    Busy,
+    Plain,
+}
+
+/// Text and tone of a row's PR chip: "#42 Draft · checks running".
+pub fn remote_chip_text(p: &PrSnapshot) -> (String, ChipTone) {
+    let state = p.remote_state();
+    let mut text = format!("#{} {}", p.pr.number, remote::state_label(state));
+    if let Some(c) = remote::checks_label(p.checks) {
+        text.push_str(" · ");
+        text.push_str(c);
+    }
+    let tone = match (state, p.checks) {
+        (pabrica_core::RemoteState::Merged, _) => ChipTone::Good,
+        (_, pabrica_core::CheckRollup::Failure) => ChipTone::Bad,
+        (_, pabrica_core::CheckRollup::Pending) => ChipTone::Busy,
+        (_, pabrica_core::CheckRollup::Success) => ChipTone::Good,
+        _ => ChipTone::Plain,
+    };
+    (text, tone)
+}

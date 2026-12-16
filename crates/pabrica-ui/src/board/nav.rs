@@ -1,0 +1,606 @@
+//! Pure board logic: selection, keyboard movement, reordering, filter chips, quick-add parsing.
+
+use std::collections::{HashMap, HashSet};
+
+use pabrica_core::{
+    Agent, AgentId, BoardFilter, BoardSnapshot, NewRow, NewTask, RowId, RowKind, TaskId, TaskPatch,
+    TaskStatus,
+};
+
+/// What the keyboard cursor is on: a row header or a card.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum Sel {
+    Row(RowId),
+    Task(TaskId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Dir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pos {
+    Header(usize),
+    Card { row: usize, col: usize, idx: usize },
+}
+
+struct Lane {
+    id: RowId,
+    cols: [Vec<TaskId>; 4],
+}
+
+/// The visible cards in board order. Closed cards count only for expanded rows.
+pub struct Grid {
+    lanes: Vec<Lane>,
+    /// Every task on the board, visible or not, to its lane index.
+    task_row: HashMap<TaskId, usize>,
+}
+
+pub fn col_of(status: TaskStatus) -> usize {
+    match status {
+        TaskStatus::Waiting => 0,
+        TaskStatus::InProgress => 1,
+        TaskStatus::Blocked => 2,
+        TaskStatus::Closed => 3,
+    }
+}
+
+impl Grid {
+    pub fn build(snap: &BoardSnapshot, expanded: &HashSet<RowId>) -> Self {
+        let mut task_row = HashMap::new();
+        let lanes = snap
+            .rows
+            .iter()
+            .enumerate()
+            .map(|(i, rv)| {
+                let mut cols: [Vec<TaskId>; 4] = Default::default();
+                for t in &rv.tasks {
+                    task_row.insert(t.task.id.clone(), i);
+                    let c = col_of(t.task.status);
+                    if c == 3 && !expanded.contains(&rv.row.id) {
+                        continue;
+                    }
+                    cols[c].push(t.task.id.clone());
+                }
+                Lane {
+                    id: rv.row.id.clone(),
+                    cols,
+                }
+            })
+            .collect();
+        Self { lanes, task_row }
+    }
+
+    fn locate(&self, sel: &Sel) -> Option<Pos> {
+        match sel {
+            Sel::Row(id) => self.lanes.iter().position(|l| &l.id == id).map(Pos::Header),
+            Sel::Task(id) => {
+                let row = *self.task_row.get(id)?;
+                let lane = &self.lanes[row];
+                lane.cols
+                    .iter()
+                    .enumerate()
+                    .find_map(|(col, ids)| {
+                        ids.iter()
+                            .position(|t| t == id)
+                            .map(|idx| Pos::Card { row, col, idx })
+                    })
+                    // A card that is now hidden (e.g. closed and collapsed) falls back to its row.
+                    .or(Some(Pos::Header(row)))
+            }
+        }
+    }
+
+    fn sel_at(&self, pos: Pos) -> Sel {
+        match pos {
+            Pos::Header(r) => Sel::Row(self.lanes[r].id.clone()),
+            Pos::Card { row, col, idx } => Sel::Task(self.lanes[row].cols[col][idx].clone()),
+        }
+    }
+
+    /// The selection still valid after a refetch: same thing, its row, or the first row.
+    pub fn normalize(&self, sel: Option<&Sel>) -> Option<Sel> {
+        if self.lanes.is_empty() {
+            return None;
+        }
+        let pos = sel.and_then(|s| self.locate(s)).unwrap_or(Pos::Header(0));
+        Some(self.sel_at(pos))
+    }
+
+    /// Lands in `row`, preferring column `col`, then the nearest non-empty one, else the header.
+    fn land(&self, row: usize, col: usize, from_above: bool) -> Pos {
+        let cols = &self.lanes[row].cols;
+        let mut order: Vec<usize> = (0..4).collect();
+        order.sort_by_key(|c| (c.abs_diff(col), *c > col));
+        for c in order {
+            if !cols[c].is_empty() {
+                let idx = if from_above { 0 } else { cols[c].len() - 1 };
+                return Pos::Card { row, col: c, idx };
+            }
+        }
+        Pos::Header(row)
+    }
+
+    pub fn step(&self, sel: Option<&Sel>, dir: Dir) -> Option<Sel> {
+        if self.lanes.is_empty() {
+            return None;
+        }
+        let Some(pos) = sel.and_then(|s| self.locate(s)) else {
+            return Some(self.sel_at(Pos::Header(0)));
+        };
+        let last = self.lanes.len() - 1;
+        let next = match (pos, dir) {
+            (Pos::Header(r), Dir::Up) => Pos::Header(r.saturating_sub(1)),
+            (Pos::Header(r), Dir::Down) => Pos::Header((r + 1).min(last)),
+            (Pos::Header(_), Dir::Left) => pos,
+            (Pos::Header(r), Dir::Right) => match self.land(r, 0, true) {
+                Pos::Header(_) => pos,
+                p => p,
+            },
+            (Pos::Card { row, col, idx }, Dir::Up) => {
+                if idx > 0 {
+                    Pos::Card {
+                        row,
+                        col,
+                        idx: idx - 1,
+                    }
+                } else if row > 0 {
+                    self.land(row - 1, col, false)
+                } else {
+                    pos
+                }
+            }
+            (Pos::Card { row, col, idx }, Dir::Down) => {
+                if idx + 1 < self.lanes[row].cols[col].len() {
+                    Pos::Card {
+                        row,
+                        col,
+                        idx: idx + 1,
+                    }
+                } else if row < last {
+                    self.land(row + 1, col, true)
+                } else {
+                    pos
+                }
+            }
+            (Pos::Card { row, col, idx }, Dir::Left) => {
+                let cols = &self.lanes[row].cols;
+                (0..col)
+                    .rev()
+                    .find(|c| !cols[*c].is_empty())
+                    .map_or(Pos::Header(row), |c| Pos::Card {
+                        row,
+                        col: c,
+                        idx: idx.min(cols[c].len() - 1),
+                    })
+            }
+            (Pos::Card { row, col, idx }, Dir::Right) => {
+                let cols = &self.lanes[row].cols;
+                (col + 1..4)
+                    .find(|c| !cols[*c].is_empty())
+                    .map_or(pos, |c| Pos::Card {
+                        row,
+                        col: c,
+                        idx: idx.min(cols[c].len() - 1),
+                    })
+            }
+        };
+        Some(self.sel_at(next))
+    }
+
+    pub fn row_of(&self, sel: &Sel) -> Option<RowId> {
+        match self.locate(sel)? {
+            Pos::Header(r) | Pos::Card { row: r, .. } => Some(self.lanes[r].id.clone()),
+        }
+    }
+}
+
+/// The `before` argument of `row.move` that shifts `id` one place up or down among `rows`.
+/// `None` means no move; `Some(None)` means the bottom of the board.
+pub fn row_move_target(rows: &[RowId], id: &RowId, up: bool) -> Option<Option<RowId>> {
+    let i = rows.iter().position(|r| r == id)?;
+    if up {
+        (i > 0).then(|| Some(rows[i - 1].clone()))
+    } else if i + 1 >= rows.len() {
+        None
+    } else {
+        Some(rows.get(i + 2).cloned())
+    }
+}
+
+/// Patches that swap a task's order with its neighbour in the row, or nothing at the edge.
+/// `ordered` is the row's tasks as `(id, order)` in board order.
+pub fn task_swap(ordered: &[(TaskId, i64)], id: &TaskId, up: bool) -> Vec<(TaskId, TaskPatch)> {
+    let Some(i) = ordered.iter().position(|(t, _)| t == id) else {
+        return Vec::new();
+    };
+    let j = if up {
+        match i.checked_sub(1) {
+            Some(j) => j,
+            None => return Vec::new(),
+        }
+    } else if i + 1 < ordered.len() {
+        i + 1
+    } else {
+        return Vec::new();
+    };
+    let (a, b) = (&ordered[i], &ordered[j]);
+    // Equal orders would not swap anything, so spread them one apart.
+    let (new_a, new_b) = if a.1 == b.1 {
+        if up { (b.1 - 1, b.1) } else { (b.1 + 1, b.1) }
+    } else {
+        (b.1, a.1)
+    };
+    let patch = |order| TaskPatch {
+        order: Some(order),
+        ..Default::default()
+    };
+    vec![(a.0.clone(), patch(new_a)), (b.0.clone(), patch(new_b))]
+}
+
+/// The toolbar filter chips, in toolbar order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Chip {
+    AssignedToMe,
+    BlockedOnMe,
+    HasPr,
+    DraftPr,
+    HasSession,
+    Reviewing,
+}
+
+impl Chip {
+    pub const ALL: [Chip; 6] = [
+        Chip::AssignedToMe,
+        Chip::BlockedOnMe,
+        Chip::HasPr,
+        Chip::DraftPr,
+        Chip::HasSession,
+        Chip::Reviewing,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Chip::AssignedToMe => "Assigned to me",
+            Chip::BlockedOnMe => "Blocked on me",
+            Chip::HasPr => "Has PR",
+            Chip::DraftPr => "Draft PR",
+            Chip::HasSession => "Has Claude session",
+            Chip::Reviewing => "Reviewing",
+        }
+    }
+
+    fn flag(self, f: &mut BoardFilter) -> &mut bool {
+        match self {
+            Chip::AssignedToMe => &mut f.assigned_to_me,
+            Chip::BlockedOnMe => &mut f.blocked,
+            Chip::HasPr => &mut f.has_pr,
+            Chip::DraftPr => &mut f.draft_pr,
+            Chip::HasSession => &mut f.has_session,
+            Chip::Reviewing => &mut f.reviewing,
+        }
+    }
+
+    pub fn is_on(self, f: &BoardFilter) -> bool {
+        *self.flag(&mut f.clone())
+    }
+
+    pub fn toggle(self, f: &mut BoardFilter) {
+        let v = self.flag(f);
+        *v = !*v;
+    }
+}
+
+/// Quick add for a row: `bug: Login fails`, `Write the KPI doc`, or a pasted PR / work item URL.
+pub fn parse_new_row(input: &str, default_kind: RowKind) -> Option<NewRow> {
+    let input = input.trim();
+    if input.is_empty() {
+        return None;
+    }
+    if input.starts_with("http://") || input.starts_with("https://") {
+        let kind = if input.contains("dev.azure.com") || input.contains("_workitems") {
+            RowKind::WorkItem
+        } else {
+            RowKind::PrReview
+        };
+        let mut row = NewRow::new(kind, input);
+        row.url = Some(input.to_owned());
+        return Some(row);
+    }
+    let (kind, title) = match input.split_once(':') {
+        Some((k, rest)) => match kind_word(k) {
+            Some(kind) if !rest.trim().is_empty() => (kind, rest.trim()),
+            _ => (default_kind, input),
+        },
+        None => (default_kind, input),
+    };
+    Some(NewRow::new(kind, title))
+}
+
+fn kind_word(w: &str) -> Option<RowKind> {
+    match w.trim().to_lowercase().as_str() {
+        "feature" | "feat" | "f" => Some(RowKind::Feature),
+        "bug" | "b" => Some(RowKind::Bug),
+        "review" | "pr" => Some(RowKind::PrReview),
+        "workitem" | "work item" | "wi" | "ado" => Some(RowKind::WorkItem),
+        "personal" | "me" | "p" => Some(RowKind::Personal),
+        _ => None,
+    }
+}
+
+/// Quick add for a task: `@developer Draft release notes`. An unknown `@name` stays in the title.
+pub fn parse_new_task(input: &str, row: RowId, agents: &[Agent]) -> Option<NewTask> {
+    let input = input.trim();
+    let mut assignee: Option<AgentId> = None;
+    let mut title = input;
+    if let Some(rest) = input.strip_prefix('@') {
+        let (who, after) = rest.split_once(' ').unwrap_or((rest, ""));
+        if let Some(a) = agents
+            .iter()
+            .find(|a| a.id.0.eq_ignore_ascii_case(who) || a.name.eq_ignore_ascii_case(who))
+        {
+            assignee = Some(a.id.clone());
+            title = after.trim();
+        }
+    }
+    if title.is_empty() {
+        return None;
+    }
+    let mut t = NewTask::manual(row, title);
+    t.assignee = assignee;
+    Some(t)
+}
+
+/// The next agent in the roster after `current`, for reassign. Disabled agents are skipped.
+pub fn next_assignee(agents: &[Agent], current: Option<&AgentId>) -> Option<AgentId> {
+    let enabled: Vec<&Agent> = agents.iter().filter(|a| a.enabled).collect();
+    if enabled.is_empty() {
+        return None;
+    }
+    let i = current
+        .and_then(|c| enabled.iter().position(|a| &a.id == c))
+        .map_or(0, |i| (i + 1) % enabled.len());
+    Some(enabled[i].id.clone())
+}
+
+/// Badge text for an agent: "Me", "A1" for "Agent 1", "D" for "Developer".
+pub fn initials(name: &str) -> String {
+    if name.eq_ignore_ascii_case("me") {
+        return "Me".into();
+    }
+    name.split_whitespace()
+        .filter_map(|w| w.chars().next())
+        .take(2)
+        .flat_map(char::to_uppercase)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pabrica_core::fixtures::FakeState;
+    use pabrica_core::fixtures::sample;
+
+    fn board() -> BoardSnapshot {
+        FakeState::sample().board(&BoardFilter::default())
+    }
+
+    fn row_ids(s: &BoardSnapshot) -> Vec<String> {
+        s.rows.iter().map(|r| r.row.id.0.clone()).collect()
+    }
+
+    #[test]
+    fn each_chip_narrows_and_chips_combine_with_and() {
+        let state = FakeState::sample();
+        let all = state.board(&BoardFilter::default()).rows.len();
+        for chip in Chip::ALL {
+            let mut f = BoardFilter::default();
+            chip.toggle(&mut f);
+            assert!(chip.is_on(&f), "{chip:?}");
+            let n = state.board(&f).rows.len();
+            assert!(n > 0 && n <= all, "{chip:?} gave {n} of {all}");
+        }
+        let count = |chip: Chip| {
+            let mut f = BoardFilter::default();
+            chip.toggle(&mut f);
+            state.board(&f).rows.len()
+        };
+        assert_eq!(count(Chip::HasPr), 2);
+        assert_eq!(count(Chip::DraftPr), 1);
+        assert_eq!(count(Chip::HasSession), 3);
+        assert_eq!(count(Chip::Reviewing), 1);
+        let mut f = BoardFilter::default();
+        Chip::BlockedOnMe.toggle(&mut f);
+        assert_eq!(
+            row_ids(&state.board(&f)),
+            ["row_feature", "row_review"],
+            "blocked"
+        );
+        Chip::Reviewing.toggle(&mut f);
+        assert_eq!(
+            row_ids(&state.board(&f)),
+            ["row_review"],
+            "blocked AND reviewing"
+        );
+        Chip::DraftPr.toggle(&mut f);
+        assert!(state.board(&f).rows.is_empty(), "review PR is not a draft");
+        Chip::DraftPr.toggle(&mut f);
+        assert!(!Chip::DraftPr.is_on(&f), "toggle twice turns it off");
+    }
+
+    #[test]
+    fn hjkl_moves_between_cards_and_rows() {
+        let snap = board();
+        let grid = Grid::build(&snap, &HashSet::new());
+        // Nothing selected: start at the first row header.
+        let s = grid.step(None, Dir::Down);
+        assert_eq!(s, Some(Sel::Row("row_feature".into())));
+        // Right from the header: the first non-empty column (Waiting: Review).
+        let s = grid.step(s.as_ref(), Dir::Right).unwrap();
+        assert_eq!(s, Sel::Task("task_4".into()));
+        // Down within Waiting: Test, then Human review.
+        let s = grid.step(Some(&s), Dir::Down).unwrap();
+        assert_eq!(s, Sel::Task("task_5".into()));
+        // Right: In progress (Develop), keeping the index clamped.
+        let s = grid.step(Some(&s), Dir::Right).unwrap();
+        assert_eq!(s, Sel::Task("task_3".into()));
+        // Right again: Blocked (Address comment). Right again stays (Closed is collapsed).
+        let s = grid.step(Some(&s), Dir::Right).unwrap();
+        assert_eq!(s, Sel::Task("task_7".into()));
+        assert_eq!(grid.step(Some(&s), Dir::Right).unwrap(), s);
+        // Down off the bottom of Blocked lands in the next row, nearest column (In progress).
+        let s = grid.step(Some(&s), Dir::Down).unwrap();
+        assert_eq!(s, Sel::Task("task_8".into()), "bug row investigate");
+        // Left from the leftmost non-empty column goes to the header.
+        let s = grid.step(Some(&s), Dir::Left).unwrap();
+        let s = grid.step(Some(&s), Dir::Left).unwrap();
+        assert_eq!(s, Sel::Row("row_bug".into()));
+        // Up from a header goes to the header above; never past the top.
+        let s = grid.step(Some(&s), Dir::Up).unwrap();
+        assert_eq!(s, Sel::Row("row_feature".into()));
+        assert_eq!(grid.step(Some(&s), Dir::Up).unwrap(), s);
+    }
+
+    #[test]
+    fn expanding_closed_makes_closed_cards_reachable() {
+        let snap = board();
+        let mut open = HashSet::new();
+        open.insert(RowId::from("row_feature"));
+        let grid = Grid::build(&snap, &open);
+        let s = grid
+            .step(Some(&Sel::Task("task_7".into())), Dir::Right)
+            .unwrap();
+        assert_eq!(s, Sel::Task("task_1".into()), "Research is closed");
+    }
+
+    #[test]
+    fn a_hidden_card_falls_back_to_its_row() {
+        let grid = Grid::build(&board(), &HashSet::new());
+        let closed = Sel::Task("task_1".into());
+        assert_eq!(
+            grid.normalize(Some(&closed)),
+            Some(Sel::Row("row_feature".into()))
+        );
+        assert_eq!(
+            grid.normalize(Some(&Sel::Task("gone".into()))),
+            Some(Sel::Row("row_feature".into()))
+        );
+        assert_eq!(
+            grid.row_of(&Sel::Task("task_8".into())),
+            Some("row_bug".into())
+        );
+    }
+
+    #[test]
+    fn row_moves_compute_the_before_row() {
+        let rows: Vec<RowId> = ["a", "b", "c", "d"].map(RowId::from).to_vec();
+        assert_eq!(
+            row_move_target(&rows, &"c".into(), true),
+            Some(Some("b".into()))
+        );
+        assert_eq!(row_move_target(&rows, &"a".into(), true), None);
+        assert_eq!(
+            row_move_target(&rows, &"b".into(), false),
+            Some(Some("d".into()))
+        );
+        assert_eq!(
+            row_move_target(&rows, &"c".into(), false),
+            Some(None),
+            "to bottom"
+        );
+        assert_eq!(row_move_target(&rows, &"d".into(), false), None);
+    }
+
+    #[test]
+    fn moving_a_row_changes_board_order_in_the_engine() {
+        let mut state = FakeState::sample();
+        let rows: Vec<RowId> = board().rows.iter().map(|r| r.row.id.clone()).collect();
+        let before = row_move_target(&rows, &"row_bug".into(), true).unwrap();
+        state
+            .handle(pabrica_core::Command::RowMove {
+                id: "row_bug".into(),
+                before,
+            })
+            .unwrap();
+        let order = row_ids(&state.board(&BoardFilter::default()));
+        assert_eq!(&order[..2], ["row_bug", "row_feature"]);
+    }
+
+    #[test]
+    fn task_swap_exchanges_orders() {
+        let t = |s: &str, o| (TaskId::from(s), o);
+        let ordered = [t("x", 1), t("y", 2), t("z", 2)];
+        let p = task_swap(&ordered, &"y".into(), true);
+        assert_eq!(p[0].0, "y".into());
+        assert_eq!(p[0].1.order, Some(1));
+        assert_eq!(p[1].1.order, Some(2));
+        let p = task_swap(&ordered, &"y".into(), false);
+        assert_eq!(
+            (p[0].1.order, p[1].1.order),
+            (Some(3), Some(2)),
+            "ties spread"
+        );
+        assert!(task_swap(&ordered, &"x".into(), true).is_empty());
+        assert!(task_swap(&ordered, &"z".into(), false).is_empty());
+    }
+
+    #[test]
+    fn quick_add_row_reads_kind_prefix_and_urls() {
+        let r = parse_new_row("bug: Login fails", RowKind::Feature).unwrap();
+        assert_eq!((r.kind, r.title.as_str()), (RowKind::Bug, "Login fails"));
+        let r = parse_new_row("Ship it: now", RowKind::Personal).unwrap();
+        assert_eq!(
+            (r.kind, r.title.as_str()),
+            (RowKind::Personal, "Ship it: now")
+        );
+        let r = parse_new_row("https://github.com/o/r/pull/7", RowKind::Feature).unwrap();
+        assert_eq!(r.kind, RowKind::PrReview);
+        assert_eq!(r.url.as_deref(), Some("https://github.com/o/r/pull/7"));
+        let r = parse_new_row(
+            "https://dev.azure.com/org/p/_workitems/edit/12",
+            RowKind::Feature,
+        )
+        .unwrap();
+        assert_eq!(r.kind, RowKind::WorkItem);
+        assert!(parse_new_row("   ", RowKind::Feature).is_none());
+    }
+
+    #[test]
+    fn quick_add_task_reads_assignee() {
+        let agents = sample::agents();
+        let row = RowId::from("row_feature");
+        let t = parse_new_task("@developer Draft notes", row.clone(), &agents).unwrap();
+        assert_eq!(t.assignee, Some(AgentId::from("developer")));
+        assert_eq!(t.title, "Draft notes");
+        let t = parse_new_task("@Me call Sam", row.clone(), &agents).unwrap();
+        assert_eq!(t.assignee, Some(AgentId::me()));
+        let t = parse_new_task("@nobody hi", row.clone(), &agents).unwrap();
+        assert_eq!((t.assignee, t.title.as_str()), (None, "@nobody hi"));
+        assert!(parse_new_task("@developer", row, &agents).is_none());
+    }
+
+    #[test]
+    fn reassign_cycles_through_the_roster() {
+        let agents = sample::agents();
+        assert_eq!(next_assignee(&agents, None), Some("architect".into()));
+        assert_eq!(
+            next_assignee(&agents, Some(&"reviewer".into())),
+            Some(AgentId::me())
+        );
+        assert_eq!(
+            next_assignee(&agents, Some(&AgentId::me())),
+            Some("architect".into())
+        );
+    }
+
+    #[test]
+    fn initials_for_badges() {
+        assert_eq!(initials("Me"), "Me");
+        assert_eq!(initials("Agent 1"), "A1");
+        assert_eq!(initials("developer"), "D");
+    }
+}

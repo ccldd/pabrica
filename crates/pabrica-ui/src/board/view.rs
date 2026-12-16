@@ -1,0 +1,707 @@
+//! Board rendering: toolbar, quick-add bar, lanes, cards.
+
+use gpui::{
+    AnyElement, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement,
+    MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
+    div, prelude::*, px,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{Input, InputState};
+use gpui_component::spinner::Spinner;
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
+use pabrica_core::{AgentId, Phase, RowView, SessionState, TaskId, TaskStatus, TaskView};
+
+use super::keys::{self, *};
+use super::nav::{Chip, Dir, Sel, col_of, initials};
+use super::{BoardView, FormKind};
+use crate::detail::remote_chip_text;
+use crate::theme::status_color;
+
+const ROW_HEADER_W: f32 = 300.0;
+const COL_MIN_W: f32 = 190.0;
+
+/// Pipeline phases shown on the stepper; Proposed and Complete are its ends.
+const STEPS: [Phase; 6] = [
+    Phase::Research,
+    Phase::Plan,
+    Phase::Development,
+    Phase::Review,
+    Phase::Test,
+    Phase::HumanReview,
+];
+
+#[derive(Clone)]
+pub(super) struct DragRow(pub pabrica_core::RowId, pub SharedString);
+#[derive(Clone)]
+pub(super) struct DragTask(pub TaskId, pub SharedString);
+
+/// The small label that follows the pointer while dragging.
+struct Ghost(SharedString);
+
+impl Render for Ghost {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .bg(cx.theme().secondary)
+            .border_1()
+            .border_color(cx.theme().primary)
+            .text_sm()
+            .child(self.0.clone())
+    }
+}
+
+pub(super) fn render(
+    this: &mut BoardView,
+    search: Entity<InputState>,
+    _window: &mut Window,
+    cx: &mut Context<BoardView>,
+) -> impl IntoElement {
+    let mut board = v_flex()
+        .flex_1()
+        .min_w_0()
+        .overflow_hidden()
+        .h_full()
+        .child(toolbar(this, search, cx));
+    if let Some(form) = &this.form {
+        board = board.child(form_bar(this, form.kind.clone(), form.input.clone(), cx));
+    }
+    board = board.child(grid(this, cx));
+    let mut root = h_flex().absolute().inset_0().child(board);
+    if let Some(d) = &this.detail {
+        root = root.child(d.clone());
+    }
+    // Absolute, so a wide board scrolls inside the page instead of widening it.
+    div().size_full().relative().child(root)
+}
+
+fn toolbar(
+    this: &BoardView,
+    search: Entity<InputState>,
+    cx: &mut Context<BoardView>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let mut chips = h_flex().gap_1().flex_wrap();
+    for (i, chip) in Chip::ALL.into_iter().enumerate() {
+        let on = chip.is_on(&this.filter);
+        let mut b = Button::new(("chip", i))
+            .label(chip.label())
+            .small()
+            .tooltip(SharedString::from(format!("{}", i + 1)))
+            .on_click(cx.listener(move |this, _, _, cx| this.toggle_chip(chip, cx)));
+        b = if on { b.primary() } else { b.ghost() };
+        chips = chips.child(b);
+    }
+    let counts = this.snapshot.as_ref().map(|s| {
+        format!(
+            "{} rows · {} waiting · {} in progress · {} blocked",
+            s.counts.rows, s.counts.waiting, s.counts.in_progress, s.counts.blocked
+        )
+    });
+    v_flex()
+        .px_3()
+        .py_2()
+        .gap_1()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(
+            h_flex()
+                .gap_2()
+                .child(div().text_lg().child("Board"))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(counts.unwrap_or_default()),
+                )
+                .child(div().flex_1())
+                .child(div().w(px(200.0)).child(Input::new(&search).small()))
+                .child(
+                    Button::new("new-row")
+                        .label("New row")
+                        .small()
+                        .primary()
+                        .tooltip("n")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_form(FormKind::Row, window, cx)
+                        })),
+                ),
+        )
+        .child(chips)
+}
+
+fn form_bar(
+    this: &BoardView,
+    kind: FormKind,
+    input: Entity<InputState>,
+    cx: &mut Context<BoardView>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let label = match &kind {
+        FormKind::Row => format!("New {} row", this.new_row_kind.label().to_lowercase()),
+        FormKind::Task(row) => format!(
+            "New task in {}",
+            this.row_view(row).map_or("row", |r| r.row.title.as_str())
+        ),
+    };
+    let mut bar = h_flex()
+        .key_context(keys::FORM_CONTEXT)
+        .on_action(cx.listener(|this, _: &CancelForm, window, cx| this.cancel_form(window, cx)))
+        .px_3()
+        .py_2()
+        .gap_2()
+        .border_b_1()
+        .border_color(theme.border)
+        .bg(theme.secondary)
+        .child(div().text_sm().child(label));
+    if kind == FormKind::Row {
+        for (i, k) in pabrica_core::RowKind::ALL.into_iter().enumerate() {
+            let mut b = Button::new(("kind", i))
+                .label(k.label())
+                .xsmall()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.new_row_kind = k;
+                    cx.notify();
+                }));
+            b = if this.new_row_kind == k {
+                b.primary()
+            } else {
+                b.ghost()
+            };
+            bar = bar.child(b);
+        }
+    }
+    bar.child(div().flex_1().child(Input::new(&input).small()))
+        .child(
+            Button::new("form-add")
+                .label("Add")
+                .small()
+                .primary()
+                .on_click(cx.listener(|this, _, window, cx| this.submit_form(window, cx))),
+        )
+        .child(
+            Button::new("form-cancel")
+                .label("Cancel")
+                .small()
+                .ghost()
+                .tooltip("Esc")
+                .on_click(cx.listener(|this, _, window, cx| this.cancel_form(window, cx))),
+        )
+}
+
+fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let mut header = h_flex().border_b_1().border_color(theme.border).child(
+        div()
+            .w(px(ROW_HEADER_W))
+            .flex_none()
+            .p_2()
+            .text_sm()
+            .child("Work"),
+    );
+    for status in TaskStatus::ALL {
+        let (color, bg) = if status == TaskStatus::Blocked {
+            (theme.danger, theme.danger.opacity(0.08))
+        } else {
+            (theme.muted_foreground, gpui::transparent_black())
+        };
+        header = header.child(
+            div()
+                .flex_1()
+                .min_w(px(COL_MIN_W))
+                .p_2()
+                .text_sm()
+                .text_color(color)
+                .bg(bg)
+                .child(status.label()),
+        );
+    }
+
+    let body = match (&this.snapshot, &this.error) {
+        (None, Some(err)) => div()
+            .p_4()
+            .text_color(theme.danger)
+            .child(err.clone())
+            .into_any_element(),
+        (None, None) => div()
+            .p_4()
+            .text_color(theme.muted_foreground)
+            .child("Loading...")
+            .into_any_element(),
+        (Some(snap), _) if snap.rows.is_empty() => div()
+            .p_4()
+            .text_color(theme.muted_foreground)
+            .child(if this.filter.is_empty() {
+                "No rows yet. Press n to add one."
+            } else {
+                "No rows match the filters. Press 0 to clear them."
+            })
+            .into_any_element(),
+        (Some(snap), _) => {
+            let mut rows = v_flex();
+            for (i, row) in snap.rows.iter().enumerate() {
+                rows = rows.child(lane(this, i, row, cx));
+            }
+            rows.into_any_element()
+        }
+    };
+
+    let mut footer = h_flex().px_3().py_1().gap_3().text_xs();
+    if let (Some(e), Some(_)) = (&this.error, &this.snapshot) {
+        footer = footer.child(div().text_color(theme.danger).child(e.clone()));
+    }
+    if let Some(s) = &this.status {
+        footer = footer.child(div().text_color(theme.muted_foreground).child(s.clone()));
+    }
+    footer = footer.child(div().flex_1()).child(
+        div()
+            .text_color(theme.muted_foreground)
+            .child("hjkl move · Enter open · n row · t task · c close · Alt+↑↓ rank"),
+    );
+
+    v_flex()
+        .flex_1()
+        .min_h_0()
+        .child(
+            div()
+                .id("board-grid")
+                .key_context(keys::CONTEXT)
+                .track_focus(&this.focus)
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                )
+                .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.step(Dir::Up, cx)))
+                .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.step(Dir::Down, cx)))
+                .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.step(Dir::Left, cx)))
+                .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.step(Dir::Right, cx)))
+                .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
+                .on_action(cx.listener(|this, _: &CloseDetail, _, cx| this.close_detail(cx)))
+                .on_action(cx.listener(|this, _: &NewRow, window, cx| {
+                    this.open_form(FormKind::Row, window, cx)
+                }))
+                .on_action(cx.listener(|this, _: &NewTask, window, cx| {
+                    if let Some(row) = this.selected_row() {
+                        this.open_form(FormKind::Task(row), window, cx)
+                    }
+                }))
+                .on_action(cx.listener(|this, _: &CloseTask, _, cx| this.close_task(cx)))
+                .on_action(cx.listener(|this, _: &ReopenTask, _, cx| this.reopen(cx)))
+                .on_action(cx.listener(|this, _: &StartTask, _, cx| this.start_task(cx)))
+                .on_action(cx.listener(|this, _: &Reassign, _, cx| this.reassign(cx)))
+                .on_action(cx.listener(|this, _: &ToggleHold, _, cx| this.toggle_hold(None, cx)))
+                .on_action(cx.listener(|this, _: &SplitRow, _, cx| this.split(cx)))
+                .on_action(cx.listener(|this, _: &MoveRowUp, _, cx| this.move_row(None, true, cx)))
+                .on_action(
+                    cx.listener(|this, _: &MoveRowDown, _, cx| this.move_row(None, false, cx)),
+                )
+                .on_action(cx.listener(|this, _: &MoveTaskUp, _, cx| this.move_task(true, cx)))
+                .on_action(cx.listener(|this, _: &MoveTaskDown, _, cx| this.move_task(false, cx)))
+                .on_action(
+                    cx.listener(|this, _: &ToggleClosed, _, cx| this.toggle_closed(None, cx)),
+                )
+                .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| this.open_in_browser(cx)))
+                .on_action(cx.listener(|this, _: &RefreshPr, _, cx| this.refresh_pr(cx)))
+                .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                    this.with_detail(cx, |d, cx| d.step_tab(true, cx))
+                }))
+                .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                    this.with_detail(cx, |d, cx| d.step_tab(false, cx))
+                }))
+                .on_action(cx.listener(|this, _: &FocusReply, window, cx| {
+                    if this.detail.is_none() && matches!(this.sel, Some(Sel::Task(_))) {
+                        this.open_selected(cx);
+                    }
+                    this.with_detail(cx, |d, cx| d.focus_reply(window, cx))
+                }))
+                .on_action(cx.listener(|this, _: &Allow, _, cx| {
+                    this.with_detail(cx, |d, cx| d.answer_permission(true, cx))
+                }))
+                .on_action(cx.listener(|this, _: &Deny, _, cx| {
+                    this.with_detail(cx, |d, cx| d.answer_permission(false, cx))
+                }))
+                .on_action(cx.listener(|this, _: &FilterAssignedToMe, _, cx| {
+                    this.toggle_chip(Chip::AssignedToMe, cx)
+                }))
+                .on_action(cx.listener(|this, _: &FilterBlocked, _, cx| {
+                    this.toggle_chip(Chip::BlockedOnMe, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &FilterHasPr, _, cx| this.toggle_chip(Chip::HasPr, cx)),
+                )
+                .on_action(
+                    cx.listener(|this, _: &FilterDraftPr, _, cx| {
+                        this.toggle_chip(Chip::DraftPr, cx)
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &FilterHasSession, _, cx| {
+                    this.toggle_chip(Chip::HasSession, cx)
+                }))
+                .on_action(cx.listener(|this, _: &FilterReviewing, _, cx| {
+                    this.toggle_chip(Chip::Reviewing, cx)
+                }))
+                .on_action(
+                    cx.listener(|this, _: &ClearFilters, window, cx| {
+                        this.clear_filters(window, cx)
+                    }),
+                )
+                .flex_1()
+                .min_h_0()
+                .overflow_scroll()
+                .child(header)
+                .child(body),
+        )
+        .child(footer.border_t_1().border_color(theme.border))
+}
+
+fn is_selected(this: &BoardView, sel: &Sel) -> bool {
+    this.sel.as_ref() == Some(sel)
+}
+
+fn lane(this: &BoardView, index: usize, view: &RowView, cx: &mut Context<BoardView>) -> AnyElement {
+    let theme = cx.theme().clone();
+    let id = view.row.id.clone();
+    let mut line = h_flex()
+        .id(("lane", index))
+        .items_start()
+        .border_b_1()
+        .border_color(theme.border)
+        .drag_over::<DragRow>(move |s, _, _, cx| s.border_t_2().border_color(cx.theme().primary))
+        .on_drop(cx.listener({
+            let id = id.clone();
+            move |this, d: &DragRow, _, cx| this.move_row_before(d.0.clone(), id.clone(), cx)
+        }))
+        .child(row_header(this, index, view, cx));
+    for status in TaskStatus::ALL {
+        let mut cell = v_flex().flex_1().min_w(px(COL_MIN_W)).p_1().gap_1();
+        if status == TaskStatus::Blocked {
+            cell = cell.bg(theme.danger.opacity(0.04));
+        }
+        if status == TaskStatus::Closed && !this.expanded.contains(&id) {
+            let n = view.tasks_in(status).count();
+            if n > 0 {
+                let rid = id.clone();
+                cell = cell.child(
+                    div()
+                        .id(("closed", index))
+                        .p_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(theme.foreground))
+                        .child(format!("{n} closed · show"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_closed(Some(rid.clone()), cx)
+                        })),
+                );
+            }
+        } else {
+            for task in view.tasks_in(status) {
+                cell = cell.child(card(this, view, task, cx));
+            }
+            if status == TaskStatus::Closed && view.tasks_in(status).next().is_some() {
+                let rid = id.clone();
+                cell = cell.child(
+                    div()
+                        .id(("closed-hide", index))
+                        .px_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .cursor_pointer()
+                        .child("hide")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.toggle_closed(Some(rid.clone()), cx)
+                        })),
+                );
+            }
+        }
+        line = line.child(cell);
+    }
+    if view.row.hold {
+        line.opacity(0.55).into_any_element()
+    } else {
+        line.into_any_element()
+    }
+}
+
+/// A small round badge with an agent's initials, like an avatar.
+fn badge(name: &str, is_me: bool, cx: &Context<BoardView>) -> Div {
+    let theme = cx.theme();
+    let bg = if is_me { theme.primary } else { theme.accent };
+    let fg = if is_me {
+        theme.primary_foreground
+    } else {
+        theme.accent_foreground
+    };
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .size(px(20.0))
+        .rounded_full()
+        .bg(bg)
+        .text_color(fg)
+        .text_size(px(9.0))
+        .child(initials(name))
+}
+
+fn agent_name(this: &BoardView, id: &AgentId) -> String {
+    this.agents
+        .iter()
+        .find(|a| &a.id == id)
+        .map_or_else(|| id.0.clone(), |a| a.name.clone())
+}
+
+fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
+    div()
+        .px_1p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(color)
+        .text_xs()
+        .text_color(color)
+        .child(text.into())
+}
+
+fn row_header(
+    this: &BoardView,
+    index: usize,
+    view: &RowView,
+    cx: &mut Context<BoardView>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let id = view.row.id.clone();
+    let selected = is_selected(this, &Sel::Row(id.clone()));
+    let mut chips = h_flex()
+        .gap_1()
+        .flex_wrap()
+        .child(chip(view.row.kind.label(), theme.muted_foreground));
+    if let Some(pr) = &view.pr {
+        let (text, color) = remote_chip_text(pr);
+        let color = match color {
+            crate::detail::ChipTone::Good => theme.success,
+            crate::detail::ChipTone::Bad => theme.danger,
+            crate::detail::ChipTone::Busy => theme.warning,
+            crate::detail::ChipTone::Plain => theme.muted_foreground,
+        };
+        let rid = id.clone();
+        chips = chips.child(
+            chip(text, color)
+                .id(("pr-chip", index))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.open_pr_tab(rid.clone(), cx))),
+        );
+    } else if let Some(pr) = &view.row.pr {
+        chips = chips.child(chip(format!("#{}", pr.number), theme.muted_foreground));
+    }
+    if let Some(wi) = &view.row.work_item {
+        let text = match &view.work_item {
+            Some(w) => format!("AB#{} {}", wi.id, w.state),
+            None => format!("AB#{}", wi.id),
+        };
+        let rid = id.clone();
+        chips = chips.child(
+            chip(text, theme.info)
+                .id(("wi-chip", index))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| this.open_wi_tab(rid.clone(), cx))),
+        );
+    }
+    for dep in &view.row.depends_on {
+        let open = this
+            .row_view(dep)
+            .map(|r| (r.row.title.clone(), r.row.is_open()));
+        if let Some((title, true)) = open {
+            chips = chips.child(chip(format!("needs {title}"), theme.warning));
+        }
+    }
+    let rid = id.clone();
+    chips = chips.child(
+        chip(
+            if view.row.hold { "On hold" } else { "Hold" },
+            if view.row.hold {
+                theme.warning
+            } else {
+                theme.muted_foreground
+            },
+        )
+        .id(("hold", index))
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| this.toggle_hold(Some(rid.clone()), cx))),
+    );
+
+    let mut avatars = h_flex().gap_1();
+    for a in &view.agents {
+        avatars = avatars.child(badge(&agent_name(this, a), a.is_me(), cx));
+    }
+
+    let click_id = id.clone();
+    let title: SharedString = view.row.title.clone().into();
+    v_flex()
+        .id(("row-header", index))
+        .w(px(ROW_HEADER_W))
+        .flex_none()
+        .p_2()
+        .gap_1()
+        .border_l_4()
+        .border_color(if selected {
+            theme.primary
+        } else {
+            gpui::transparent_black()
+        })
+        .bg(if selected {
+            theme.primary.opacity(0.08)
+        } else {
+            gpui::transparent_black()
+        })
+        .cursor_pointer()
+        .on_drag(DragRow(id.clone(), title.clone()), |d, _, _, cx| {
+            cx.new(|_| Ghost(d.1.clone()))
+        })
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.select(Sel::Row(click_id.clone()), cx);
+            this.open_selected(cx);
+        }))
+        .child(
+            h_flex()
+                .gap_2()
+                .child(div().flex_1().min_w_0().child(title))
+                .child(avatars),
+        )
+        .child(stepper(view.phase, cx))
+        .child(chips)
+}
+
+fn stepper(phase: Phase, cx: &Context<BoardView>) -> impl IntoElement {
+    let theme = cx.theme();
+    let mut steps = h_flex().gap_1();
+    for step in STEPS {
+        let color: Hsla = if phase == Phase::Complete || step < phase {
+            theme.success
+        } else if step == phase {
+            theme.primary
+        } else {
+            theme.muted
+        };
+        steps = steps.child(div().w(px(18.0)).h(px(4.0)).rounded_sm().bg(color));
+    }
+    h_flex().gap_2().items_center().child(steps).child(
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(phase.label()),
+    )
+}
+
+fn card(
+    this: &BoardView,
+    row: &RowView,
+    t: &TaskView,
+    cx: &mut Context<BoardView>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let color = status_color(t.task.status, cx);
+    let id = t.task.id.clone();
+    let selected = is_selected(this, &Sel::Task(id.clone()));
+    let blocked = t.task.status == TaskStatus::Blocked;
+    let who = t.assignee_name.clone();
+    let mut meta = h_flex().gap_1().items_center().child(
+        div()
+            .flex_1()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .when(t.task.kind.label() != t.task.title, |d| {
+                d.child(t.task.kind.label())
+            }),
+    );
+    let running = t
+        .session
+        .as_ref()
+        .is_some_and(|s| matches!(s.state, SessionState::Running | SessionState::Starting));
+    if running {
+        meta = meta.child(Spinner::new().xsmall().color(theme.info));
+    }
+    match &who {
+        Some(name) => {
+            let me = t.task.is_assigned_to_me();
+            meta = meta
+                .child(badge(name, me, cx))
+                .child(div().text_xs().child(name.clone()));
+        }
+        None => {
+            meta = meta.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Unassigned"),
+            )
+        }
+    }
+    let title: SharedString = t.task.title.clone().into();
+    let drop_id = id.clone();
+    let click_id = id.clone();
+    let mut card = v_flex()
+        .id(SharedString::from(format!("card-{}", id.0)))
+        .p_2()
+        .gap_1()
+        .rounded_md()
+        .border_1()
+        .border_l_4()
+        .border_color(if selected { theme.primary } else { color })
+        .bg(if blocked {
+            theme.danger.opacity(0.10)
+        } else {
+            theme.secondary
+        })
+        .when(selected, |s| s.shadow_md())
+        .cursor_pointer()
+        .on_drag(DragTask(id.clone(), title.clone()), |d, _, _, cx| {
+            cx.new(|_| Ghost(d.1.clone()))
+        })
+        .drag_over::<DragTask>(|s, _, _, cx| s.border_color(cx.theme().primary))
+        .on_drop(cx.listener(move |this, d: &DragTask, _, cx| {
+            this.swap_tasks(d.0.clone(), drop_id.clone(), cx)
+        }))
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.select(Sel::Task(click_id.clone()), cx);
+            this.open_selected(cx);
+        }))
+        .child(div().text_sm().child(title))
+        .child(meta);
+    if let Some(s) = &t.session {
+        let ratio = if s.context_limit == 0 {
+            0.0
+        } else {
+            (s.context_tokens as f32 / s.context_limit as f32).min(1.0)
+        };
+        card = card.child(
+            div()
+                .h(px(2.0))
+                .w_full()
+                .bg(theme.muted)
+                .child(div().h_full().w(gpui::relative(ratio)).bg(theme.info)),
+        );
+    }
+    // Dependency chips: only deps that are still open matter.
+    for dep in &t.task.depends_on {
+        if let Some(d) = row.tasks.iter().find(|x| &x.task.id == dep)
+            && d.task.is_open()
+            && col_of(t.task.status) == 0
+        {
+            card = card.child(chip(
+                format!("after {}", d.task.title),
+                theme.muted_foreground,
+            ));
+        }
+    }
+    if let Some(block) = &t.task.block {
+        card = card.child(
+            div()
+                .text_xs()
+                .text_color(theme.danger)
+                .child(block.summary()),
+        );
+    }
+    card
+}

@@ -1,0 +1,270 @@
+//! Native pull request and work item panes (GPUI has no web view, see D14).
+
+use gpui::{AnyElement, Context, Div, Hsla, IntoElement, ParentElement, Styled, div};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
+use pabrica_core::{CheckRollup, Comment, PrRef, PrSnapshot, RemoteState};
+
+use super::DetailPane;
+use super::views::{chip, markdown, muted, section};
+
+/// A browser URL for a PR when no snapshot carries one. Only github.com has a fixed shape.
+pub fn pr_web_url(pr: &PrRef) -> Option<String> {
+    (pr.provider.0 == "github:github.com")
+        .then(|| format!("https://github.com/{}/pull/{}", pr.repo, pr.number))
+}
+
+pub fn state_label(s: RemoteState) -> &'static str {
+    match s {
+        RemoteState::Draft => "Draft",
+        RemoteState::Open => "Open",
+        RemoteState::Approved => "Approved",
+        RemoteState::ChangesRequested => "Changes requested",
+        RemoteState::Merged => "Merged",
+        RemoteState::Closed => "Closed",
+    }
+}
+
+pub fn checks_label(c: CheckRollup) -> Option<&'static str> {
+    match c {
+        CheckRollup::None => None,
+        CheckRollup::Pending => Some("checks running"),
+        CheckRollup::Success => Some("checks pass"),
+        CheckRollup::Failure => Some("checks fail"),
+    }
+}
+
+fn check_color(c: CheckRollup, cx: &gpui::App) -> Hsla {
+    let t = cx.theme();
+    match c {
+        CheckRollup::Success => t.success,
+        CheckRollup::Failure => t.danger,
+        CheckRollup::Pending => t.warning,
+        CheckRollup::None => t.muted_foreground,
+    }
+}
+
+pub(super) fn pr_chip(p: &PrSnapshot, cx: &Context<DetailPane>) -> Div {
+    let s = p.remote_state();
+    let mut text = format!("#{} {}", p.pr.number, state_label(s));
+    if let Some(c) = checks_label(p.checks) {
+        text.push_str(&format!(" · {c}"));
+    }
+    chip(text, check_color(p.checks, cx))
+}
+
+pub(super) fn pr_body(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyElement {
+    pr_view(pane, cx).into_any_element()
+}
+
+pub(super) fn wi_body(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyElement {
+    wi_view(pane, cx).into_any_element()
+}
+
+fn refresh_bar(pane: &DetailPane, from_cache: bool, cx: &mut Context<DetailPane>) -> Div {
+    let theme = cx.theme().clone();
+    let mut bar = h_flex().gap_2().items_center().child(
+        Button::new("remote-refresh")
+            .label("Refresh")
+            .small()
+            .ghost()
+            .tooltip("r")
+            .on_click(cx.listener(|this, _, _, cx| this.refresh_remote(cx))),
+    );
+    if from_cache {
+        bar = bar.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child("From cache, refreshing..."),
+        );
+    }
+    if let Some(n) = &pane.remote_note {
+        bar = bar.child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!("Live detail unavailable: {n}")),
+        );
+    }
+    bar
+}
+
+pub(super) fn pr_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let from_cache = pane.pr.as_ref().is_some_and(|p| p.from_cache);
+    let mut body = v_flex().gap_1().child(refresh_bar(pane, from_cache, cx));
+    let Some(snap) = &pane.pr_snap else {
+        return body.child(muted("Loading the pull request...", cx));
+    };
+    body = body.child(div().text_lg().child(snap.title.clone())).child(
+        h_flex()
+            .gap_2()
+            .flex_wrap()
+            .child(pr_chip(snap, cx))
+            .child(chip(
+                format!("{:?}", snap.mergeable),
+                theme.muted_foreground,
+            ))
+            .child(chip(
+                format!("{} → {}", snap.head_branch, snap.base_branch),
+                theme.muted_foreground,
+            ))
+            .child(chip(
+                format!("{} open threads", snap.open_threads),
+                theme.muted_foreground,
+            )),
+    );
+    let Some(d) = &pane.pr else {
+        return body;
+    };
+    let mut labels = h_flex().gap_1().flex_wrap().child(
+        div()
+            .text_xs()
+            .text_color(theme.muted_foreground)
+            .child(format!("by {}", d.author)),
+    );
+    for l in &d.labels {
+        labels = labels.child(chip(l.clone(), theme.info));
+    }
+    body = body
+        .child(labels)
+        .child(section("Description", cx))
+        .child(markdown("pr-body", &d.body_md, cx))
+        .child(section("Checks", cx));
+    if d.checks.is_empty() {
+        body = body.child(muted("No checks.", cx));
+    }
+    for c in &d.checks {
+        let color = check_color(c.state, cx);
+        body = body.child(
+            h_flex()
+                .gap_2()
+                .child(div().w_2().h_2().rounded_full().bg(color))
+                .child(div().text_sm().child(c.name.clone()))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(c.summary.clone().unwrap_or_default()),
+                ),
+        );
+    }
+    body = body.child(section("Review threads", cx));
+    if d.threads.is_empty() {
+        body = body.child(muted("No review threads.", cx));
+    }
+    for (i, t) in d.threads.iter().enumerate() {
+        let place = match (&t.path, t.line) {
+            (Some(p), Some(l)) => format!("{p}:{l}"),
+            (Some(p), None) => p.clone(),
+            _ => "General".into(),
+        };
+        let mut thread = v_flex()
+            .p_2()
+            .gap_1()
+            .rounded_md()
+            .border_1()
+            .border_color(if t.resolved {
+                theme.border
+            } else {
+                theme.warning
+            })
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!(
+                        "{place}{}",
+                        if t.resolved { " · resolved" } else { "" }
+                    )),
+            );
+        for (j, c) in t.comments.iter().enumerate() {
+            thread = thread.child(comment(c, format!("pr-th-{i}-{j}"), cx));
+        }
+        body = body.child(thread);
+    }
+    body = body.child(section("Comments", cx));
+    if d.comments.is_empty() {
+        body = body.child(muted("No comments.", cx));
+    }
+    for (i, c) in d.comments.iter().enumerate() {
+        body = body.child(comment(c, format!("pr-c-{i}"), cx));
+    }
+    body
+}
+
+fn comment(c: &Comment, id: String, cx: &Context<DetailPane>) -> impl IntoElement {
+    let theme = cx.theme();
+    v_flex()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(format!(
+                    "{}{} · {}",
+                    c.author,
+                    if c.is_bot { " (bot)" } else { "" },
+                    c.created_at.format("%Y-%m-%d %H:%M")
+                )),
+        )
+        .child(markdown(id, &c.body_md, cx))
+}
+
+pub(super) fn wi_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let from_cache = pane.wi.as_ref().is_some_and(|w| w.from_cache);
+    let mut body = v_flex().gap_1().child(refresh_bar(pane, from_cache, cx));
+    let Some(snap) = &pane.wi_snap else {
+        return body.child(muted("Loading the work item...", cx));
+    };
+    let mut meta = h_flex()
+        .gap_2()
+        .flex_wrap()
+        .child(chip(format!("AB#{}", snap.wi.id), theme.primary))
+        .child(chip(snap.kind.clone(), theme.muted_foreground))
+        .child(chip(snap.state.clone(), theme.info));
+    if let Some(a) = &snap.assigned_to {
+        meta = meta.child(chip(a.clone(), theme.muted_foreground));
+    }
+    if let Some(i) = &snap.iteration {
+        meta = meta.child(chip(i.clone(), theme.muted_foreground));
+    }
+    body = body
+        .child(div().text_lg().child(snap.title.clone()))
+        .child(meta);
+    let Some(d) = &pane.wi else {
+        return body;
+    };
+    body = body
+        .child(section("Description", cx))
+        .child(markdown("wi-desc", &d.description_md, cx))
+        .child(section("Acceptance criteria", cx))
+        .child(markdown("wi-ac", &d.acceptance_md, cx))
+        .child(section("Comments", cx));
+    if d.comments.is_empty() {
+        body = body.child(muted("No comments.", cx));
+    }
+    for (i, c) in d.comments.iter().enumerate() {
+        body = body.child(comment(c, format!("wi-c-{i}"), cx));
+    }
+    body
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pabrica_core::fixtures::sample;
+
+    #[test]
+    fn github_prs_get_a_browser_url() {
+        assert_eq!(
+            pr_web_url(&sample::pr(42)).as_deref(),
+            Some("https://github.com/example/doors/pull/42")
+        );
+        let mut gl = sample::pr(1);
+        gl.provider = "gitlab:gitlab.com".into();
+        assert_eq!(pr_web_url(&gl), None);
+    }
+}
