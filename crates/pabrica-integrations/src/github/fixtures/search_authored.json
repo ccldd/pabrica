@@ -1,0 +1,8 @@
+{"total_count": 2, "incomplete_results": false, "items": [
+  {"number": 12, "title": "Fix login redirect", "html_url": "https://github.com/acme/web/pull/12",
+   "repository_url": "https://api.github.com/repos/acme/web", "state": "open", "draft": false,
+   "updated_at": "2026-12-16T09:30:00Z", "pull_request": {"merged_at": null}},
+  {"number": 15, "title": "WIP: dark mode", "html_url": "https://github.com/acme/web/pull/15",
+   "repository_url": "https://api.github.com/repos/acme/web", "state": "open", "draft": true,
+   "updated_at": "2026-12-16T06:00:00Z", "pull_request": {"merged_at": null}}
+]}

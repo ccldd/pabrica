@@ -1,0 +1,63 @@
+{
+  "data": {
+    "p0": {
+      "pullRequest": {
+        "number": 12,
+        "title": "Fix login redirect",
+        "url": "https://github.com/acme/web/pull/12",
+        "state": "OPEN",
+        "isDraft": false,
+        "mergeable": "MERGEABLE",
+        "mergeStateStatus": "BLOCKED",
+        "reviewDecision": "REVIEW_REQUIRED",
+        "updatedAt": "2026-12-16T09:30:00Z",
+        "headRefOid": "a1b2c3d",
+        "headRefName": "fix-login",
+        "baseRefName": "main",
+        "author": {"login": "ccldd", "__typename": "User"},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+          "state": "FAILURE",
+          "contexts": {"nodes": [
+            {"__typename": "CheckRun", "name": "build", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": "https://github.com/acme/web/runs/1"},
+            {"__typename": "CheckRun", "name": "unit-tests", "conclusion": "FAILURE", "status": "COMPLETED", "detailsUrl": "https://github.com/acme/web/runs/2"},
+            {"__typename": "StatusContext", "context": "ci/lint", "state": "ERROR", "targetUrl": "https://ci.example.com/lint/9"},
+            {"__typename": "CheckRun", "name": "deploy-preview", "conclusion": null, "status": "IN_PROGRESS", "detailsUrl": null}
+          ]}
+        }}}]},
+        "reviewThreads": {"nodes": [
+          {"id": "PRRT_bot1", "isResolved": false, "path": "src/login.ts", "line": 40,
+           "comments": {"nodes": [{"id": "PRRC_1", "author": {"login": "copilot-pull-request-reviewer", "__typename": "Bot"}, "body": "Consider handling the\n null case here.", "url": "https://github.com/acme/web/pull/12#discussion_r1", "createdAt": "2026-12-16T09:00:00Z"}]}},
+          {"id": "PRRT_sam1", "isResolved": false, "path": "src/login.ts", "line": 52,
+           "comments": {"nodes": [{"id": "PRRC_2", "author": {"login": "sam", "__typename": "User"}, "body": "Why redirect twice?", "url": "https://github.com/acme/web/pull/12#discussion_r2", "createdAt": "2026-12-16T09:10:00Z"}]}},
+          {"id": "PRRT_me1", "isResolved": false, "path": "README.md", "line": 1,
+           "comments": {"nodes": [{"id": "PRRC_3", "author": {"login": "ccldd", "__typename": "User"}, "body": "Note to self", "url": "https://github.com/acme/web/pull/12#discussion_r3", "createdAt": "2026-12-16T09:11:00Z"}]}},
+          {"id": "PRRT_done", "isResolved": true, "path": "src/a.ts", "line": 3,
+           "comments": {"nodes": [{"id": "PRRC_4", "author": {"login": "sam", "__typename": "User"}, "body": "Typo", "url": "https://github.com/acme/web/pull/12#discussion_r4", "createdAt": "2026-12-15T09:00:00Z"}]}}
+        ]}
+      }
+    },
+    "p1": {
+      "pullRequest": {
+        "number": 3,
+        "title": "Bump deps",
+        "url": "https://github.com/acme/api/pull/3",
+        "state": "MERGED",
+        "isDraft": false,
+        "mergeable": "UNKNOWN",
+        "mergeStateStatus": "UNKNOWN",
+        "reviewDecision": "APPROVED",
+        "updatedAt": "2026-12-16T08:00:00Z",
+        "headRefOid": "fff000",
+        "headRefName": "deps",
+        "baseRefName": "main",
+        "author": {"login": "renovate", "__typename": "Bot"},
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "SUCCESS", "contexts": {"nodes": []}}}}]},
+        "reviewThreads": {"nodes": []}
+      }
+    },
+    "p2": null
+  },
+  "errors": [
+    {"type": "NOT_FOUND", "path": ["p2"], "message": "Could not resolve to a Repository with the name 'acme/gone'."}
+  ]
+}

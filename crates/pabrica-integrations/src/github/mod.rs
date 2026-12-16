@@ -1,1 +1,610 @@
 //! The GitHub provider. Owned by stream S3. See `docs/specs/integrations-github.md`.
+//!
+//! Tracked PRs are polled with one GraphQL query per 50 PRs. Notifications (for @mentions)
+//! and discovery searches (review requests, my PRs) are REST calls with conditional requests.
+
+mod graphql;
+mod rest;
+#[cfg(test)]
+mod tests;
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use pabrica_core::{
+    EntityRef, EventKind, Identity, IntegrationEvent, PrDetail, PrRef, ProviderId, RateState,
+    RemoteHit, RemoteState, WorkItemDetail, WorkItemRef,
+};
+use regex::Regex;
+use tokio::time::Instant;
+
+use crate::diff::{default_test_pattern, diff_pr};
+use crate::http::{
+    Auth, CachedClient, CachedRequest, HttpCache, Method, ReqwestTransport, TransportOptions,
+};
+use crate::provider::{Provider, ProviderAction, ProviderError, SnapshotStore, Tracked};
+
+use graphql::{PrNode, RepoNode, Response};
+
+#[derive(Clone, Debug)]
+pub struct GithubConfig {
+    /// e.g. `github:github.com`.
+    pub id: ProviderId,
+    /// `https://api.github.com`, or `https://host/api/v3` on GitHub Enterprise.
+    pub api_base: String,
+    pub graphql_url: String,
+    /// A failed check whose name matches is a test failure.
+    pub test_check_pattern: Regex,
+    /// Emit `ReviewRequested` for PRs that ask for your review.
+    pub track_review_requests: bool,
+    /// How often PRs on rows not in flight are polled.
+    pub cold_interval: Duration,
+    /// How often the review-requested and authored-by-me searches run.
+    pub discovery_interval: Duration,
+    /// PRs per GraphQL query.
+    pub batch_size: usize,
+}
+
+impl GithubConfig {
+    /// Settings for `host` (`github.com` or an Enterprise host name).
+    pub fn new(id: impl Into<ProviderId>, host: &str) -> Self {
+        let host = host.trim_end_matches('/');
+        let (api_base, graphql_url) = if host == "github.com" || host == "api.github.com" {
+            (
+                "https://api.github.com".to_owned(),
+                "https://api.github.com/graphql".to_owned(),
+            )
+        } else {
+            let root = if host.contains("://") {
+                host.to_owned()
+            } else {
+                format!("https://{host}")
+            };
+            (format!("{root}/api/v3"), format!("{root}/api/graphql"))
+        };
+        Self {
+            id: id.into(),
+            api_base,
+            graphql_url,
+            test_check_pattern: default_test_pattern(),
+            track_review_requests: true,
+            cold_interval: Duration::from_secs(5 * 60),
+            discovery_interval: Duration::from_secs(5 * 60),
+            batch_size: 50,
+        }
+    }
+}
+
+#[derive(Default)]
+struct State {
+    me: Option<Identity>,
+    /// Keys of thread, mention and discovery events already sent by this process.
+    seen: HashSet<String>,
+    /// Events built in a round that later failed; sent with the next good round.
+    pending: Vec<IntegrationEvent>,
+    last_cold: Option<Instant>,
+    last_discovery: Option<Instant>,
+    next_notifications: Option<Instant>,
+}
+
+pub struct GithubProvider {
+    cfg: GithubConfig,
+    client: CachedClient,
+    snapshots: Arc<dyn SnapshotStore>,
+    state: Mutex<State>,
+}
+
+/// Holds the state lock for one short, await-free step.
+macro_rules! state {
+    ($self:ident) => {
+        $self
+            .state
+            .lock()
+            .map_err(|_| ProviderError::Other("state lock poisoned".into()))?
+    };
+}
+
+impl GithubProvider {
+    pub fn new(cfg: GithubConfig, client: CachedClient, snapshots: Arc<dyn SnapshotStore>) -> Self {
+        Self {
+            cfg,
+            client,
+            snapshots,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// The real thing: a reqwest transport with `token` (read by the engine from the keystore).
+    pub fn connect(
+        cfg: GithubConfig,
+        token: &str,
+        cache: Arc<dyn HttpCache>,
+        snapshots: Arc<dyn SnapshotStore>,
+    ) -> Result<Self, ProviderError> {
+        let transport = ReqwestTransport::new(&TransportOptions::default())?;
+        let client = Self::client(&cfg, Arc::new(transport), token, cache);
+        Ok(Self::new(cfg, client, snapshots))
+    }
+
+    /// A client with GitHub's headers and bearer auth over any transport.
+    pub fn client(
+        cfg: &GithubConfig,
+        transport: Arc<dyn crate::http::HttpTransport>,
+        token: &str,
+        cache: Arc<dyn HttpCache>,
+    ) -> CachedClient {
+        CachedClient::new(
+            transport,
+            cache,
+            Auth::Bearer(token.to_owned()),
+            cfg.id.0.clone(),
+        )
+        .with_header("Accept", "application/vnd.github+json")
+        .with_header("X-GitHub-Api-Version", "2022-11-28")
+    }
+
+    fn api(&self, path: &str) -> String {
+        format!("{}{path}", self.cfg.api_base)
+    }
+
+    async fn graphql<T: serde::de::DeserializeOwned>(
+        &self,
+        body: &serde_json::Value,
+    ) -> Result<Response<T>, ProviderError> {
+        let resp: Response<T> = self
+            .client
+            .send_json(Method::Post, &self.cfg.graphql_url, Some(body))
+            .await?;
+        if resp.data.is_none() {
+            let msg = resp
+                .errors
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>()
+                .join("; ");
+            return Err(ProviderError::Other(format!("GraphQL: {msg}")));
+        }
+        for e in &resp.errors {
+            tracing::debug!(error = %e.message, "partial GraphQL error");
+        }
+        Ok(resp)
+    }
+
+    /// Returns events not yet sent by this process, and marks them sent.
+    fn fresh(&self, evs: Vec<IntegrationEvent>) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut st = state!(self);
+        Ok(evs
+            .into_iter()
+            .filter(|e| st.seen.insert(e.key.clone()))
+            .collect())
+    }
+
+    async fn poll_prs(
+        &self,
+        prs: &[PrRef],
+        me: &Identity,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut out = Vec::new();
+        for chunk in prs.chunks(self.cfg.batch_size.max(1)) {
+            let body = serde_json::json!({ "query": graphql::batch_query(chunk) });
+            let resp: Response<HashMap<String, Option<RepoNode>>> = self.graphql(&body).await?;
+            let mut data = resp.data.unwrap_or_default();
+            for (i, pr) in chunk.iter().enumerate() {
+                let Some(node) = data
+                    .remove(&format!("p{i}"))
+                    .flatten()
+                    .and_then(|r| r.pull_request)
+                else {
+                    tracing::warn!(%pr, "PR not found or not visible");
+                    continue;
+                };
+                out.extend(self.observe(pr, &node, me)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Diffs one PR against its last snapshot, stores the new one, and adds thread events.
+    fn observe(
+        &self,
+        pr: &PrRef,
+        node: &PrNode,
+        me: &Identity,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let snap = node.snapshot(pr);
+        let prev = self.snapshots.get(pr);
+        let mut evs = diff_pr(
+            prev.as_ref(),
+            &snap,
+            &node.failed_checks(),
+            &self.cfg.test_check_pattern,
+        );
+        self.snapshots.put(&snap);
+        if snap.state == pabrica_core::PrState::Open {
+            let target = EntityRef::Pr(pr.clone());
+            let threads = node
+                .review_threads
+                .iter()
+                .filter(|t| !t.is_resolved)
+                .filter_map(|t| Some((t, t.comments.iter().next()?)))
+                .filter(|(_, c)| !me.is(&c.author_login()))
+                .map(|(t, c)| {
+                    let kind = EventKind::ReviewThread {
+                        thread_id: t.id.clone(),
+                        author: c.author_login(),
+                        is_bot: c.is_bot(),
+                        excerpt: excerpt(&c.body),
+                        url: c.url.clone(),
+                    };
+                    IntegrationEvent::new(target.clone(), kind, c.created_at)
+                })
+                .collect();
+            evs.extend(self.fresh(threads)?);
+        }
+        Ok(evs)
+    }
+
+    async fn poll_notifications(
+        &self,
+        me: &Identity,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let url = self.api("/notifications?participating=true");
+        let got = self
+            .client
+            .get_json::<Vec<rest::Notification>>(CachedRequest::new(url))
+            .await?;
+        let wait = got
+            .header("x-poll-interval")
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(60)
+            .max(60);
+        state!(self).next_notifications = Some(Instant::now() + Duration::from_secs(wait));
+        if got.from_cache {
+            return Ok(Vec::new());
+        }
+        let mut evs = Vec::new();
+        for n in got
+            .value
+            .iter()
+            .filter(|n| matches!(n.reason.as_str(), "mention" | "team_mention"))
+        {
+            if let Some(ev) = self.mention(n, me).await {
+                evs.push(ev);
+            }
+        }
+        self.fresh(evs)
+    }
+
+    /// One mention event, checked against the latest comment so a later reply is not mistaken
+    /// for the mention.
+    async fn mention(&self, n: &rest::Notification, me: &Identity) -> Option<IntegrationEvent> {
+        let pr = n
+            .subject
+            .url
+            .as_deref()
+            .filter(|_| n.subject.kind == "PullRequest")
+            .and_then(|u| rest::pr_from_api_url(&self.cfg.id, u));
+        let latest = match &n.subject.latest_comment_url {
+            Some(u) => self
+                .client
+                .get_json::<rest::Authored>(CachedRequest::new(u.clone()))
+                .await
+                .map(|c| c.value)
+                .map_err(|e| tracing::debug!(error = %e, "mention comment fetch failed"))
+                .ok(),
+            None => None,
+        };
+        let (author, excerpt_text, url) = match latest {
+            Some(c) => {
+                let body = c.body.unwrap_or_default();
+                let owner = n.repository.full_name.split('/').next().unwrap_or_default();
+                let tag = match n.reason.as_str() {
+                    "mention" => format!("@{}", me.login),
+                    _ => format!("@{owner}/"),
+                };
+                if !body.to_lowercase().contains(&tag.to_lowercase()) {
+                    return None;
+                }
+                let author = c.user.map(|u| u.login).unwrap_or_default();
+                (author, excerpt(&body), c.html_url)
+            }
+            None => (
+                String::new(),
+                n.subject.title.clone(),
+                subject_html(n).unwrap_or_else(|| n.repository.html_url.clone()),
+            ),
+        };
+        if me.is(&author) {
+            return None;
+        }
+        let target = match pr {
+            Some(pr) => EntityRef::Pr(pr),
+            None => EntityRef::Url(url.clone()),
+        };
+        let kind = EventKind::Mention {
+            author,
+            excerpt: excerpt_text,
+            url,
+        };
+        Some(IntegrationEvent::new(target, kind, n.updated_at))
+    }
+
+    async fn search_prs(
+        &self,
+        q: &str,
+        per_page: u32,
+    ) -> Result<Vec<rest::SearchItem>, ProviderError> {
+        let q: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
+        let url = self.api(&format!("/search/issues?q={q}&per_page={per_page}"));
+        let got = self
+            .client
+            .get_json::<rest::SearchResult>(CachedRequest::new(url))
+            .await?;
+        Ok(got
+            .value
+            .items
+            .into_iter()
+            .filter(|i| i.pull_request.is_some())
+            .collect())
+    }
+
+    fn item_pr(&self, item: &rest::SearchItem) -> Option<PrRef> {
+        Some(PrRef {
+            provider: self.cfg.id.clone(),
+            repo: rest::repo_from_api_url(&item.repository_url)?,
+            number: item.number,
+        })
+    }
+
+    /// Review requests become `ReviewRequested`; my PRs that are not tracked become `PrOpened`.
+    async fn discover(&self, tracked: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut evs = Vec::new();
+        if self.cfg.track_review_requests {
+            for item in self
+                .search_prs("is:open is:pr archived:false review-requested:@me", 50)
+                .await?
+            {
+                if let Some(pr) = self.item_pr(&item) {
+                    let kind = EventKind::ReviewRequested;
+                    evs.push(IntegrationEvent::new(
+                        EntityRef::Pr(pr),
+                        kind,
+                        item.updated_at,
+                    ));
+                }
+            }
+        }
+        let known: HashSet<&PrRef> = tracked.hot_prs.iter().chain(&tracked.cold_prs).collect();
+        for item in self
+            .search_prs("is:open is:pr archived:false author:@me", 50)
+            .await?
+        {
+            if let Some(pr) = self.item_pr(&item).filter(|p| !known.contains(p)) {
+                let kind = EventKind::PrOpened {
+                    draft: item.draft.unwrap_or(false),
+                };
+                evs.push(IntegrationEvent::new(
+                    EntityRef::Pr(pr),
+                    kind,
+                    item.updated_at,
+                ));
+            }
+        }
+        self.fresh(evs)
+    }
+
+    async fn round(&self, tracked: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let me = self.identity().await?;
+        let now = Instant::now();
+        let (cold_due, discovery_due, notifications_due) = {
+            let st = state!(self);
+            let due = |last: Option<Instant>, every| last.is_none_or(|t| now >= t + every);
+            (
+                due(st.last_cold, self.cfg.cold_interval),
+                due(st.last_discovery, self.cfg.discovery_interval),
+                st.next_notifications.is_none_or(|t| now >= t),
+            )
+        };
+        let cold = tracked.cold_prs.iter().filter(|_| cold_due);
+        let mut once = HashSet::new();
+        let prs: Vec<PrRef> = tracked
+            .hot_prs
+            .iter()
+            .chain(cold)
+            .filter(|p| p.provider == self.cfg.id && once.insert(*p))
+            .cloned()
+            .collect();
+
+        let mut evs = Vec::new();
+        let result = async {
+            evs.extend(self.poll_prs(&prs, &me).await?);
+            if cold_due {
+                state!(self).last_cold = Some(now);
+            }
+            if notifications_due {
+                evs.extend(self.poll_notifications(&me).await?);
+            }
+            if discovery_due {
+                evs.extend(self.discover(tracked).await?);
+                state!(self).last_discovery = Some(now);
+            }
+            Ok::<(), ProviderError>(())
+        }
+        .await;
+        if let Err(e) = result {
+            state!(self).pending.append(&mut evs);
+            return Err(e);
+        }
+        Ok(evs)
+    }
+
+    async fn pull(&self, pr: &PrRef) -> Result<rest::Pull, ProviderError> {
+        let url = self.api(&format!("/repos/{}/pulls/{}", pr.repo, pr.number));
+        Ok(self.client.get_json(CachedRequest::new(url)).await?.value)
+    }
+}
+
+#[async_trait]
+impl Provider for GithubProvider {
+    fn id(&self) -> ProviderId {
+        self.cfg.id.clone()
+    }
+
+    async fn identity(&self) -> Result<Identity, ProviderError> {
+        if let Some(me) = state!(self).me.clone() {
+            return Ok(me);
+        }
+        let user: rest::User = self
+            .client
+            .get_json(CachedRequest::new(self.api("/user")))
+            .await?
+            .value;
+        let me = Identity {
+            provider: self.cfg.id.clone(),
+            login: user.login,
+            display_name: user.name,
+        };
+        state!(self).me = Some(me.clone());
+        Ok(me)
+    }
+
+    async fn poll(&self, tracked: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut evs = std::mem::take(&mut state!(self).pending);
+        match self.round(tracked).await {
+            Ok(more) => {
+                evs.extend(more);
+                Ok(evs)
+            }
+            Err(e) => {
+                let mut st = state!(self);
+                evs.append(&mut st.pending);
+                st.pending = evs;
+                Err(e)
+            }
+        }
+    }
+
+    async fn pr_detail(&self, pr: &PrRef, fresh: bool) -> Result<PrDetail, ProviderError> {
+        let key = format!("detail {pr}");
+        if !fresh && let Some(c) = self.client.cached_json::<PrDetail>(&key) {
+            return Ok(PrDetail {
+                from_cache: true,
+                ..c.value
+            });
+        }
+        let resp: Response<graphql::DetailData> =
+            self.graphql(&graphql::detail_request(pr)).await?;
+        let node = resp
+            .data
+            .and_then(|d| d.repository)
+            .and_then(|r| r.pull_request)
+            .ok_or_else(|| ProviderError::NotFound(pr.to_string()))?;
+        let detail = PrDetail {
+            snapshot: node.snapshot(pr),
+            author: node.author_login(),
+            body_md: node.body.clone().unwrap_or_default(),
+            checks: node.checks(),
+            threads: node.thread_views(),
+            comments: node.comments(),
+            labels: node.labels.iter().map(|l| l.name.clone()).collect(),
+            from_cache: false,
+        };
+        self.client.remember(&key, &detail);
+        Ok(detail)
+    }
+
+    async fn work_item_detail(
+        &self,
+        _wi: &WorkItemRef,
+        _fresh: bool,
+    ) -> Result<WorkItemDetail, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<RemoteHit>, ProviderError> {
+        let items = self.search_prs(&format!("{query} is:pr"), 20).await?;
+        Ok(items
+            .into_iter()
+            .filter_map(|i| {
+                let pr = self.item_pr(&i)?;
+                let state = match (i.state.as_str(), i.draft.unwrap_or(false)) {
+                    ("open", true) => RemoteState::Draft,
+                    ("open", false) => RemoteState::Open,
+                    _ if i
+                        .pull_request
+                        .as_ref()
+                        .is_some_and(|p| p.merged_at.is_some()) =>
+                    {
+                        RemoteState::Merged
+                    }
+                    _ => RemoteState::Closed,
+                };
+                Some(RemoteHit {
+                    provider: self.cfg.id.clone(),
+                    subtitle: Some(format!("{}#{}", pr.repo, pr.number)),
+                    target: EntityRef::Pr(pr),
+                    title: i.title,
+                    state: Some(state),
+                    url: i.html_url,
+                })
+            })
+            .collect())
+    }
+
+    /// Only the engine calls this, and only after an explicit human `Command`.
+    async fn act(&self, action: ProviderAction) -> Result<(), ProviderError> {
+        match action {
+            ProviderAction::MarkReady(pr) => {
+                let pull = self.pull(&pr).await?;
+                if !pull.draft {
+                    return Ok(());
+                }
+                let body = serde_json::json!({
+                    "query": graphql::MARK_READY,
+                    "variables": { "id": pull.node_id },
+                });
+                let resp: Response<serde_json::Value> = self.graphql(&body).await?;
+                match resp.errors.first() {
+                    Some(e) => Err(ProviderError::Other(e.message.clone())),
+                    None => Ok(()),
+                }
+            }
+            ProviderAction::Merge { pr, method } => {
+                let url = self.api(&format!("/repos/{}/pulls/{}/merge", pr.repo, pr.number));
+                let method = match method {
+                    pabrica_core::MergeMethod::Merge => "merge",
+                    pabrica_core::MergeMethod::Squash => "squash",
+                    pabrica_core::MergeMethod::Rebase => "rebase",
+                };
+                let body = serde_json::json!({ "merge_method": method });
+                self.client.send(Method::Put, &url, Some(&body)).await?;
+                Ok(())
+            }
+        }
+    }
+
+    fn rate(&self) -> RateState {
+        self.client.rate()
+    }
+}
+
+/// The browser URL of a notification subject, built from its API URL.
+fn subject_html(n: &rest::Notification) -> Option<String> {
+    let api = n.subject.url.as_deref()?;
+    let (_, tail) = api.split_once("/repos/")?;
+    let mut parts = tail.splitn(4, '/');
+    let (_, _, kind, num) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
+    let kind = if kind == "pulls" { "pull" } else { kind };
+    Some(format!("{}/{kind}/{num}", n.repository.html_url))
+}
+
+/// The first 200 characters of a comment, on one line.
+fn excerpt(body: &str) -> String {
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(200) {
+        Some((i, _)) => format!("{}...", &flat[..i]),
+        None => flat,
+    }
+}

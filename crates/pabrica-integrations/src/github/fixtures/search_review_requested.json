@@ -1,0 +1,6 @@
+{"total_count": 1, "incomplete_results": false, "items": [
+  {"number": 77, "title": "Add audit log", "html_url": "https://github.com/acme/api/pull/77",
+   "repository_url": "https://api.github.com/repos/acme/api", "state": "open", "draft": false,
+   "updated_at": "2026-12-16T07:30:00Z", "user": {"login": "kim"},
+   "pull_request": {"url": "https://api.github.com/repos/acme/api/pulls/77", "merged_at": null}}
+]}

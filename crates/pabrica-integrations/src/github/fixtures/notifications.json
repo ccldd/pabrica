@@ -1,0 +1,26 @@
+[
+  {
+    "id": "9001", "unread": true, "reason": "mention", "updated_at": "2026-12-16T09:20:00Z",
+    "subject": {"title": "Fix login redirect", "url": "https://api.github.com/repos/acme/web/pulls/12",
+                "latest_comment_url": "https://api.github.com/repos/acme/web/issues/comments/111", "type": "PullRequest"},
+    "repository": {"full_name": "acme/web", "html_url": "https://github.com/acme/web"}
+  },
+  {
+    "id": "9002", "unread": true, "reason": "subscribed", "updated_at": "2026-12-16T09:00:00Z",
+    "subject": {"title": "Release 2.0", "url": "https://api.github.com/repos/acme/web/issues/40",
+                "latest_comment_url": "https://api.github.com/repos/acme/web/issues/comments/120", "type": "Issue"},
+    "repository": {"full_name": "acme/web", "html_url": "https://github.com/acme/web"}
+  },
+  {
+    "id": "9003", "unread": true, "reason": "team_mention", "updated_at": "2026-12-16T08:00:00Z",
+    "subject": {"title": "Outage notes", "url": "https://api.github.com/repos/acme/ops/issues/5",
+                "latest_comment_url": "https://api.github.com/repos/acme/ops/issues/comments/222", "type": "Issue"},
+    "repository": {"full_name": "acme/ops", "html_url": "https://github.com/acme/ops"}
+  },
+  {
+    "id": "9004", "unread": true, "reason": "mention", "updated_at": "2026-12-16T07:00:00Z",
+    "subject": {"title": "Old thread", "url": "https://api.github.com/repos/acme/web/issues/41",
+                "latest_comment_url": "https://api.github.com/repos/acme/web/issues/comments/333", "type": "Issue"},
+    "repository": {"full_name": "acme/web", "html_url": "https://github.com/acme/web"}
+  }
+]

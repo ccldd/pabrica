@@ -1,0 +1,526 @@
+//! GitHub provider tests against recorded fixtures and a fake transport. No network.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use pabrica_core::{
+    CheckRollup, EntityRef, EventKind, MergeMethod, Mergeable, PrRef, PrState, RemoteState,
+    ReviewDecision,
+};
+use serde_json::Value;
+
+use super::*;
+use crate::http::testing::{FakeTransport, json, not_modified, with};
+use crate::http::{MemoryCache, Method};
+use crate::provider::MemorySnapshots;
+
+const API: &str = "https://api.github.com";
+const GQL: &str = "https://api.github.com/graphql";
+const NOTIFS: &str = "https://api.github.com/notifications?participating=true";
+const REVIEW: &str = "https://api.github.com/search/issues?q=is%3Aopen+is%3Apr+archived%3Afalse+review-requested%3A%40me&per_page=50";
+const AUTHORED: &str = "https://api.github.com/search/issues?q=is%3Aopen+is%3Apr+archived%3Afalse+author%3A%40me&per_page=50";
+
+fn fixture(name: &str) -> &'static str {
+    match name {
+        "user" => include_str!("fixtures/user.json"),
+        "poll_batch" => include_str!("fixtures/poll_batch.json"),
+        "notifications" => include_str!("fixtures/notifications.json"),
+        "comment_111" => include_str!("fixtures/comment_111.json"),
+        "comment_222" => include_str!("fixtures/comment_222.json"),
+        "comment_333" => include_str!("fixtures/comment_333.json"),
+        "search_review_requested" => include_str!("fixtures/search_review_requested.json"),
+        "search_authored" => include_str!("fixtures/search_authored.json"),
+        "detail" => include_str!("fixtures/detail.json"),
+        "pull_draft" => include_str!("fixtures/pull_draft.json"),
+        "mark_ready" => include_str!("fixtures/mark_ready.json"),
+        "merge" => include_str!("fixtures/merge.json"),
+        other => panic!("no fixture {other}"),
+    }
+}
+
+fn ok(name: &str) -> crate::http::HttpResponse {
+    json(200, fixture(name))
+}
+
+fn pr(repo: &str, number: u64) -> PrRef {
+    PrRef {
+        provider: "github:github.com".into(),
+        repo: repo.into(),
+        number,
+    }
+}
+
+fn provider(fake: &Arc<FakeTransport>) -> GithubProvider {
+    let cfg = GithubConfig::new("github:github.com", "github.com");
+    let client =
+        GithubProvider::client(&cfg, fake.clone(), "ghp_test", Arc::new(MemoryCache::new()));
+    GithubProvider::new(cfg, client, Arc::new(MemorySnapshots::default()))
+}
+
+/// Notifications and discovery answer with nothing.
+fn quiet(fake: &FakeTransport) {
+    fake.on(Method::Get, &format!("{API}/user"), ok("user"))
+        .on(Method::Get, NOTIFS, json(200, "[]"))
+        .on(Method::Get, REVIEW, json(200, r#"{"items":[]}"#))
+        .on(Method::Get, AUTHORED, json(200, r#"{"items":[]}"#));
+}
+
+fn tracked() -> Tracked {
+    Tracked {
+        hot_prs: vec![pr("acme/web", 12)],
+        cold_prs: vec![pr("acme/api", 3), pr("acme/gone", 1)],
+        work_items: vec![],
+    }
+}
+
+fn kinds(evs: &[IntegrationEvent]) -> Vec<EventKind> {
+    evs.iter().map(|e| e.kind.clone()).collect()
+}
+
+/// The p0 PR of the batch fixture, edited by `f`, as a one-PR batch response.
+fn p0_with(f: impl FnOnce(&mut Value)) -> crate::http::HttpResponse {
+    let mut v: Value = serde_json::from_str(fixture("poll_batch")).unwrap();
+    let mut p0 = v["data"]["p0"].take();
+    f(&mut p0["pullRequest"]);
+    json(
+        200,
+        &serde_json::json!({ "data": { "p0": p0 } }).to_string(),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_poll_reports_conditions_threads_mentions_and_discovery() {
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, &format!("{API}/user"), ok("user"))
+        .on(Method::Post, GQL, ok("poll_batch"))
+        .on(
+            Method::Get,
+            NOTIFS,
+            with(
+                ok("notifications"),
+                "Last-Modified",
+                "Wed, 16 Dec 2026 09:20:00 GMT",
+            ),
+        )
+        .on(Method::Get, NOTIFS, not_modified())
+        .on(
+            Method::Get,
+            &format!("{API}/repos/acme/web/issues/comments/111"),
+            ok("comment_111"),
+        )
+        .on(
+            Method::Get,
+            &format!("{API}/repos/acme/ops/issues/comments/222"),
+            ok("comment_222"),
+        )
+        .on(
+            Method::Get,
+            &format!("{API}/repos/acme/web/issues/comments/333"),
+            ok("comment_333"),
+        )
+        .on(Method::Get, REVIEW, ok("search_review_requested"))
+        .on(Method::Get, AUTHORED, ok("search_authored"));
+    let gh = provider(&fake);
+
+    let evs = gh.poll(&tracked()).await.unwrap();
+    let web = EntityRef::Pr(pr("acme/web", 12));
+    let got: Vec<(String, EventKind)> = evs
+        .iter()
+        .map(|e| (e.target.key(), e.kind.clone()))
+        .collect();
+    let k = |t: &EntityRef, kind: EventKind| (t.key(), kind);
+    let expected = vec![
+        k(
+            &web,
+            EventKind::TestsFailed {
+                head_sha: "a1b2c3d".into(),
+                checks: vec!["unit-tests".into()],
+            },
+        ),
+        k(
+            &web,
+            EventKind::CiFailed {
+                head_sha: "a1b2c3d".into(),
+                checks: vec!["ci/lint".into()],
+            },
+        ),
+        k(
+            &web,
+            EventKind::ReviewThread {
+                thread_id: "PRRT_bot1".into(),
+                author: "copilot-pull-request-reviewer".into(),
+                is_bot: true,
+                excerpt: "Consider handling the null case here.".into(),
+                url: "https://github.com/acme/web/pull/12#discussion_r1".into(),
+            },
+        ),
+        k(
+            &web,
+            EventKind::ReviewThread {
+                thread_id: "PRRT_sam1".into(),
+                author: "sam".into(),
+                is_bot: false,
+                excerpt: "Why redirect twice?".into(),
+                url: "https://github.com/acme/web/pull/12#discussion_r2".into(),
+            },
+        ),
+        k(&EntityRef::Pr(pr("acme/api", 3)), EventKind::PrMerged),
+        k(
+            &web,
+            EventKind::Mention {
+                author: "sam".into(),
+                excerpt: "@ccldd can you check the redirect loop before we ship?".into(),
+                url: "https://github.com/acme/web/pull/12#issuecomment-111".into(),
+            },
+        ),
+        k(
+            &EntityRef::Url("https://github.com/acme/ops/issues/5#issuecomment-222".into()),
+            EventKind::Mention {
+                author: "kim".into(),
+                excerpt: "@acme/oncall please review the timeline".into(),
+                url: "https://github.com/acme/ops/issues/5#issuecomment-222".into(),
+            },
+        ),
+        k(
+            &EntityRef::Pr(pr("acme/api", 77)),
+            EventKind::ReviewRequested,
+        ),
+        k(
+            &EntityRef::Pr(pr("acme/web", 15)),
+            EventKind::PrOpened { draft: true },
+        ),
+    ];
+    assert_eq!(got, expected);
+    assert!(
+        evs.iter()
+            .any(|e| e.key == "github:github.com/acme/web#12:thread:PRRT_sam1")
+    );
+
+    // AC 3: identical polls yield nothing, including a 304 on notifications and a repeat search.
+    assert!(gh.poll(&tracked()).await.unwrap().is_empty());
+    tokio::time::advance(Duration::from_secs(61)).await;
+    assert!(gh.poll(&tracked()).await.unwrap().is_empty());
+    assert_eq!(fake.count(Method::Get, NOTIFS), 2);
+    tokio::time::advance(Duration::from_secs(300)).await;
+    assert!(gh.poll(&tracked()).await.unwrap().is_empty());
+    assert_eq!(fake.count(Method::Get, REVIEW), 2);
+    assert_eq!(
+        fake.count(Method::Get, &format!("{API}/user")),
+        1,
+        "identity is cached"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_prs_wait_for_their_interval() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    fake.on(Method::Post, GQL, ok("poll_batch"));
+    let gh = provider(&fake);
+    gh.poll(&tracked()).await.unwrap();
+    gh.poll(&tracked()).await.unwrap();
+    let bodies: Vec<String> = fake
+        .requests()
+        .iter()
+        .filter(|r| r.url == GQL)
+        .map(|r| String::from_utf8(r.body.clone().unwrap()).unwrap())
+        .collect();
+    assert!(bodies[0].contains("acme") && bodies[0].contains("p2:"));
+    assert!(
+        !bodies[1].contains("p1:"),
+        "second round polls only the hot PR"
+    );
+}
+
+#[tokio::test]
+async fn transitions_through_ready_approved_green_and_merged() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    let quiet_pr = |p: &mut Value| {
+        p["reviewThreads"]["nodes"] = serde_json::json!([]);
+    };
+    fake.on(
+        Method::Post,
+        GQL,
+        p0_with(|p| {
+            quiet_pr(p);
+            p["isDraft"] = true.into();
+            p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = "PENDING".into();
+        }),
+    )
+    .on(
+        Method::Post,
+        GQL,
+        p0_with(|p| {
+            quiet_pr(p);
+            p["reviewDecision"] = "APPROVED".into();
+            p["mergeStateStatus"] = "CLEAN".into();
+            p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = "SUCCESS".into();
+        }),
+    )
+    .on(
+        Method::Post,
+        GQL,
+        p0_with(|p| {
+            quiet_pr(p);
+            p["headRefOid"] = "b2c3d4e".into();
+            p["mergeable"] = "CONFLICTING".into();
+            p["mergeStateStatus"] = "DIRTY".into();
+            p["reviewDecision"] = "APPROVED".into();
+            p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["state"] = "SUCCESS".into();
+        }),
+    )
+    .on(
+        Method::Post,
+        GQL,
+        p0_with(|p| {
+            quiet_pr(p);
+            p["state"] = "MERGED".into();
+        }),
+    );
+    let gh = provider(&fake);
+    let t = Tracked {
+        hot_prs: vec![pr("acme/web", 12)],
+        ..Default::default()
+    };
+    assert!(
+        gh.poll(&t).await.unwrap().is_empty(),
+        "draft and pending: nothing standing"
+    );
+    assert_eq!(
+        kinds(&gh.poll(&t).await.unwrap()),
+        vec![
+            EventKind::PrReady,
+            EventKind::PrApproved,
+            EventKind::CiPassed {
+                head_sha: "a1b2c3d".into()
+            },
+            EventKind::PrMergeReady {
+                head_sha: "a1b2c3d".into()
+            },
+        ]
+    );
+    assert_eq!(
+        kinds(&gh.poll(&t).await.unwrap()),
+        vec![
+            EventKind::CiPassed {
+                head_sha: "b2c3d4e".into()
+            },
+            EventKind::MergeConflict {
+                head_sha: "b2c3d4e".into()
+            },
+        ]
+    );
+    assert_eq!(
+        kinds(&gh.poll(&t).await.unwrap()),
+        vec![EventKind::PrMerged]
+    );
+}
+
+#[tokio::test]
+async fn events_survive_a_round_that_fails_later() {
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, &format!("{API}/user"), ok("user"))
+        .on(Method::Post, GQL, ok("poll_batch"))
+        .on(Method::Get, NOTIFS, json(502, "bad gateway"))
+        .on(Method::Get, NOTIFS, json(200, "[]"))
+        .on(Method::Get, REVIEW, json(200, r#"{"items":[]}"#))
+        .on(Method::Get, AUTHORED, json(200, r#"{"items":[]}"#));
+    let gh = provider(&fake);
+    let err = gh.poll(&tracked()).await.unwrap_err();
+    assert!(matches!(err, ProviderError::Http(_)));
+    let evs = gh.poll(&tracked()).await.unwrap();
+    assert!(evs.iter().any(|e| e.kind == EventKind::PrMerged));
+    assert_eq!(
+        evs.iter()
+            .filter(|e| matches!(e.kind, EventKind::ReviewThread { .. }))
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn secondary_rate_limit_pauses_the_provider() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    fake.on(
+        Method::Post,
+        GQL,
+        with(
+            json(403, r#"{"message":"secondary rate limit"}"#),
+            "Retry-After",
+            "90",
+        ),
+    );
+    let gh = provider(&fake);
+    assert!(matches!(
+        gh.poll(&tracked()).await,
+        Err(ProviderError::RateLimited)
+    ));
+    assert!(gh.rate().paused_until.is_some());
+    assert!(matches!(
+        gh.poll(&tracked()).await,
+        Err(ProviderError::RateLimited)
+    ));
+    assert_eq!(
+        fake.count(Method::Post, GQL),
+        1,
+        "nothing sent while paused"
+    );
+}
+
+#[tokio::test]
+async fn bad_token_is_an_auth_error() {
+    let fake = FakeTransport::new();
+    fake.on(
+        Method::Get,
+        &format!("{API}/user"),
+        json(401, r#"{"message":"Bad credentials"}"#),
+    );
+    let gh = provider(&fake);
+    assert!(matches!(gh.identity().await, Err(ProviderError::Auth)));
+    assert!(matches!(
+        gh.poll(&tracked()).await,
+        Err(ProviderError::Auth)
+    ));
+}
+
+#[tokio::test]
+async fn pr_detail_has_everything_the_pane_needs_and_caches() {
+    let fake = FakeTransport::new();
+    fake.on(Method::Post, GQL, ok("detail"));
+    let gh = provider(&fake);
+    let p = pr("acme/web", 12);
+
+    let d = gh.pr_detail(&p, false).await.unwrap();
+    assert!(!d.from_cache);
+    assert_eq!(d.snapshot.title, "Fix login redirect");
+    assert!(d.snapshot.draft);
+    assert_eq!(d.snapshot.state, PrState::Open);
+    assert_eq!(d.snapshot.mergeable, Mergeable::Conflict);
+    assert_eq!(d.snapshot.review, ReviewDecision::ChangesRequested);
+    assert_eq!(d.snapshot.checks, CheckRollup::Pending);
+    assert_eq!(d.snapshot.open_threads, 1);
+    assert_eq!(d.author, "ccldd");
+    assert!(d.body_md.contains("**expired**"));
+    assert_eq!(d.labels, vec!["bug", "auth"]);
+    let checks: Vec<(&str, CheckRollup)> = d
+        .checks
+        .iter()
+        .map(|c| (c.name.as_str(), c.state))
+        .collect();
+    assert_eq!(
+        checks,
+        vec![
+            ("build", CheckRollup::Success),
+            ("e2e", CheckRollup::Pending),
+            ("ci/lint", CheckRollup::Success)
+        ]
+    );
+    assert_eq!(d.checks[0].summary.as_deref(), Some("Built in 2m"));
+    assert_eq!(d.threads.len(), 1);
+    assert_eq!(d.threads[0].path.as_deref(), Some("src/login.ts"));
+    assert_eq!(d.threads[0].comments.len(), 2);
+    assert_eq!(d.comments[1].author, "ghost");
+
+    let cached = gh.pr_detail(&p, false).await.unwrap();
+    assert!(cached.from_cache);
+    assert_eq!(cached.snapshot, d.snapshot);
+    assert_eq!(fake.count(Method::Post, GQL), 1);
+    let fresh = gh.pr_detail(&p, true).await.unwrap();
+    assert!(!fresh.from_cache);
+    assert_eq!(fake.count(Method::Post, GQL), 2);
+
+    let sent = String::from_utf8(fake.requests()[0].body.clone().unwrap()).unwrap();
+    let sent: Value = serde_json::from_str(&sent).unwrap();
+    assert_eq!(
+        sent["variables"],
+        serde_json::json!({"owner": "acme", "name": "web", "number": 12})
+    );
+}
+
+#[tokio::test]
+async fn mark_ready_uses_the_graphql_mutation() {
+    let fake = FakeTransport::new();
+    fake.on(
+        Method::Get,
+        &format!("{API}/repos/acme/web/pulls/12"),
+        ok("pull_draft"),
+    )
+    .on(Method::Post, GQL, ok("mark_ready"));
+    let gh = provider(&fake);
+    gh.act(ProviderAction::MarkReady(pr("acme/web", 12)))
+        .await
+        .unwrap();
+    let reqs = fake.requests();
+    assert_eq!(reqs.len(), 2);
+    let body: Value = serde_json::from_slice(reqs[1].body.as_ref().unwrap()).unwrap();
+    assert!(
+        body["query"]
+            .as_str()
+            .unwrap()
+            .contains("markPullRequestReadyForReview")
+    );
+    assert_eq!(body["variables"]["id"], "PR_kwDOAbc12");
+    assert_eq!(reqs[1].header("authorization"), Some("Bearer ghp_test"));
+}
+
+#[tokio::test]
+async fn merge_puts_to_the_merge_endpoint() {
+    let fake = FakeTransport::new();
+    let url = format!("{API}/repos/acme/web/pulls/12/merge");
+    fake.on(Method::Put, &url, ok("merge"));
+    let gh = provider(&fake);
+    gh.act(ProviderAction::Merge {
+        pr: pr("acme/web", 12),
+        method: MergeMethod::Squash,
+    })
+    .await
+    .unwrap();
+    let req = &fake.requests()[0];
+    let body: Value = serde_json::from_slice(req.body.as_ref().unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({"merge_method": "squash"}));
+
+    let refused = FakeTransport::new();
+    refused.on(
+        Method::Put,
+        &url,
+        json(405, r#"{"message":"Pull Request is not mergeable"}"#),
+    );
+    let err = provider(&refused)
+        .act(ProviderAction::Merge {
+            pr: pr("acme/web", 12),
+            method: MergeMethod::Merge,
+        })
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not mergeable"));
+}
+
+#[tokio::test]
+async fn search_returns_remote_hits() {
+    let fake = FakeTransport::new();
+    let url = format!("{API}/search/issues?q=dark+mode+is%3Apr&per_page=20");
+    fake.on(Method::Get, &url, ok("search_authored"));
+    let hits = provider(&fake).search("dark mode").await.unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[1].state, Some(RemoteState::Draft));
+    assert_eq!(hits[1].subtitle.as_deref(), Some("acme/web#15"));
+    assert_eq!(hits[1].target, EntityRef::Pr(pr("acme/web", 15)));
+}
+
+#[test]
+fn enterprise_hosts_get_their_own_api_urls() {
+    let c = GithubConfig::new("github:ghe.corp", "ghe.corp");
+    assert_eq!(c.api_base, "https://ghe.corp/api/v3");
+    assert_eq!(c.graphql_url, "https://ghe.corp/api/graphql");
+    let c = GithubConfig::new("github:github.com", "github.com");
+    assert_eq!(c.graphql_url, "https://api.github.com/graphql");
+}
+
+#[test]
+fn excerpts_are_short_and_flat() {
+    assert_eq!(excerpt("a\n\n b"), "a b");
+    let long = "x".repeat(300);
+    assert_eq!(excerpt(&long).chars().count(), 203);
+}

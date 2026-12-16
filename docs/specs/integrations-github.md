@@ -107,4 +107,16 @@ A personal access token per account, stored in the keyring (see `config-and-secr
 
 ## Status
 
-Not started.
+**Done (S3, 2026-12-16).** Tests: `cargo test -p pabrica-integrations` (fixtures and a fake transport, no network).
+
+- **`http.rs`**: `CachedClient` over an `HttpTransport` trait (`ReqwestTransport` for real, `FakeTransport` in tests). Conditional GETs from `pabrica_store::HttpCache`; `MemoryCache` until the store backs it. Rate state per `x-ratelimit-resource` (GitLab `ratelimit-*` too). A 429, or a 403 with `retry-after` or zero remaining, pauses the client, and nothing is sent until the pause ends. `Auth` covers Bearer, Basic (ADO) and a custom header (GitLab), plus a custom CA file and a concurrency cap.
+- **`provider.rs`**: the `Provider` trait as above, `HttpError` to `ProviderError` mapping, and `SnapshotStore` with `MemorySnapshots`.
+- **`diff.rs`** (shared with GitLab): `diff_pr(prev, next, failed_checks, test_pattern)`, `is_merge_ready`, `split_failures`. The first sight of a PR reports only standing conditions.
+- **`poller.rs`**: `spawn(provider, cfg, watch<Tracked>, flume::Sender<PollUpdate>)` returns a `PollerHandle` with `refresh_now()`. It applies jitter, error backoff, doubling under 20% quota, hot-only under 5%, and honours `retry-after`.
+- **`github/`**: one GraphQL batch per 50 PRs, with threads and failed check names. Cold PRs poll every 5 min. Notifications drive @mentions, checked against the latest comment. Discovery finds review requests and untracked PRs of mine (`PrOpened`). `pr_detail` uses one GraphQL query and is cached for instant opens. `act` does mark-ready (GraphQL mutation) and merge (`PUT .../merge`).
+
+**Left**
+
+- Persist `SnapshotStore` and `HttpCache` in the store (S1 side).
+- AC 6: the engine (S8) must call `act` only from `PrMarkReady` / `PrMerge` commands.
+- More than 100 threads or check contexts per PR are not paged.

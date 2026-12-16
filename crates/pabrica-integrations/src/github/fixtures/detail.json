@@ -1,0 +1,34 @@
+{
+  "data": {"repository": {"pullRequest": {
+    "number": 12,
+    "title": "Fix login redirect",
+    "url": "https://github.com/acme/web/pull/12",
+    "state": "OPEN",
+    "isDraft": true,
+    "mergeable": "CONFLICTING",
+    "mergeStateStatus": "DIRTY",
+    "reviewDecision": "CHANGES_REQUESTED",
+    "updatedAt": "2026-12-16T09:30:00Z",
+    "headRefOid": "a1b2c3d",
+    "headRefName": "fix-login",
+    "baseRefName": "main",
+    "body": "## Why\n\nLogin looped on **expired** sessions.\n\nFixes AB#1234",
+    "author": {"login": "ccldd", "__typename": "User"},
+    "labels": {"nodes": [{"name": "bug"}, {"name": "auth"}]},
+    "comments": {"nodes": [
+      {"id": "IC_1", "author": {"login": "sam", "__typename": "User"}, "body": "Looks close.", "url": "https://github.com/acme/web/pull/12#issuecomment-100", "createdAt": "2026-12-16T08:00:00Z"},
+      {"id": "IC_2", "author": null, "body": "Old comment", "url": "https://github.com/acme/web/pull/12#issuecomment-101", "createdAt": "2026-12-16T08:05:00Z"}
+    ]},
+    "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": "PENDING", "contexts": {"nodes": [
+      {"__typename": "CheckRun", "name": "build", "conclusion": "SUCCESS", "status": "COMPLETED", "detailsUrl": "https://github.com/acme/web/runs/1", "summary": "Built in 2m"},
+      {"__typename": "CheckRun", "name": "e2e", "conclusion": null, "status": "QUEUED", "detailsUrl": null, "summary": null},
+      {"__typename": "StatusContext", "context": "ci/lint", "state": "SUCCESS", "targetUrl": "https://ci.example.com/lint/9", "description": "No problems"}
+    ]}}}}]},
+    "reviewThreads": {"nodes": [
+      {"id": "PRRT_sam1", "isResolved": false, "path": "src/login.ts", "line": 52, "comments": {"nodes": [
+        {"id": "PRRC_2", "author": {"login": "sam", "__typename": "User"}, "body": "Why redirect twice?", "url": "https://github.com/acme/web/pull/12#discussion_r2", "createdAt": "2026-12-16T09:10:00Z"},
+        {"id": "PRRC_5", "author": {"login": "ccldd", "__typename": "User"}, "body": "Good catch, fixing.", "url": "https://github.com/acme/web/pull/12#discussion_r5", "createdAt": "2026-12-16T09:15:00Z"}
+      ]}}
+    ]}
+  }}}
+}

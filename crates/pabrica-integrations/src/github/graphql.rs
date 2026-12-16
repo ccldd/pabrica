@@ -1,0 +1,416 @@
+//! GraphQL queries and their response shapes. One batched query covers up to 50 PRs.
+
+use pabrica_core::{
+    CheckRollup, CheckRun, Comment, Mergeable, PrRef, PrSnapshot, PrState, ReviewDecision,
+    ReviewThreadView, Timestamp,
+};
+use serde::Deserialize;
+
+const POLL_FIELDS: &str = r#"
+fragment Poll on PullRequest {
+  number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt
+  headRefOid headRefName baseRefName
+  author { login __typename }
+  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
+    __typename
+    ... on CheckRun { name conclusion status detailsUrl }
+    ... on StatusContext { context state targetUrl }
+  } } } } } }
+  reviewThreads(first: 100) { nodes { id isResolved path line
+    comments(first: 1) { nodes { id author { login __typename } body url createdAt } } } }
+}
+"#;
+
+const DETAIL_QUERY: &str = r#"
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt
+    headRefOid headRefName baseRefName body
+    author { login __typename }
+    labels(first: 20) { nodes { name } }
+    comments(first: 100) { nodes { id author { login __typename } body url createdAt } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
+      __typename
+      ... on CheckRun { name conclusion status detailsUrl summary }
+      ... on StatusContext { context state targetUrl description }
+    } } } } } }
+    reviewThreads(first: 100) { nodes { id isResolved path line
+      comments(first: 50) { nodes { id author { login __typename } body url createdAt } } } }
+  } }
+}
+"#;
+
+pub const MARK_READY: &str = r#"
+mutation($id: ID!) { markPullRequestReadyForReview(input: { pullRequestId: $id }) { pullRequest { isDraft } } }
+"#;
+
+/// One query for many PRs, aliased `p0`, `p1`, ... in the order given.
+pub fn batch_query(prs: &[PrRef]) -> String {
+    let mut q = String::from("query {\n");
+    for (i, pr) in prs.iter().enumerate() {
+        let (owner, name) = pr.repo.split_once('/').unwrap_or((pr.repo.as_str(), ""));
+        q.push_str(&format!(
+            "  p{i}: repository(owner: {}, name: {}) {{ pullRequest(number: {}) {{ ...Poll }} }}\n",
+            quote(owner),
+            quote(name),
+            pr.number
+        ));
+    }
+    q.push_str("}\n");
+    q.push_str(POLL_FIELDS);
+    q
+}
+
+pub fn detail_request(pr: &PrRef) -> serde_json::Value {
+    let (owner, name) = pr.repo.split_once('/').unwrap_or((pr.repo.as_str(), ""));
+    serde_json::json!({
+        "query": DETAIL_QUERY,
+        "variables": { "owner": owner, "name": name, "number": pr.number },
+    })
+}
+
+fn quote(s: &str) -> String {
+    serde_json::Value::String(s.to_owned()).to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Response<T> {
+    pub data: Option<T>,
+    #[serde(default)]
+    pub errors: Vec<GqlError>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GqlError {
+    pub message: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepoNode {
+    pub pull_request: Option<PrNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DetailData {
+    pub repository: Option<RepoNode>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Conn<T> {
+    #[serde(default = "Vec::new")]
+    pub nodes: Vec<Option<T>>,
+}
+
+impl<T> Default for Conn<T> {
+    fn default() -> Self {
+        Self { nodes: Vec::new() }
+    }
+}
+
+impl<T> Conn<T> {
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.nodes.iter().flatten()
+    }
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Actor {
+    pub login: String,
+    #[serde(rename = "__typename", default)]
+    pub typename: String,
+}
+
+impl Actor {
+    pub fn is_bot(&self) -> bool {
+        self.typename == "Bot" || self.login.ends_with("[bot]")
+    }
+}
+
+/// A deleted account shows as `ghost` on GitHub.
+fn login(a: &Option<Actor>) -> String {
+    a.as_ref()
+        .map_or_else(|| "ghost".into(), |a| a.login.clone())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PrNode {
+    pub title: String,
+    pub url: String,
+    pub state: String,
+    pub is_draft: bool,
+    pub mergeable: String,
+    #[serde(default)]
+    pub merge_state_status: Option<String>,
+    #[serde(default)]
+    pub review_decision: Option<String>,
+    pub updated_at: Timestamp,
+    pub head_ref_oid: String,
+    pub head_ref_name: String,
+    pub base_ref_name: String,
+    #[serde(default)]
+    pub author: Option<Actor>,
+    #[serde(default)]
+    pub commits: Conn<CommitNode>,
+    #[serde(default)]
+    pub review_threads: Conn<ThreadNode>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub labels: Conn<Label>,
+    #[serde(default)]
+    pub comments: Conn<CommentNode>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Label {
+    pub name: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CommitNode {
+    pub commit: Commit,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Commit {
+    #[serde(default)]
+    pub status_check_rollup: Option<Rollup>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Rollup {
+    pub state: String,
+    #[serde(default)]
+    pub contexts: Conn<Context>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "__typename")]
+pub enum Context {
+    #[serde(rename_all = "camelCase")]
+    CheckRun {
+        name: String,
+        #[serde(default)]
+        conclusion: Option<String>,
+        #[serde(default)]
+        details_url: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    #[serde(rename = "StatusContext", rename_all = "camelCase")]
+    Status {
+        context: String,
+        state: String,
+        #[serde(default)]
+        target_url: Option<String>,
+        #[serde(default)]
+        description: Option<String>,
+    },
+    #[serde(other)]
+    Other,
+}
+
+impl Context {
+    fn to_check(&self) -> Option<CheckRun> {
+        match self {
+            Context::CheckRun {
+                name,
+                conclusion,
+                details_url,
+                summary,
+            } => Some(CheckRun {
+                name: name.clone(),
+                state: conclusion
+                    .as_deref()
+                    .map_or(CheckRollup::Pending, run_state),
+                url: details_url.clone(),
+                summary: summary.clone(),
+            }),
+            Context::Status {
+                context,
+                state,
+                target_url,
+                description,
+            } => Some(CheckRun {
+                name: context.clone(),
+                state: rollup(state),
+                url: target_url.clone(),
+                summary: description.clone(),
+            }),
+            Context::Other => None,
+        }
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ThreadNode {
+    pub id: String,
+    pub is_resolved: bool,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    #[serde(default)]
+    pub comments: Conn<CommentNode>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentNode {
+    pub id: String,
+    #[serde(default)]
+    pub author: Option<Actor>,
+    pub body: String,
+    pub url: String,
+    pub created_at: Timestamp,
+}
+
+impl CommentNode {
+    pub fn author_login(&self) -> String {
+        login(&self.author)
+    }
+
+    pub fn is_bot(&self) -> bool {
+        self.author.as_ref().is_some_and(Actor::is_bot)
+    }
+
+    fn to_comment(&self) -> Comment {
+        Comment {
+            id: self.id.clone(),
+            author: self.author_login(),
+            is_bot: self.is_bot(),
+            body_md: self.body.clone(),
+            created_at: self.created_at,
+            url: Some(self.url.clone()),
+        }
+    }
+}
+
+/// A check run conclusion as a rollup state.
+fn run_state(conclusion: &str) -> CheckRollup {
+    match conclusion {
+        "SUCCESS" | "NEUTRAL" | "SKIPPED" => CheckRollup::Success,
+        "FAILURE" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" | "STARTUP_FAILURE" => {
+            CheckRollup::Failure
+        }
+        _ => CheckRollup::Pending,
+    }
+}
+
+/// A rollup or status-context state.
+fn rollup(state: &str) -> CheckRollup {
+    match state {
+        "SUCCESS" => CheckRollup::Success,
+        "FAILURE" | "ERROR" => CheckRollup::Failure,
+        "PENDING" | "EXPECTED" => CheckRollup::Pending,
+        _ => CheckRollup::None,
+    }
+}
+
+impl PrNode {
+    fn rollup(&self) -> Option<&Rollup> {
+        self.commits
+            .iter()
+            .last()?
+            .commit
+            .status_check_rollup
+            .as_ref()
+    }
+
+    pub fn snapshot(&self, pr: &PrRef) -> PrSnapshot {
+        let mergeable = match (self.mergeable.as_str(), self.merge_state_status.as_deref()) {
+            ("CONFLICTING", _) | (_, Some("DIRTY")) => Mergeable::Conflict,
+            (_, Some("BEHIND")) => Mergeable::Behind,
+            ("MERGEABLE", _) => Mergeable::Mergeable,
+            _ => Mergeable::Unknown,
+        };
+        PrSnapshot {
+            pr: pr.clone(),
+            title: self.title.clone(),
+            state: match self.state.as_str() {
+                "MERGED" => PrState::Merged,
+                "CLOSED" => PrState::Closed,
+                _ => PrState::Open,
+            },
+            draft: self.is_draft,
+            mergeable,
+            review: match self.review_decision.as_deref() {
+                Some("APPROVED") => ReviewDecision::Approved,
+                Some("CHANGES_REQUESTED") => ReviewDecision::ChangesRequested,
+                Some("REVIEW_REQUIRED") => ReviewDecision::ReviewRequired,
+                _ => ReviewDecision::None,
+            },
+            checks: self
+                .rollup()
+                .map_or(CheckRollup::None, |r| rollup(&r.state)),
+            head_sha: self.head_ref_oid.clone(),
+            head_branch: self.head_ref_name.clone(),
+            base_branch: self.base_ref_name.clone(),
+            open_threads: self
+                .review_threads
+                .iter()
+                .filter(|t| !t.is_resolved)
+                .count() as u32,
+            updated_at: self.updated_at,
+            url: self.url.clone(),
+        }
+    }
+
+    pub fn checks(&self) -> Vec<CheckRun> {
+        self.rollup()
+            .map(|r| r.contexts.iter().filter_map(Context::to_check).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn failed_checks(&self) -> Vec<String> {
+        self.checks()
+            .into_iter()
+            .filter(|c| c.state == CheckRollup::Failure)
+            .map(|c| c.name)
+            .collect()
+    }
+
+    pub fn author_login(&self) -> String {
+        login(&self.author)
+    }
+
+    pub fn thread_views(&self) -> Vec<ReviewThreadView> {
+        self.review_threads
+            .iter()
+            .map(|t| ReviewThreadView {
+                id: t.id.clone(),
+                path: t.path.clone(),
+                line: t.line,
+                resolved: t.is_resolved,
+                comments: t.comments.iter().map(CommentNode::to_comment).collect(),
+            })
+            .collect()
+    }
+
+    pub fn comments(&self) -> Vec<Comment> {
+        self.comments.iter().map(CommentNode::to_comment).collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn batch_query_aliases_each_pr_and_escapes_names() {
+        let pr = |repo: &str, n| PrRef {
+            provider: "github:github.com".into(),
+            repo: repo.into(),
+            number: n,
+        };
+        let q = batch_query(&[pr("o/r", 1), pr("a\"b/c", 2)]);
+        assert!(q.contains(r#"p0: repository(owner: "o", name: "r") { pullRequest(number: 1)"#));
+        assert!(q.contains(r#"p1: repository(owner: "a\"b", name: "c")"#));
+        assert!(q.contains("fragment Poll on PullRequest"));
+    }
+}
