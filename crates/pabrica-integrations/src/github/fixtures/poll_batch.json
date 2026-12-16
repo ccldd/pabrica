@@ -14,7 +14,7 @@
         "headRefOid": "a1b2c3d",
         "headRefName": "fix-login",
         "baseRefName": "main",
-        "author": {"login": "ccldd", "__typename": "User"},
+        "author": {"login": "octo-me", "__typename": "User"},
         "commits": {"nodes": [{"commit": {"statusCheckRollup": {
           "state": "FAILURE",
           "contexts": {"nodes": [
@@ -30,7 +30,7 @@
           {"id": "PRRT_sam1", "isResolved": false, "path": "src/login.ts", "line": 52,
            "comments": {"nodes": [{"id": "PRRC_2", "author": {"login": "sam", "__typename": "User"}, "body": "Why redirect twice?", "url": "https://github.com/acme/web/pull/12#discussion_r2", "createdAt": "2026-12-16T09:10:00Z"}]}},
           {"id": "PRRT_me1", "isResolved": false, "path": "README.md", "line": 1,
-           "comments": {"nodes": [{"id": "PRRC_3", "author": {"login": "ccldd", "__typename": "User"}, "body": "Note to self", "url": "https://github.com/acme/web/pull/12#discussion_r3", "createdAt": "2026-12-16T09:11:00Z"}]}},
+           "comments": {"nodes": [{"id": "PRRC_3", "author": {"login": "octo-me", "__typename": "User"}, "body": "Note to self", "url": "https://github.com/acme/web/pull/12#discussion_r3", "createdAt": "2026-12-16T09:11:00Z"}]}},
           {"id": "PRRT_done", "isResolved": true, "path": "src/a.ts", "line": 3,
            "comments": {"nodes": [{"id": "PRRC_4", "author": {"login": "sam", "__typename": "User"}, "body": "Typo", "url": "https://github.com/acme/web/pull/12#discussion_r4", "createdAt": "2026-12-15T09:00:00Z"}]}}
         ]}

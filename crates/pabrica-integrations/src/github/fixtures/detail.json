@@ -13,7 +13,7 @@
     "headRefName": "fix-login",
     "baseRefName": "main",
     "body": "## Why\n\nLogin looped on **expired** sessions.\n\nFixes AB#1234",
-    "author": {"login": "ccldd", "__typename": "User"},
+    "author": {"login": "octo-me", "__typename": "User"},
     "labels": {"nodes": [{"name": "bug"}, {"name": "auth"}]},
     "comments": {"nodes": [
       {"id": "IC_1", "author": {"login": "sam", "__typename": "User"}, "body": "Looks close.", "url": "https://github.com/acme/web/pull/12#issuecomment-100", "createdAt": "2026-12-16T08:00:00Z"},
@@ -27,7 +27,7 @@
     "reviewThreads": {"nodes": [
       {"id": "PRRT_sam1", "isResolved": false, "path": "src/login.ts", "line": 52, "comments": {"nodes": [
         {"id": "PRRC_2", "author": {"login": "sam", "__typename": "User"}, "body": "Why redirect twice?", "url": "https://github.com/acme/web/pull/12#discussion_r2", "createdAt": "2026-12-16T09:10:00Z"},
-        {"id": "PRRC_5", "author": {"login": "ccldd", "__typename": "User"}, "body": "Good catch, fixing.", "url": "https://github.com/acme/web/pull/12#discussion_r5", "createdAt": "2026-12-16T09:15:00Z"}
+        {"id": "PRRC_5", "author": {"login": "octo-me", "__typename": "User"}, "body": "Good catch, fixing.", "url": "https://github.com/acme/web/pull/12#discussion_r5", "createdAt": "2026-12-16T09:15:00Z"}
       ]}}
     ]}
   }}}

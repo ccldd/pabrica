@@ -396,7 +396,7 @@ mod claude_tests {
     fn me() -> Identity {
         Identity {
             provider: "github:github.com".into(),
-            login: "ccldd".into(),
+            login: "octo-me".into(),
             display_name: None,
         }
     }
@@ -447,7 +447,7 @@ mod claude_tests {
     fn only_my_mentions_count_and_a_later_bot_reply_answers_them() {
         let remarks = [
             remark("1", "sam", "@claude what about me?", 0),
-            remark("2", "ccldd", "@claude why is the list slow?", 1),
+            remark("2", "octo-me", "@claude why is the list slow?", 1),
             remark("3", "claude[bot]", "Claude Code is working…", 2),
             remark("4", "claude[bot]", "It re-sorts on every poll.", 3),
         ];
@@ -468,7 +468,7 @@ mod claude_tests {
     fn a_working_comment_or_an_earlier_reply_is_not_an_answer() {
         let remarks = [
             remark("0", "claude[bot]", "Earlier answer to something else", 0),
-            remark("1", "ccldd", "@claude fix the flaky test", 1),
+            remark("1", "octo-me", "@claude fix the flaky test", 1),
             remark("2", "claude[bot]", "Claude Code is working… ⏳", 2),
             remark("3", "claude", "A person named claude is not the bot", 3),
         ];
@@ -480,9 +480,9 @@ mod claude_tests {
     #[test]
     fn first_sight_skips_mentions_already_answered() {
         let remarks = [
-            remark("1", "ccldd", "@claude old question", 0),
+            remark("1", "octo-me", "@claude old question", 0),
             remark("2", "claude[bot]", "Old answer", 1),
-            remark("3", "ccldd", "@claude new question", 2),
+            remark("3", "octo-me", "@claude new question", 2),
         ];
         let got = kinds(&remarks, true);
         assert_eq!(got.len(), 1);
@@ -519,12 +519,12 @@ mod pairing_tests {
         });
         let me = Identity {
             provider: "github:github.com".into(),
-            login: "ccldd".into(),
+            login: "octo-me".into(),
             display_name: None,
         };
         let remarks = [
-            r("1", "ccldd", "@claude first?", 0),
-            r("2", "ccldd", "@claude second?", 1),
+            r("1", "octo-me", "@claude first?", 0),
+            r("2", "octo-me", "@claude second?", 1),
             r("3", "claude[bot]", "Answer to the first.", 2),
         ];
         let answered: Vec<String> = claude_events(&target, &remarks, &me, "claude[bot]", false)

@@ -251,7 +251,7 @@ pub fn state(now: Timestamp) -> FakeState {
     let mention = b.add(
         "row_review",
         Mention,
-        "sam mentioned you: @ccldd can you check the backoff numbers?",
+        "sam mentioned you: @octo-me can you check the backoff numbers?",
         Blocked,
         Some("me"),
         TaskOrigin::Event {
@@ -314,7 +314,7 @@ pub fn state(now: Timestamp) -> FakeState {
     let ask = b.add(
         "row_feature",
         ClaudeMention,
-        "@claude from ccldd: @claude why does the schedule list flicker?",
+        "@claude from octo-me: @claude why does the schedule list flicker?",
         Answered,
         Some("me"),
         TaskOrigin::Event {
@@ -500,7 +500,7 @@ pub fn state(now: Timestamp) -> FakeState {
         kind: NotificationKind::Mention,
         level: Level::Action,
         title: "sam mentioned you on #57".into(),
-        body: "@ccldd can you check the backoff numbers?".into(),
+        body: "@octo-me can you check the backoff numbers?".into(),
         target: Some(EntityRef::Task(mention.clone())),
         actions: vec![],
         dedupe_key: format!("mention:{mention}"),

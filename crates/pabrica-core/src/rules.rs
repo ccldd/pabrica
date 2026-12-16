@@ -584,7 +584,7 @@ mod tests {
     fn me() -> Identity {
         Identity {
             provider: "github:github.com".into(),
-            login: "ccldd".into(),
+            login: "octo-me".into(),
             display_name: None,
         }
     }
@@ -953,7 +953,7 @@ mod tests {
             (
                 EventKind::Mention {
                     author: "sam".into(),
-                    excerpt: "@ccldd look".into(),
+                    excerpt: "@octo-me look".into(),
                     url: "u".into(),
                 },
                 Mention,
@@ -1065,7 +1065,7 @@ mod tests {
         let t = start(&r);
         let mine = ev(EventKind::ReviewThread {
             thread_id: "T".into(),
-            author: "CCLDD".into(),
+            author: "OCTO-ME".into(),
             is_bot: false,
             excerpt: "x".into(),
             url: "u".into(),
@@ -1121,14 +1121,14 @@ mod tests {
             let r = row(kind);
             let mut t = start(&r);
             // My own @claude counts too.
-            let made = apply(&r, &mut t, &claude_mention("C1", "ccldd"));
+            let made = apply(&r, &mut t, &claude_mention("C1", "octo-me"));
             assert_eq!(made.len(), 1, "{kind:?}");
             let m = t.iter().find(|x| x.id == made[0].id).unwrap();
             assert_eq!(m.kind, TaskKind::ClaudeMention);
             assert_eq!(m.status, TaskStatus::InProgress);
             assert_eq!(m.assignee, None);
             assert_eq!(m.url.as_deref(), Some("https://x/c/C1"));
-            assert!(m.title.starts_with("@claude from ccldd: "));
+            assert!(m.title.starts_with("@claude from octo-me: "));
         }
     }
 
@@ -1136,7 +1136,7 @@ mod tests {
     fn only_my_own_claude_mentions_make_tasks() {
         let r = row(RowKind::Feature);
         let mut t = start(&r);
-        assert_eq!(apply(&r, &mut t, &claude_mention("C1", "CCLDD")).len(), 1);
+        assert_eq!(apply(&r, &mut t, &claude_mention("C1", "OCTO-ME")).len(), 1);
         // Someone else's @claude on the same PR is not mine to track.
         assert!(apply(&r, &mut t, &claude_mention("C2", "sam")).is_empty());
         // So its answer finds nothing to move.
@@ -1147,19 +1147,19 @@ mod tests {
     fn one_claude_mention_task_per_comment() {
         let r = row(RowKind::Feature);
         let mut t = start(&r);
-        assert_eq!(apply(&r, &mut t, &claude_mention("C1", "ccldd")).len(), 1);
-        assert!(apply(&r, &mut t, &claude_mention("C1", "ccldd")).is_empty());
-        assert_eq!(apply(&r, &mut t, &claude_mention("C2", "ccldd")).len(), 1);
+        assert_eq!(apply(&r, &mut t, &claude_mention("C1", "octo-me")).len(), 1);
+        assert!(apply(&r, &mut t, &claude_mention("C1", "octo-me")).is_empty());
+        assert_eq!(apply(&r, &mut t, &claude_mention("C2", "octo-me")).len(), 1);
     }
 
     #[test]
     fn claude_answer_moves_its_mention_to_answered_and_to_me() {
         let r = row(RowKind::Feature);
         let mut t = start(&r);
-        let one = apply(&r, &mut t, &claude_mention("C1", "ccldd"))[0]
+        let one = apply(&r, &mut t, &claude_mention("C1", "octo-me"))[0]
             .id
             .clone();
-        let two = apply(&r, &mut t, &claude_mention("C2", "ccldd"))[0]
+        let two = apply(&r, &mut t, &claude_mention("C2", "octo-me"))[0]
             .id
             .clone();
         assert_eq!(claude_answer_for(&r.id, &t, &claude_answered("C9")), None);
@@ -1212,7 +1212,7 @@ mod tests {
     fn a_closed_mention_ignores_a_late_answer() {
         let r = row(RowKind::Feature);
         let mut t = start(&r);
-        apply(&r, &mut t, &claude_mention("C1", "ccldd"));
+        apply(&r, &mut t, &claude_mention("C1", "octo-me"));
         let i = t.len() - 1;
         close(&mut t, i);
         assert_eq!(claude_answer_for(&r.id, &t, &claude_answered("C1")), None);

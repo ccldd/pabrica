@@ -834,7 +834,7 @@ mod tests {
         c.integrations.github.push(pabrica_config::GithubAccount {
             id: "github:github.com".into(),
             host: "github.com".into(),
-            user: Some("ccldd".into()),
+            user: Some("octo-me".into()),
             auto_track_review_requests: true,
             ignore_bot_comments: false,
             test_check_pattern: "test".into(),
@@ -849,7 +849,7 @@ mod tests {
         assert_eq!(d["agents"]["roster"][0]["model"], "fable");
 
         let gh = screen_context(Section::Github, &v).detail.unwrap();
-        assert_eq!(gh["integrations.github"][0]["user"], "ccldd");
+        assert_eq!(gh["integrations.github"][0]["user"], "octo-me");
         assert!(!gh.to_string().contains("token"));
     }
 }

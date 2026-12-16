@@ -172,7 +172,7 @@ impl Provider for FakeProvider {
         }
         Ok(Identity {
             provider: self.id(),
-            login: "ccldd".into(),
+            login: "octo-me".into(),
             display_name: None,
         })
     }
@@ -841,7 +841,7 @@ async fn my_claude_mention_runs_on_github_then_turns_answered_for_me() {
     // Resent until the poller has told the engine who I am; the key dedupes the repeats.
     h.until(|| async {
         h.integrate(claude_mention("1", "sam"));
-        h.integrate(claude_mention("2", "ccldd"));
+        h.integrate(claude_mention("2", "octo-me"));
         !mentions().await.is_empty()
     })
     .await;
@@ -907,7 +907,7 @@ async fn my_claude_mention_on_an_issue_opens_a_row_that_closes_when_read() {
     };
     h.until(|| async {
         on_issue(claude_mention("1", "sam"));
-        on_issue(claude_mention("2", "ccldd"));
+        on_issue(claude_mention("2", "octo-me"));
         !issue_rows().await.is_empty()
     })
     .await;
@@ -940,7 +940,7 @@ async fn my_claude_mention_on_an_issue_opens_a_row_that_closes_when_read() {
     h.until(|| async { !issue_rows().await[0].row.is_open() })
         .await;
     // A repeat of the handled mention does not open the row again.
-    on_issue(claude_mention("2", "ccldd"));
+    on_issue(claude_mention("2", "octo-me"));
     h.feature("barrier").await;
     assert_eq!(issue_rows().await.len(), 1);
 }
@@ -966,7 +966,7 @@ async fn my_mention_waits_for_an_identity_that_failed_at_start() {
     })
     .await;
     // Sent once: the start-up identity call failed, so the event waits for a second one.
-    h.integrate(claude_mention("2", "ccldd"));
+    h.integrate(claude_mention("2", "octo-me"));
     h.until(|| async {
         h.tasks()
             .await
@@ -1515,7 +1515,7 @@ async fn integration_test_uses_the_typed_token_then_the_saved_one() {
         })
     };
     match test("typed").await {
-        Ok(Reply::Identity(me)) => assert_eq!(me.login, "ccldd"),
+        Ok(Reply::Identity(me)) => assert_eq!(me.login, "octo-me"),
         r => panic!("{r:?}"),
     }
     // Blank and nothing saved: a clear message, no connection attempt.

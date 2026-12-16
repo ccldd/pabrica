@@ -173,7 +173,7 @@ async fn first_poll_reports_conditions_threads_mentions_and_discovery() {
             &web,
             EventKind::Mention {
                 author: "sam".into(),
-                excerpt: "@ccldd can you check the redirect loop before we ship?".into(),
+                excerpt: "@octo-me can you check the redirect loop before we ship?".into(),
                 url: "https://github.com/acme/web/pull/12#issuecomment-111".into(),
             },
         ),
@@ -337,7 +337,7 @@ async fn my_claude_mentions_then_the_bot_reply_become_events() {
     quiet(&fake);
     let mine = gql_comment(
         "IC_1",
-        "ccldd",
+        "octo-me",
         "User",
         "@Claude why does login loop?",
         "2026-12-16T09:00:00Z",
@@ -401,7 +401,7 @@ async fn my_claude_mentions_then_the_bot_reply_become_events() {
         claude(gh.poll(&t).await.unwrap()),
         vec![EventKind::ClaudeMention {
             comment_id: "IC_1".into(),
-            author: "ccldd".into(),
+            author: "octo-me".into(),
             excerpt: "@Claude why does login loop?".into(),
             url: "https://github.com/acme/web/pull/12#issuecomment-IC_1".into(),
         }],
@@ -508,7 +508,7 @@ async fn pr_detail_has_everything_the_pane_needs_and_caches() {
     assert_eq!(d.snapshot.review, ReviewDecision::ChangesRequested);
     assert_eq!(d.snapshot.checks, CheckRollup::Pending);
     assert_eq!(d.snapshot.open_threads, 1);
-    assert_eq!(d.author, "ccldd");
+    assert_eq!(d.author, "octo-me");
     assert!(d.body_md.contains("**expired**"));
     assert_eq!(d.labels, vec!["bug", "auth"]);
     let checks: Vec<(&str, CheckRollup)> = d
@@ -682,12 +682,12 @@ async fn my_claude_mentions_on_issues_then_the_bot_reply_become_events() {
     ]});
     fake.on(Method::Get, ISSUES, json(200, &search.to_string()));
     let old = [
-        issue_comment(10, "ccldd", "@claude old question", "2026-12-16T08:00:00Z"),
+        issue_comment(10, "octo-me", "@claude old question", "2026-12-16T08:00:00Z"),
         issue_comment(11, "claude[bot]", "Old answer", "2026-12-16T08:01:00Z"),
     ];
     let mine = issue_comment(
         12,
-        "ccldd",
+        "octo-me",
         "@claude why does it loop?",
         "2026-12-16T09:00:00Z",
     );
