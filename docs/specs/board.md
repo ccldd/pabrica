@@ -126,9 +126,11 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **Timeline tab (2026-12-17):** the row pane's seventh tab lists the row's history newest first: row created and closed, each task added (with its status now), Claude answers, each session of the row's tasks (state, model, cost, last update), artifacts, decisions, and the PR's last update and comments when the row has a PR. Entries with a link open it. Built from `row.get`, `session.list` and `pr.get` (`detail::timeline::row_timeline`). The engine keeps no log of status changes, so a task shows its current status, not each change.
 
+- **"Not yet" and Ctrl+T (2026-12-17):** a Merge task's "Not yet" button opens a menu (in 1 hour, at 14:00, tomorrow 09:00, Monday 09:00; `detail::snooze::Snooze`) and sends the new core command `task.snooze { id, until }`. `Ctrl+T` on the board opens the selection's detail and a plain shell (`TerminalTarget::Shell`) in the row's folder: in the task Terminal tab, or the row's new eighth tab, Terminal. "Close shell" ends it.
+
 **Left**
 
 - **Layout with chat open (done):** the board keeps at least 480 px. The detail pane narrows from 520 to 360 px first. A side panel (chat or notifications) docks only while the board and a detail pane still fit at their minimum widths; otherwise it overlays the detail pane from the right. The window cannot shrink below 1100 x 600.
 
-- "Not yet" on a Merge task (no snooze command) and Ctrl+T shell.
+- **Engine side of "Not yet" (S8):** handle `task.snooze`: keep the task out of the queue, toasts and the "blocked on me" count until `until`, then bring it back.
 - The Terminal tab waits for S7; "Take over in terminal" is disabled.

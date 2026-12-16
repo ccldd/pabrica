@@ -252,6 +252,14 @@ Start a task assigned to you. Changes state.
 pabrica api task.start '{"id":"task_3"}'
 ```
 
+#### `task.snooze`
+
+Snooze a task until a time. Changes state.
+
+```sh
+pabrica api task.snooze '{"id":"task_3","until":"1970-01-01T00:00:00Z"}'
+```
+
 ### agent
 
 #### `agent.list`

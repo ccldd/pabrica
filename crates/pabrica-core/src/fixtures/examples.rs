@@ -94,6 +94,10 @@ pub fn examples() -> Vec<Command> {
             text: "Use the existing one".into(),
         },
         TaskStart { id: task() },
+        TaskSnooze {
+            id: task(),
+            until: chrono::DateTime::UNIX_EPOCH,
+        },
         AgentList,
         SessionList { task: Some(task()) },
         SessionTranscript {

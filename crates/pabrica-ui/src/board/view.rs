@@ -277,11 +277,12 @@ fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
     if let Some(s) = &this.status {
         footer = footer.child(div().text_color(theme.muted_foreground).child(s.clone()));
     }
-    footer = footer.child(div().flex_1()).child(
-        div()
-            .text_color(theme.muted_foreground)
-            .child("hjkl move · Enter open · n row · t task · c close · Alt+↑↓ rank"),
-    );
+    footer =
+        footer
+            .child(div().flex_1())
+            .child(div().text_color(theme.muted_foreground).child(
+                "hjkl move · Enter open · n row · t task · c close · Alt+↑↓ rank · Ctrl+T shell",
+            ));
 
     v_flex()
         .flex_1()
@@ -326,6 +327,12 @@ fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
                 )
                 .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| this.open_in_browser(cx)))
                 .on_action(cx.listener(|this, _: &RefreshPr, _, cx| this.refresh_pr(cx)))
+                .on_action(cx.listener(|this, _: &OpenShell, window, cx| {
+                    if this.detail.is_none() {
+                        this.open_selected(cx);
+                    }
+                    this.with_detail(cx, |d, cx| d.open_shell(window, cx))
+                }))
                 .on_action(cx.listener(|this, _: &NextTab, _, cx| {
                     this.with_detail(cx, |d, cx| d.step_tab(true, cx))
                 }))

@@ -90,6 +90,9 @@ pub enum Command {
     /// The human starts a task assigned to them.
     #[serde(rename = "task.start")]
     TaskStart { id: TaskId },
+    /// "Not yet" on a Merge task: hide it from the queue and notifications until `until`.
+    #[serde(rename = "task.snooze")]
+    TaskSnooze { id: TaskId, until: Timestamp },
 
     // ---- agent / session ----
     #[serde(rename = "agent.list")]
@@ -459,6 +462,7 @@ impl Command {
         ),
         m("task.reply", "Answer a blocked task", true),
         m("task.start", "Start a task assigned to you", true),
+        m("task.snooze", "Snooze a task until a time", true),
         m("agent.list", "The agent roster", false),
         m(
             "session.list",
@@ -655,6 +659,7 @@ impl Command {
             TaskComplete { .. } => "task.complete",
             TaskBlock { .. } => "task.block",
             TaskReply { .. } => "task.reply",
+            TaskSnooze { .. } => "task.snooze",
             TaskStart { .. } => "task.start",
             AgentList => "agent.list",
             SessionList { .. } => "session.list",

@@ -40,6 +40,7 @@ gpui::actions!(
         FilterReviewing,
         FilterClaudeAnswered,
         ClearFilters,
+        OpenShell,
         CancelForm,
     ]
 );
@@ -98,6 +99,7 @@ pub fn bind(cx: &mut App) {
         KeyBinding::new("6", FilterReviewing, b),
         KeyBinding::new("7", FilterClaudeAnswered, b),
         KeyBinding::new("0", ClearFilters, b),
+        KeyBinding::new("ctrl-t", OpenShell, b),
         KeyBinding::new("escape", CancelForm, Some(FORM_CONTEXT)),
     ]);
 }

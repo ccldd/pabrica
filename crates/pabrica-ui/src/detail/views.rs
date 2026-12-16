@@ -6,14 +6,15 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use pabrica_core::{BlockReason, SessionState, TaskKind, TaskStatus};
 
 use super::session::{LineKind, lines};
 use super::{
-    DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_TIMELINE, ROW_TAB_WI, remote,
-    timeline,
+    DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_TERMINAL, ROW_TAB_TIMELINE,
+    ROW_TAB_WI, remote, timeline,
 };
 use crate::theme::status_color;
 
@@ -160,6 +161,27 @@ pub(super) fn task_body(
     }
 }
 
+fn row_terminal(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyElement {
+    if pane.terminal().is_some() {
+        return task_terminal(pane, cx);
+    }
+    v_flex()
+        .gap_2()
+        .text_sm()
+        .text_color(cx.theme().muted_foreground)
+        .child("Ctrl+T opens a shell in this row's worktree.")
+        .child(
+            h_flex().child(
+                Button::new("open-shell")
+                    .label("Open shell")
+                    .small()
+                    .primary()
+                    .on_click(cx.listener(|this, _, window, cx| this.open_shell(window, cx))),
+            ),
+        )
+        .into_any_element()
+}
+
 fn task_terminal(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyElement {
     let has_session = pane.task.as_ref().is_some_and(|t| t.session.is_some());
     let Some(term) = pane.terminal().cloned() else {
@@ -194,10 +216,18 @@ fn task_terminal(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyElement 
                 .justify_between()
                 .text_xs()
                 .text_color(cx.theme().muted_foreground)
-                .child("You have this session. Hand back to let the agent carry on.")
+                .child(if pane.shell() {
+                    "A shell in this row's worktree. Close ends it."
+                } else {
+                    "You have this session. Hand back to let the agent carry on."
+                })
                 .child(
                     Button::new("hand-back")
-                        .label("Hand back")
+                        .label(if pane.shell() {
+                            "Close shell"
+                        } else {
+                            "Hand back"
+                        })
                         .small()
                         .ghost()
                         .on_click(cx.listener(|this, _, _, cx| this.hand_back(cx))),
@@ -347,6 +377,24 @@ fn task_actions(
                     .small()
                     .primary()
                     .on_click(cx.listener(|this, _, _, cx| this.merge(cx))),
+            );
+            let pane = cx.entity().downgrade();
+            row = row.child(
+                Button::new("not-yet")
+                    .label("Not yet")
+                    .small()
+                    .tooltip("Snooze the Merge task")
+                    .dropdown_menu(move |mut menu, _, _| {
+                        for s in super::snooze::Snooze::ALL {
+                            let pane = pane.clone();
+                            menu = menu.item(PopupMenuItem::new(s.label()).on_click(
+                                move |_, _, cx| {
+                                    let _ = pane.update(cx, |p, cx| p.snooze(s, cx));
+                                },
+                            ));
+                        }
+                        menu
+                    }),
             );
         }
         (_, true) => {
@@ -745,6 +793,7 @@ pub(super) fn row_body(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyEl
             None => muted("This row has no work item.", cx).into_any_element(),
         },
         ROW_TAB_TIMELINE => timeline_view(pane, &r, cx).into_any_element(),
+        ROW_TAB_TERMINAL => row_terminal(pane, cx),
         _ => div().into_any_element(),
     }
 }

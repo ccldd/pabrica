@@ -2,6 +2,7 @@
 
 mod remote;
 mod session;
+mod snooze;
 mod timeline;
 mod views;
 
@@ -53,7 +54,7 @@ impl DetailTarget {
     }
 }
 
-pub const ROW_TABS: [&str; 7] = [
+pub const ROW_TABS: [&str; 8] = [
     "Overview",
     "Tasks",
     "Artifacts",
@@ -61,11 +62,13 @@ pub const ROW_TABS: [&str; 7] = [
     "PR",
     "Work item",
     "Timeline",
+    "Terminal",
 ];
 pub const TASK_TABS: [&str; 3] = ["Overview", "Session", "Terminal"];
 pub const ROW_TAB_PR: usize = 4;
 pub const ROW_TAB_WI: usize = 5;
 pub const ROW_TAB_TIMELINE: usize = 6;
+pub const ROW_TAB_TERMINAL: usize = 7;
 pub const TASK_TAB_SESSION: usize = 1;
 pub const TASK_TAB_TERMINAL: usize = 2;
 /// Preferred and smallest width of the pane.
@@ -99,6 +102,8 @@ pub struct DetailPane {
     reply: Option<Entity<InputState>>,
     /// The taken-over session; dropping it hands the session back.
     terminal: Option<(Entity<TerminalView>, Subscription)>,
+    /// The terminal is a plain shell (Ctrl+T), not a taken-over session.
+    shell: bool,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _watch: Task<()>,
@@ -147,6 +152,7 @@ impl DetailPane {
             status: None,
             reply: None,
             terminal: None,
+            shell: false,
             focus: cx.focus_handle(),
             _subs: Vec::new(),
             _watch: watch,
@@ -480,23 +486,8 @@ impl DetailPane {
             return;
         };
         self.tab = TASK_TAB_TERMINAL;
-        if self.terminal.is_none() {
-            let engine = self.engine.clone();
-            let term = cx.new(|cx| TerminalView::open(engine, TerminalTarget::Session { id }, cx));
-            let sub = cx.subscribe(&term, |this, _, ev: &TerminalEvent, cx| {
-                match ev {
-                    TerminalEvent::Exited { code } => {
-                        this.status = Some(match code {
-                            Some(c) => format!("Terminal exited with code {c}"),
-                            None => "Terminal exited".into(),
-                        })
-                    }
-                    TerminalEvent::Failed(e) => this.error = Some(e.clone()),
-                    TerminalEvent::ReleaseFocus => cx.emit(DetailEvent::FocusBoard),
-                }
-                cx.notify();
-            });
-            self.terminal = Some((term, sub));
+        if self.terminal.is_none() || self.shell {
+            self.start_terminal(TerminalTarget::Session { id }, cx);
         }
         if let Some((term, _)) = &self.terminal {
             term.focus_handle(cx).focus(window, cx);
@@ -504,13 +495,65 @@ impl DetailPane {
         cx.notify();
     }
 
+    /// Ctrl+T: a plain shell in the row's worktree, in the Terminal tab.
+    pub fn open_shell(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (row, tab) = match &self.target {
+            DetailTarget::Row(id) => (Some(id.clone()), ROW_TAB_TERMINAL),
+            DetailTarget::Task(_) => (
+                self.task.as_ref().map(|t| t.row.id.clone()),
+                TASK_TAB_TERMINAL,
+            ),
+            _ => (None, 0),
+        };
+        let Some(row) = row else {
+            self.status = Some("Open a row or task first".into());
+            cx.notify();
+            return;
+        };
+        self.tab = tab;
+        if !self.shell || self.terminal.is_none() {
+            self.start_terminal(TerminalTarget::Shell { row }, cx);
+        }
+        if let Some((term, _)) = &self.terminal {
+            term.focus_handle(cx).focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn start_terminal(&mut self, target: TerminalTarget, cx: &mut Context<Self>) {
+        self.shell = matches!(target, TerminalTarget::Shell { .. });
+        let engine = self.engine.clone();
+        let term = cx.new(|cx| TerminalView::open(engine, target, cx));
+        let sub = cx.subscribe(&term, |this, _, ev: &TerminalEvent, cx| {
+            match ev {
+                TerminalEvent::Exited { code } => {
+                    this.status = Some(match code {
+                        Some(c) => format!("Terminal exited with code {c}"),
+                        None => "Terminal exited".into(),
+                    })
+                }
+                TerminalEvent::Failed(e) => this.error = Some(e.clone()),
+                TerminalEvent::ReleaseFocus => cx.emit(DetailEvent::FocusBoard),
+            }
+            cx.notify();
+        });
+        self.terminal = Some((term, sub));
+    }
+
     /// Closes the terminal, which gives the session back to the headless driver.
     pub fn hand_back(&mut self, cx: &mut Context<Self>) {
         if self.terminal.take().is_some() {
             self.status = Some("Handed back".into());
         }
-        self.tab = TASK_TAB_SESSION;
+        self.tab = match self.target {
+            DetailTarget::Task(_) if !self.shell => TASK_TAB_SESSION,
+            _ => 0,
+        };
         cx.notify();
+    }
+
+    pub(crate) fn shell(&self) -> bool {
+        self.shell
     }
 
     pub(crate) fn terminal(&self) -> Option<&Entity<TerminalView>> {
@@ -616,6 +659,17 @@ impl DetailPane {
             });
         })
         .detach();
+    }
+
+    /// Merge task "Not yet": snooze it; the engine keeps it out of the queue until then.
+    fn snooze(&mut self, s: snooze::Snooze, cx: &mut Context<Self>) {
+        let Some(t) = &self.task else { return };
+        let until = s.until(chrono::Local::now());
+        let cmd = Command::TaskSnooze {
+            id: t.view.task.id.clone(),
+            until,
+        };
+        self.run(vec![cmd], "Snoozed", cx);
     }
 
     /// Merge task: merge the PR. The engine closes the task when the merge lands.
