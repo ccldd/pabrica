@@ -2,11 +2,15 @@
 
 use std::time::Duration;
 
-use pabrica_core::{BlockReason, Session, SessionState, Timestamp, TranscriptEvent};
+use pabrica_core::{BlockReason, Session, SessionId, SessionState, Timestamp, TranscriptEvent};
 use tokio::io::{AsyncBufReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 
-use crate::driver::{AgentControl, AgentEvent, PermissionMode, ProcessIo, SessionSpec};
-use crate::stream::{ASK_USER_TOOL, StreamState, outgoing, parse_line, tool_summary};
+use crate::driver::{
+    AgentControl, AgentEvent, PermissionMode, ProcessIo, SessionSpec, TurnUsage, UsageSink,
+};
+use crate::stream::{
+    ASK_USER_TOOL, StreamMessage, StreamState, outgoing, parse_line, tool_summary,
+};
 
 /// The first message of a session resumed after a restart or a crash.
 pub const RESUME_PROMPT: &str = "Continue where you stopped.";
@@ -176,6 +180,7 @@ pub(crate) async fn run_session(
     prompt: String,
     events: flume::Sender<AgentEvent>,
     control: flume::Receiver<AgentControl>,
+    usage: Option<(SessionId, UsageSink)>,
 ) {
     let ProcessIo {
         stdin,
@@ -200,6 +205,12 @@ pub(crate) async fn run_session(
                 Ok(Some(l)) if l.trim().is_empty() => {}
                 Ok(Some(l)) => match parse_line(&l) {
                     Ok(msg) => {
+                        if let (StreamMessage::Result(r), Some((session, sink))) = (&msg, &usage) {
+                            let models = state.turn_usage(r);
+                            if !models.is_empty() {
+                                let _ = sink.send(TurnUsage { session: session.clone(), models });
+                            }
+                        }
                         for e in state.apply(msg) {
                             let _ = events.send(e);
                         }

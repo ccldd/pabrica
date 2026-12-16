@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pabrica_core::SessionId;
+use pabrica_core::{ModelUsage, SessionId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -206,11 +206,22 @@ impl ChildProcess for TokioChild {
     }
 }
 
+/// What each model used in one turn of a session, from its result message.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TurnUsage {
+    pub session: SessionId,
+    pub models: Vec<ModelUsage>,
+}
+
+/// Where [`ClaudeDriver`] sends [`TurnUsage`]. A side channel, so `AgentEvent` stays as is.
+pub type UsageSink = flume::Sender<TurnUsage>;
+
 /// Runs Claude Code sessions through the `claude` CLI.
 #[derive(Clone)]
 pub struct ClaudeDriver {
     program: PathBuf,
     launcher: Arc<dyn Launcher>,
+    usage: Option<UsageSink>,
 }
 
 impl ClaudeDriver {
@@ -224,7 +235,17 @@ impl ClaudeDriver {
     }
 
     pub fn with_launcher(program: PathBuf, launcher: Arc<dyn Launcher>) -> Self {
-        Self { program, launcher }
+        Self {
+            program,
+            launcher,
+            usage: None,
+        }
+    }
+
+    /// Sends every turn's usage to `sink` (DECISIONS U3).
+    pub fn with_usage_sink(mut self, sink: UsageSink) -> Self {
+        self.usage = Some(sink);
+        self
     }
 
     pub fn launch_spec(&self, spec: &SessionSpec) -> LaunchSpec {
@@ -243,7 +264,8 @@ impl AgentDriver for ClaudeDriver {
         let io = self.launcher.launch(&self.launch_spec(&spec))?;
         let (ev_tx, events) = flume::unbounded();
         let (control, ctl_rx) = flume::unbounded();
-        tokio::spawn(run_session(io, spec.prompt, ev_tx, ctl_rx));
+        let usage = self.usage.clone().map(|s| (spec.session.clone(), s));
+        tokio::spawn(run_session(io, spec.prompt, ev_tx, ctl_rx, usage));
         Ok(SessionHandle { events, control })
     }
 }

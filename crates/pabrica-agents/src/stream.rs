@@ -5,6 +5,7 @@
 
 use std::collections::HashMap;
 
+use pabrica_core::{ModelUsage, UsageTokens};
 use serde_json::{Value, json};
 
 use crate::driver::AgentEvent;
@@ -69,6 +70,10 @@ pub struct TurnResult {
     /// Cumulative for the session, as the CLI reports it.
     pub cost_usd: f64,
     pub context_window: Option<u64>,
+    /// `modelUsage`: cumulative for the session, per model.
+    pub model_usage: Vec<ModelUsage>,
+    /// `model_usage_since_last_result`: this turn only, when the CLI sends it.
+    pub turn_model_usage: Option<Vec<ModelUsage>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -135,6 +140,13 @@ pub fn parse_line(line: &str) -> Result<StreamMessage, StreamError> {
                         .filter_map(|u| u.get("contextWindow").and_then(Value::as_u64))
                         .max()
                 }),
+            model_usage: v
+                .get("modelUsage")
+                .map(parse_model_usage)
+                .unwrap_or_default(),
+            turn_model_usage: v
+                .get("model_usage_since_last_result")
+                .map(parse_model_usage),
         }),
         _ => StreamMessage::Other,
     })
@@ -149,6 +161,28 @@ fn parse_block(b: &Value) -> Option<AssistantBlock> {
         }),
         _ => None,
     }
+}
+
+/// A `modelUsage`-shaped map: model name to camelCase token counts and `costUSD`.
+fn parse_model_usage(m: &Value) -> Vec<ModelUsage> {
+    let Some(m) = m.as_object() else {
+        return Vec::new();
+    };
+    m.iter()
+        .map(|(model, u)| {
+            let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+            ModelUsage {
+                model: model.clone(),
+                tokens: UsageTokens {
+                    input: n("inputTokens"),
+                    output: n("outputTokens"),
+                    cache_read: n("cacheReadInputTokens"),
+                    cache_creation: n("cacheCreationInputTokens"),
+                },
+                cost_usd: u.get("costUSD").and_then(Value::as_f64).unwrap_or(0.0),
+            }
+        })
+        .collect()
 }
 
 fn parse_usage(u: &Value) -> TokenUsage {
@@ -209,6 +243,9 @@ pub struct StreamState {
     cost_usd: f64,
     /// Open permission requests and questions: request id to tool input.
     pending: HashMap<String, Value>,
+    /// Cumulative `modelUsage` at the last result, to work out a turn when the CLI sends
+    /// no per-turn numbers.
+    seen_usage: HashMap<String, ModelUsage>,
 }
 
 impl StreamState {
@@ -294,6 +331,32 @@ impl StreamState {
             StreamMessage::ControlResponse { .. } | StreamMessage::Other => {}
         }
         out
+    }
+
+    /// What each model used in the turn `r` ends: the CLI's per-turn numbers, else the
+    /// growth of its cumulative ones since the last result. Models with no use are left out.
+    pub fn turn_usage(&mut self, r: &TurnResult) -> Vec<ModelUsage> {
+        let turn: Vec<ModelUsage> = match &r.turn_model_usage {
+            Some(t) => t.clone(),
+            None => r
+                .model_usage
+                .iter()
+                .map(|u| match self.seen_usage.get(&u.model) {
+                    Some(prev) => ModelUsage {
+                        model: u.model.clone(),
+                        tokens: u.tokens.since(&prev.tokens),
+                        cost_usd: (u.cost_usd - prev.cost_usd).max(0.0),
+                    },
+                    None => u.clone(),
+                })
+                .collect(),
+        };
+        for u in &r.model_usage {
+            self.seen_usage.insert(u.model.clone(), u.clone());
+        }
+        turn.into_iter()
+            .filter(|u| u.tokens.total() > 0 || u.cost_usd > 0.0)
+            .collect()
     }
 
     /// Takes the input of an open request so the reply can echo it.
@@ -466,6 +529,68 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn result_of(text: &str) -> TurnResult {
+        text.lines()
+            .find_map(|l| match parse_line(l).ok()? {
+                StreamMessage::Result(r) => Some(r),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn recorded_results_carry_usage_per_model() {
+        let r = result_of(BASH_TURN);
+        let want = ModelUsage {
+            model: "claude-opus-5-5".into(),
+            tokens: UsageTokens {
+                input: 4,
+                output: 81,
+                cache_read: 51063,
+                cache_creation: 14709,
+            },
+            cost_usd: 0.1295206,
+        };
+        assert_eq!(r.model_usage, vec![want.clone()]);
+        assert_eq!(r.turn_model_usage, Some(vec![want.clone()]));
+        assert_eq!(StreamState::default().turn_usage(&r), vec![want]);
+
+        let p = result_of(PERMISSION_TURN);
+        let u = &StreamState::default().turn_usage(&p)[0];
+        assert_eq!(u.tokens.output, 122);
+        assert_eq!(u.tokens.cache_creation, 14822);
+        assert_eq!(u.cost_usd, 0.1312452);
+    }
+
+    #[test]
+    fn without_per_turn_numbers_a_turn_is_the_growth() {
+        let mut first = result_of(BASH_TURN);
+        first.turn_model_usage = None;
+        let mut second = first.clone();
+        second.model_usage[0].tokens.output += 19;
+        second.model_usage[0].tokens.input += 6;
+        second.model_usage[0].cost_usd += 0.25;
+        second.model_usage.push(ModelUsage {
+            model: "claude-fable-5".into(),
+            tokens: UsageTokens {
+                input: 3,
+                ..Default::default()
+            },
+            cost_usd: 0.01,
+        });
+        let mut st = StreamState::default();
+        assert_eq!(st.turn_usage(&first)[0].tokens.output, 81);
+        let turn = st.turn_usage(&second);
+        assert_eq!(turn.len(), 2);
+        assert_eq!(turn[0].tokens.output, 19);
+        assert_eq!(turn[0].tokens.input, 6);
+        assert_eq!(turn[0].tokens.cache_read, 0);
+        assert!((turn[0].cost_usd - 0.25).abs() < 1e-9);
+        assert_eq!(turn[1].model, "claude-fable-5");
+        // Nothing new: no usage for the turn.
+        assert!(st.turn_usage(&second).is_empty());
     }
 
     #[test]

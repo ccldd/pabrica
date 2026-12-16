@@ -12,6 +12,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines};
 use tokio::sync::oneshot;
 
 const PERMISSION_TURN: &str = include_str!("fixtures/opus_permission_turn.ndjson");
+const BASH_TURN: &str = include_str!("fixtures/opus_bash_turn.ndjson");
 
 /// The far side of a fake process, held by the test.
 struct FakeProc {
@@ -261,4 +262,26 @@ async fn real_claude_turn() {
         }
     }
     h.control.send(AgentControl::Stop).unwrap();
+}
+
+#[tokio::test]
+async fn each_turn_sends_its_usage_to_the_sink() {
+    let launcher = Arc::new(FakeLauncher::default());
+    let (sink, usage) = flume::unbounded();
+    let driver = ClaudeDriver::with_launcher(PathBuf::from("claude"), launcher.clone())
+        .with_usage_sink(sink);
+    let h = driver.start(spec(None)).await.unwrap();
+    let mut p = launcher.procs.lock().unwrap().pop().unwrap();
+    p.write(&format!("{BASH_TURN}\n")).await;
+    let u = tokio::time::timeout(Duration::from_secs(5), usage.recv_async())
+        .await
+        .expect("no usage")
+        .unwrap();
+    assert_eq!(u.session, SessionId::from("ses_1"));
+    assert_eq!(u.models.len(), 1);
+    assert_eq!(u.models[0].model, "claude-opus-5-5");
+    assert_eq!(u.models[0].tokens.output, 81);
+    assert_eq!(u.models[0].tokens.cache_read, 51063);
+    assert_eq!(u.models[0].cost_usd, 0.1295206);
+    drop(h);
 }
