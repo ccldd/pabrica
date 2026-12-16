@@ -57,3 +57,8 @@ S0 has finished, so these rules replace "only S0 edits" for shared files:
 - **`pabrica-core`:** frozen, except for small **additive** changes you truly need: a new field with `#[serde(default)]`, a new variant, a new helper. Fix every match inside core, keep `cargo test -p pabrica-core --all-features` green, and list the change in your hand-back. Never rename or remove anything.
 - **`src/main.rs`:** S8 only.
 - **`lib.rs` of your crate:** you may add `mod` lines for new files that you own.
+
+## Never send synthetic input
+
+- **Never use `SendKeys`, `SendInput`, `keybd_event`, AutoHotkey, or any tool that types or clicks into windows.** The user is working on this PC. Keys go to whatever window is in front, not yours. This already typed commands into the user's own window once.
+- To drive the app in a test, use gpui test-support, the `pabrica api` socket, or the debug-only `PABRICA_UI_DEMO` startup script. Screenshots with `PrintWindow` are fine: they only read.
