@@ -201,3 +201,5 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - `docs/api.md` test failed only in workspace builds, because feature unification turns on serde_json `preserve_order`. The generator now sorts keys.
   - `unknown_keys_are_kept_with_a_warning` was order-dependent and flaky under load. Now order-independent.
 - **User change U2:** `@claude` mentions become tasks; answered ones turn green. Recorded in DECISIONS. One opus agent will build it across core, integrations, orchestrator and ui (no other agent is running, so it owns all four).
+
+- **User correction to U2:** only my own `@claude` comments create tasks, not everyone's. DECISIONS U2 updated; sent to the running mention agent.
