@@ -240,8 +240,17 @@ impl Workspaces for GitWorkspaces {
         if repo.isolation == Isolation::Clone {
             let src = repo.path.to_string_lossy().to_string();
             git(&self.root, &["clone", "--branch", &base, &src, &p]).await?;
+            // Pushes go where the source repo pushes, never back into the local folder.
+            match git(&repo.path, &["remote", "get-url", "origin"]).await {
+                Ok(url) => git(&path, &["remote", "set-url", "origin", &url]).await?,
+                Err(_) => git(&path, &["remote", "remove", "origin"]).await?,
+            };
             if let Some(b) = &branch {
-                git(&path, &["checkout", "-B", b]).await?;
+                let start = match git(&path, &["fetch", "origin", b]).await {
+                    Ok(_) => "FETCH_HEAD",
+                    Err(_) => "HEAD",
+                };
+                git(&path, &["checkout", "-B", b, start]).await?;
             }
             return Ok(Workspace { path, branch });
         }
@@ -668,6 +677,64 @@ mod tests {
         r.branch = Some("feat-x".into());
         let w = ws.ensure(&r, Some(&repo)).await.unwrap();
         assert_eq!(git(&w.path, &["rev-parse", "HEAD"]).await.unwrap(), head);
+    }
+
+    #[tokio::test]
+    async fn a_clone_pushes_to_the_source_repos_origin() {
+        if !have_git() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (repo_path, origin) = (dir.path().join("repo"), dir.path().join("origin.git"));
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let o = origin.to_string_lossy().to_string();
+        git(dir.path(), &["init", "-q", "--bare", &o])
+            .await
+            .unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.email=a@b",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            git(&repo_path, &args).await.unwrap();
+        }
+        let repo = RepoConfig {
+            id: "app".into(),
+            path: repo_path.clone(),
+            default_branch: Some("main".into()),
+            isolation: Isolation::Clone,
+            allowed_tools: Vec::new(),
+        };
+        let ws = GitWorkspaces::new(&dir.path().join("data"));
+        let lone = ws.ensure(&row("No origin"), Some(&repo)).await.unwrap();
+        assert!(
+            git(&lone.path, &["remote", "get-url", "origin"])
+                .await
+                .is_err()
+        );
+        git(&repo_path, &["remote", "add", "origin", &o])
+            .await
+            .unwrap();
+        let w = ws.ensure(&row("Cloned"), Some(&repo)).await.unwrap();
+        let url = git(&w.path, &["remote", "get-url", "origin"])
+            .await
+            .unwrap();
+        assert_eq!(url, o);
+        assert_eq!(
+            git(&w.path, &["rev-parse", "--abbrev-ref", "HEAD"])
+                .await
+                .ok(),
+            w.branch
+        );
     }
     #[tokio::test]
     async fn push_refuses_a_diverged_remote_branch() {
