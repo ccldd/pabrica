@@ -103,4 +103,11 @@ pub struct SecretKey(pub String);   // the integration id, e.g. "github:github.c
 
 ## Status
 
-Not started.
+**Done (S2):** `pabrica-config` loads, validates, patches and watches `config.yaml`, and stores secrets. Acceptance criteria 1 to 6 are covered by tests; 7 is the engine's job.
+
+- **Paths**: `Paths::resolve(&dyn Env)` / `Paths::from_system()`, with `config_file()` and `themes_dir()`. Windows pipe is `pabrica-<USERNAME>`.
+- **Config**: `ConfigStore::open(path)` writes the commented template (`assets/default-config.yaml`) on first run. It implements `ConfigApi` plus `get`/`set` by dotted path (`agents.roster.1.model`). `set` refuses keys that are not config keys; `patch` keeps them with a warning.
+- **Hot reload**: `ConfigStore::watch_file()`. A broken edit keeps the last good config, sets `is_broken()`, and reports problems with key and line. Patches are refused while the file is broken, so a hand edit is never overwritten.
+- **Secrets**: `system_secret_store()` (keyring, service `pabrica`, with the `PABRICA_SECRET_<ID>` fallback), `MemorySecretStore` for tests. The real keystore test is `#[ignore]`.
+
+**Left:** dotted `set` cannot address map keys that contain dots (use `patch`). Comments inside a section are not kept after a rewrite; section comments come back from the template.

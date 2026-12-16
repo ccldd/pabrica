@@ -1,1 +1,107 @@
 //! File watching for config.yaml and the themes folder (notify). Owned by stream S2.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use notify::{RecursiveMode, Watcher};
+
+/// Editors save in bursts (truncate, write, rename); wait this long for quiet before reacting.
+const DEBOUNCE: Duration = Duration::from_millis(150);
+
+/// Watches one folder and calls back with the changed paths after a short quiet period.
+/// Dropping it stops the watch and its thread.
+pub struct DirWatcher {
+    _watcher: notify::RecommendedWatcher,
+}
+
+impl DirWatcher {
+    pub fn new(
+        dir: &Path,
+        filter: impl Fn(&Path) -> bool + Send + 'static,
+        on_change: impl Fn(Vec<PathBuf>) + Send + 'static,
+    ) -> notify::Result<Self> {
+        let (tx, rx) = flume::unbounded::<PathBuf>();
+        let mut watcher =
+            notify::recommended_watcher(move |res: notify::Result<notify::Event>| match res {
+                Ok(event) => {
+                    for p in event.paths.into_iter().filter(|p| filter(p)) {
+                        let _ = tx.send(p);
+                    }
+                }
+                Err(e) => tracing::warn!("file watch error: {e}"),
+            })?;
+        watcher.watch(dir, RecursiveMode::NonRecursive)?;
+        std::thread::Builder::new()
+            .name("pabrica-config-watch".into())
+            .spawn(move || {
+                // Ends when the watcher (and with it the sender) is dropped.
+                while let Ok(first) = rx.recv() {
+                    let mut paths = vec![first];
+                    while let Ok(p) = rx.recv_timeout(DEBOUNCE) {
+                        paths.push(p);
+                    }
+                    paths.sort();
+                    paths.dedup();
+                    on_change(paths);
+                }
+            })
+            .map_err(notify::Error::io)?;
+        Ok(Self { _watcher: watcher })
+    }
+}
+
+/// Writes through a temp file in the same folder, then renames, so readers never see half a file.
+pub(crate) fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(dir)?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_default();
+    let tmp = dir.join(format!(".{name}.{}.tmp", std::process::id()));
+    let result = (|| {
+        let mut f = std::fs::File::create(&tmp)?;
+        f.write_all(contents.as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_and_leaves_no_temp() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("a.yaml");
+        write_atomic(&p, "one").unwrap();
+        write_atomic(&p, "two").unwrap();
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), "two");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn watcher_reports_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tx, rx) = flume::unbounded();
+        let _w = DirWatcher::new(
+            dir.path(),
+            |p| p.extension().is_some_and(|e| e == "yaml"),
+            move |paths| {
+                let _ = tx.send(paths);
+            },
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("x.txt"), "ignored").unwrap();
+        std::fs::write(dir.path().join("x.yaml"), "a: 1").unwrap();
+        let paths = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(paths.iter().all(|p| p.extension().unwrap() == "yaml"));
+    }
+}

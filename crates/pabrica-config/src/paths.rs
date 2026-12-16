@@ -1,5 +1,6 @@
 //! Where config, data and the socket live; XDG rules on every OS. Owned by stream S2.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -10,8 +11,163 @@ pub struct Paths {
     pub socket: String,
 }
 
+impl Paths {
+    /// Resolves the folders from the environment. Empty variables count as unset.
+    pub fn resolve(env: &dyn Env) -> Paths {
+        let var = |k: &str| env.var(k).filter(|v| !v.is_empty());
+        // No home folder is rare (a stripped service account); the working folder is the least bad.
+        let home = env.home_dir().unwrap_or_else(|| PathBuf::from("."));
+        let config_dir = var("PABRICA_CONFIG_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                var("XDG_CONFIG_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".config"))
+                    .join("pabrica")
+            });
+        let data_dir = var("PABRICA_DATA_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                var("XDG_DATA_HOME")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| home.join(".local").join("share"))
+                    .join("pabrica")
+            });
+        let socket = var("PABRICA_SOCKET").unwrap_or_else(|| {
+            if cfg!(windows) {
+                let user = var("USERNAME").unwrap_or_else(|| "user".into());
+                format!("pabrica-{user}")
+            } else {
+                var("XDG_RUNTIME_DIR")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| data_dir.clone())
+                    .join("pabrica.sock")
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        });
+        Paths {
+            config_dir,
+            data_dir,
+            socket,
+        }
+    }
+
+    /// Resolves from the real process environment.
+    pub fn from_system() -> Paths {
+        Self::resolve(&SystemEnv)
+    }
+
+    pub fn config_file(&self) -> PathBuf {
+        self.config_dir.join("config.yaml")
+    }
+
+    pub fn themes_dir(&self) -> PathBuf {
+        self.config_dir.join("themes")
+    }
+}
+
 /// Environment lookups, so tests can fake them.
 pub trait Env {
     fn var(&self, key: &str) -> Option<String>;
     fn home_dir(&self) -> Option<PathBuf>;
+}
+
+/// The real process environment.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemEnv;
+
+impl Env for SystemEnv {
+    fn var(&self, key: &str) -> Option<String> {
+        std::env::var(key).ok()
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        dirs::home_dir()
+    }
+}
+
+/// A fixed environment for tests.
+#[derive(Clone, Debug, Default)]
+pub struct MapEnv {
+    pub vars: BTreeMap<String, String>,
+    pub home: Option<PathBuf>,
+}
+
+impl MapEnv {
+    pub fn new(home: impl Into<PathBuf>) -> Self {
+        Self {
+            vars: BTreeMap::new(),
+            home: Some(home.into()),
+        }
+    }
+
+    pub fn with(mut self, key: &str, value: impl Into<String>) -> Self {
+        self.vars.insert(key.into(), value.into());
+        self
+    }
+}
+
+impl Env for MapEnv {
+    fn var(&self, key: &str) -> Option<String> {
+        self.vars.get(key).cloned()
+    }
+
+    fn home_dir(&self) -> Option<PathBuf> {
+        self.home.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_follow_xdg_layout_under_home() {
+        let home = PathBuf::from("/home/me");
+        let p = Paths::resolve(&MapEnv::new(&home).with("USERNAME", "me"));
+        assert_eq!(p.config_dir, home.join(".config").join("pabrica"));
+        assert_eq!(
+            p.data_dir,
+            home.join(".local").join("share").join("pabrica")
+        );
+        assert_eq!(
+            p.config_file(),
+            home.join(".config").join("pabrica").join("config.yaml")
+        );
+        if cfg!(windows) {
+            assert_eq!(p.socket, "pabrica-me");
+        } else {
+            assert!(p.socket.ends_with("pabrica.sock"));
+        }
+    }
+
+    #[test]
+    fn xdg_variables_are_honoured() {
+        let env = MapEnv::new("/home/me")
+            .with("XDG_CONFIG_HOME", "/cfg")
+            .with("XDG_DATA_HOME", "/data")
+            .with("XDG_RUNTIME_DIR", "/run/user/1");
+        let p = Paths::resolve(&env);
+        assert_eq!(p.config_dir, PathBuf::from("/cfg").join("pabrica"));
+        assert_eq!(p.data_dir, PathBuf::from("/data").join("pabrica"));
+        if !cfg!(windows) {
+            assert_eq!(p.socket, "/run/user/1/pabrica.sock");
+        }
+    }
+
+    #[test]
+    fn pabrica_overrides_win_and_empty_vars_are_unset() {
+        let env = MapEnv::new("/home/me")
+            .with("XDG_CONFIG_HOME", "")
+            .with("PABRICA_CONFIG_DIR", "/c")
+            .with("PABRICA_DATA_DIR", "/d")
+            .with("PABRICA_SOCKET", "custom");
+        let p = Paths::resolve(&env);
+        assert_eq!(p.config_dir, PathBuf::from("/c"));
+        assert_eq!(p.data_dir, PathBuf::from("/d"));
+        assert_eq!(p.socket, "custom");
+        let p = Paths::resolve(&MapEnv::new("/home/me").with("XDG_CONFIG_HOME", ""));
+        assert_eq!(p.config_dir, PathBuf::from("/home/me/.config/pabrica"));
+    }
 }

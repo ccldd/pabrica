@@ -110,4 +110,8 @@ Protocol commands: `ThemeList`, `ThemeGet { name }`, `ThemeSet { name }`, `Theme
 
 ## Status
 
-Not started.
+**Done (S2, file side):** `ThemeStore::open(dir)` implements `ThemeApi`. Built-ins `pabrica-dark` and `pabrica-light` are embedded and also written to the themes folder on first run. `extends` resolves up to 4 levels, cycles and bad colours are errors, a partial file fills from its base (its `extends`, else the built-in of its `appearance`). `watch_dir()` sends `ThemeChange` within a second. Tests cover criteria 1, 2, 4, 5 and the 4.5:1 text contrast of both built-ins.
+
+- **Fonts**: built-ins use `ui: .SystemUIFont` and `mono: default`. S10 should map `default` to gpui-component's own monospace default, because GPUI panics on a missing font family.
+
+**Left:** applying the theme (S10), `theme.set` wiring (S8), criteria 3, 6 and 8.

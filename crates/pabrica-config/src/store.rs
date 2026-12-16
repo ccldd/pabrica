@@ -1,0 +1,848 @@
+//! The live config: load or create, validate, patch, save atomically, hot reload. Owned by stream S2.
+
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock, Weak};
+
+use async_trait::async_trait;
+use pabrica_core::ConfigProblem;
+use serde_json::{Map, Value};
+
+use crate::config::{Config, ConfigApi, ConfigChange, ConfigError};
+use crate::watch::{DirWatcher, write_atomic};
+
+/// The commented file written on first run. It parses to `Config::default()`.
+pub const DEFAULT_CONFIG_YAML: &str = include_str!("../assets/default-config.yaml");
+
+/// Top-level keys in the order the file lists them.
+const SECTIONS: [&str; 9] = [
+    "app",
+    "orchestrator",
+    "agents",
+    "repos",
+    "integrations",
+    "pipelines",
+    "keymap",
+    "notifications",
+    "data",
+];
+
+/// `config.yaml` on disk, kept in memory as the last good config. Cheap to clone.
+#[derive(Clone)]
+pub struct ConfigStore {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    path: PathBuf,
+    state: RwLock<State>,
+    subscribers: Mutex<Vec<flume::Sender<ConfigChange>>>,
+    /// Serialises reloads and patches so a write never races a read of the file.
+    write: Mutex<()>,
+    watcher: Mutex<Option<DirWatcher>>,
+}
+
+struct State {
+    config: Arc<Config>,
+    /// The file as JSON, unknown keys included, so a patch keeps them.
+    raw: Value,
+    /// The file text last loaded or written; an event with the same text is our own write.
+    text: Option<String>,
+    problems: Vec<ConfigProblem>,
+    /// The file on disk does not load; `config` is the last good one.
+    broken: bool,
+}
+
+struct Parsed {
+    config: Config,
+    raw: Value,
+    warnings: Vec<ConfigProblem>,
+}
+
+impl ConfigStore {
+    /// Loads `path`, writing the commented default file first if it does not exist.
+    /// A file that does not load leaves the defaults active and reports problems; it is not overwritten.
+    pub fn open(path: impl Into<PathBuf>) -> Result<Self, ConfigError> {
+        let path = path.into();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                write_atomic(&path, DEFAULT_CONFIG_YAML)?;
+                DEFAULT_CONFIG_YAML.to_owned()
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let state = match parse(&text) {
+            Ok(p) => State {
+                config: Arc::new(p.config),
+                raw: p.raw,
+                text: Some(text),
+                problems: p.warnings,
+                broken: false,
+            },
+            Err(problems) => {
+                tracing::warn!("{} does not load: {}", path.display(), list(&problems));
+                let config = Config::default();
+                State {
+                    raw: to_json(&config),
+                    config: Arc::new(config),
+                    text: Some(text),
+                    problems,
+                    broken: true,
+                }
+            }
+        };
+        Ok(Self {
+            inner: Arc::new(Inner {
+                path,
+                state: RwLock::new(state),
+                subscribers: Mutex::new(Vec::new()),
+                write: Mutex::new(()),
+                watcher: Mutex::new(None),
+            }),
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.inner.path
+    }
+
+    /// Whether the file on disk currently fails to load.
+    pub fn is_broken(&self) -> bool {
+        read(&self.inner.state).broken
+    }
+
+    /// Starts reloading on file edits. Idempotent; stops when the last clone is dropped.
+    pub fn watch_file(&self) -> Result<(), ConfigError> {
+        let mut slot = lock(&self.inner.watcher);
+        if slot.is_some() {
+            return Ok(());
+        }
+        let dir = self.inner.path.parent().unwrap_or(Path::new("."));
+        let name = self.inner.path.file_name().map(|n| n.to_owned());
+        let weak: Weak<Inner> = Arc::downgrade(&self.inner);
+        let watcher = DirWatcher::new(
+            dir,
+            move |p| p.file_name() == name.as_deref(),
+            move |_| {
+                if let Some(inner) = weak.upgrade() {
+                    ConfigStore { inner }.reload();
+                }
+            },
+        )
+        .map_err(|e| ConfigError::Other(format!("cannot watch {}: {e}", dir.display())))?;
+        *slot = Some(watcher);
+        Ok(())
+    }
+
+    /// Re-reads the file. Returns true if subscribers were told about a change.
+    pub fn reload(&self) -> bool {
+        let _guard = lock(&self.inner.write);
+        let Ok(text) = std::fs::read_to_string(&self.inner.path) else {
+            // Deleted or mid-rename: keep what we have; the next event re-reads.
+            return false;
+        };
+        let change = {
+            let mut st = write(&self.inner.state);
+            if st.text.as_deref() == Some(text.as_str()) {
+                return false;
+            }
+            st.text = Some(text.clone());
+            match parse(&text) {
+                Ok(p) => {
+                    st.config = Arc::new(p.config);
+                    st.raw = p.raw;
+                    st.problems = p.warnings;
+                    st.broken = false;
+                }
+                Err(problems) => {
+                    tracing::warn!("config edit rejected: {}", list(&problems));
+                    st.problems = problems;
+                    st.broken = true;
+                }
+            }
+            ConfigChange {
+                config: st.config.clone(),
+                problems: st.problems.clone(),
+            }
+        };
+        self.notify(change);
+        true
+    }
+
+    /// Applies `patch` to the raw file, validates and writes. `strict` rejects new unknown keys.
+    fn apply(&self, patch: &Value, strict: bool) -> Result<Arc<Config>, ConfigError> {
+        let _guard = lock(&self.inner.write);
+        let (mut raw, before) = {
+            let st = read(&self.inner.state);
+            if st.broken {
+                // Rewriting now would throw away the hand edit that broke the file.
+                return Err(ConfigError::Invalid(st.problems.clone()));
+            }
+            (st.raw.clone(), st.problems.clone())
+        };
+        merge_patch(&mut raw, patch);
+        let config: Config = serde_json::from_value(raw.clone()).map_err(|e| {
+            ConfigError::Invalid(vec![ConfigProblem {
+                key: None,
+                line: None,
+                message: e.to_string(),
+            }])
+        })?;
+        let errors = config.validate();
+        if !errors.is_empty() {
+            return Err(ConfigError::Invalid(errors));
+        }
+        let warnings = unknown_key_problems(&raw, &to_json(&config));
+        if strict {
+            let new: Vec<_> = warnings
+                .iter()
+                .filter(|w| !before.iter().any(|b| b.key == w.key))
+                .filter_map(|w| w.key.clone())
+                .collect();
+            if let Some(k) = new.into_iter().next() {
+                return Err(ConfigError::BadPath(k));
+            }
+        }
+        let text = render(&config, &raw);
+        write_atomic(&self.inner.path, &text)?;
+        let config = Arc::new(config);
+        let change = {
+            let mut st = write(&self.inner.state);
+            st.config = config.clone();
+            st.raw = raw;
+            st.text = Some(text);
+            st.problems = warnings;
+            ConfigChange {
+                config: config.clone(),
+                problems: st.problems.clone(),
+            }
+        };
+        self.notify(change);
+        Ok(config)
+    }
+
+    fn notify(&self, change: ConfigChange) {
+        lock(&self.inner.subscribers).retain(|tx| tx.send(change.clone()).is_ok());
+    }
+}
+
+#[async_trait]
+impl ConfigApi for ConfigStore {
+    fn current(&self) -> Arc<Config> {
+        read(&self.inner.state).config.clone()
+    }
+
+    async fn patch(&self, patch: Value) -> Result<Arc<Config>, ConfigError> {
+        self.apply(&patch, false)
+    }
+
+    fn watch(&self) -> flume::Receiver<ConfigChange> {
+        let (tx, rx) = flume::unbounded();
+        lock(&self.inner.subscribers).push(tx);
+        rx
+    }
+
+    fn problems(&self) -> Vec<ConfigProblem> {
+        read(&self.inner.state).problems.clone()
+    }
+
+    fn get(&self, path: &str) -> Option<Value> {
+        let st = read(&self.inner.state);
+        let typed = to_json(&st.config);
+        lookup(&typed, path)
+            .or_else(|| lookup(&st.raw, path))
+            .cloned()
+    }
+
+    /// Unlike a raw patch, a path that is not a config key is refused.
+    async fn set(&self, path: &str, value: Value) -> Result<Arc<Config>, ConfigError> {
+        let current = to_json(&self.current());
+        let patch = patch_for_path(&current, path, value)?;
+        self.apply(&patch, true)
+    }
+}
+
+fn read<T>(l: &RwLock<T>) -> std::sync::RwLockReadGuard<'_, T> {
+    l.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn write<T>(l: &RwLock<T>) -> std::sync::RwLockWriteGuard<'_, T> {
+    l.write().unwrap_or_else(|e| e.into_inner())
+}
+
+fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn to_json(c: &Config) -> Value {
+    // Config is plain data with string keys; serialising it cannot fail.
+    serde_json::to_value(c).unwrap_or(Value::Null)
+}
+
+/// One line for a banner or log: `line 4: orchestrator.max_parallel_agents: must be at least 1`.
+pub fn describe(p: &ConfigProblem) -> String {
+    let mut s = String::new();
+    if let Some(l) = p.line {
+        s.push_str(&format!("line {l}: "));
+    }
+    if let Some(k) = &p.key {
+        s.push_str(&format!("{k}: "));
+    }
+    s.push_str(&p.message);
+    s
+}
+
+fn list(problems: &[ConfigProblem]) -> String {
+    problems.iter().map(describe).collect::<Vec<_>>().join("; ")
+}
+
+/// Parses and validates file text. Errors leave the caller's config as it was.
+fn parse(text: &str) -> Result<Parsed, Vec<ConfigProblem>> {
+    let text = if text.trim().is_empty() { "{}" } else { text };
+    let syntax = |e: serde_saphyr::Error| ConfigProblem {
+        key: None,
+        line: e.location().map(|l| l.line() as u32),
+        message: first_line(&e.without_snippet().to_string()),
+    };
+    let config: Config = serde_saphyr::from_str(text).map_err(|e| vec![syntax(e)])?;
+    let raw: Value = serde_saphyr::from_str(text).map_err(|e| vec![syntax(e)])?;
+    if !raw.is_object() {
+        return Err(vec![ConfigProblem {
+            key: None,
+            line: Some(1),
+            message: "the file must be a mapping of sections such as `app:`".into(),
+        }]);
+    }
+    let errors: Vec<_> = config
+        .validate()
+        .into_iter()
+        .map(|mut p| {
+            p.line = p.key.as_deref().and_then(|k| find_line(text, k));
+            p
+        })
+        .collect();
+    if !errors.is_empty() {
+        return Err(errors);
+    }
+    let warnings = unknown_key_problems(&raw, &to_json(&config))
+        .into_iter()
+        .map(|mut p| {
+            p.line = p.key.as_deref().and_then(|k| find_line(text, k));
+            p
+        })
+        .collect();
+    Ok(Parsed {
+        config,
+        raw,
+        warnings,
+    })
+}
+
+fn first_line(s: &str) -> String {
+    s.lines().next().unwrap_or_default().trim().to_owned()
+}
+
+fn unknown_key_problems(raw: &Value, typed: &Value) -> Vec<ConfigProblem> {
+    let mut keys = Vec::new();
+    unknown_keys(raw, typed, "", &mut keys);
+    keys.into_iter()
+        .map(|k| ConfigProblem {
+            message: "unknown key; kept in the file but not used".into(),
+            key: Some(k),
+            line: None,
+        })
+        .collect()
+}
+
+fn unknown_keys(raw: &Value, typed: &Value, prefix: &str, out: &mut Vec<String>) {
+    let join = |k: &str| {
+        if prefix.is_empty() {
+            k.to_owned()
+        } else {
+            format!("{prefix}.{k}")
+        }
+    };
+    match (raw, typed) {
+        (Value::Object(r), Value::Object(t)) => {
+            for (k, rv) in r {
+                match t.get(k) {
+                    Some(tv) => unknown_keys(rv, tv, &join(k), out),
+                    None if !rv.is_null() => out.push(join(k)),
+                    None => {}
+                }
+            }
+        }
+        (Value::Array(r), Value::Array(t)) => {
+            for (i, (rv, tv)) in r.iter().zip(t).enumerate() {
+                unknown_keys(rv, tv, &join(&i.to_string()), out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// RFC 7396 JSON merge patch.
+pub fn merge_patch(target: &mut Value, patch: &Value) {
+    let Value::Object(p) = patch else {
+        *target = patch.clone();
+        return;
+    };
+    if !target.is_object() {
+        *target = Value::Object(Map::new());
+    }
+    if let Value::Object(t) = target {
+        for (k, v) in p {
+            if v.is_null() {
+                t.remove(k);
+            } else {
+                merge_patch(t.entry(k.clone()).or_insert(Value::Null), v);
+            }
+        }
+    }
+}
+
+fn segments(path: &str) -> Result<Vec<&str>, ConfigError> {
+    let segs: Vec<&str> = path.split('.').collect();
+    if path.is_empty() || segs.iter().any(|s| s.is_empty()) {
+        return Err(ConfigError::BadPath(path.to_owned()));
+    }
+    Ok(segs)
+}
+
+/// The value at a dotted path; numeric segments index lists. Keys containing dots need a patch.
+pub fn lookup<'a>(v: &'a Value, path: &str) -> Option<&'a Value> {
+    if path.is_empty() {
+        return Some(v);
+    }
+    path.split('.').try_fold(v, |cur, seg| match cur {
+        Value::Object(m) => m.get(seg),
+        Value::Array(a) => a.get(seg.parse::<usize>().ok()?),
+        _ => None,
+    })
+}
+
+/// A merge patch that sets `path` to `value` in `current`. Lists are replaced whole,
+/// because a merge patch cannot address one element.
+pub fn patch_for_path(current: &Value, path: &str, value: Value) -> Result<Value, ConfigError> {
+    let segs = segments(path)?;
+    let bad = || ConfigError::BadPath(path.to_owned());
+
+    fn replace(cur: Option<&Value>, segs: &[&str], value: Value) -> Option<Value> {
+        let Some((seg, rest)) = segs.split_first() else {
+            return Some(value);
+        };
+        match cur {
+            Some(Value::Array(a)) => {
+                let i: usize = seg.parse().ok()?;
+                let mut a = a.clone();
+                if i < a.len() {
+                    a[i] = replace(a.get(i), rest, value)?;
+                } else if i == a.len() {
+                    a.push(replace(None, rest, value)?);
+                } else {
+                    return None;
+                }
+                Some(Value::Array(a))
+            }
+            Some(Value::Object(m)) => {
+                let mut m = m.clone();
+                let child = replace(m.get(*seg), rest, value)?;
+                m.insert((*seg).to_owned(), child);
+                Some(Value::Object(m))
+            }
+            None | Some(Value::Null) => {
+                let child = replace(None, rest, value)?;
+                Some(Value::Object(Map::from_iter([((*seg).to_owned(), child)])))
+            }
+            Some(_) => None,
+        }
+    }
+
+    fn build(cur: Option<&Value>, segs: &[&str], value: Value) -> Option<Value> {
+        let Some((seg, rest)) = segs.split_first() else {
+            return Some(value);
+        };
+        match cur {
+            Some(Value::Array(_)) => replace(cur, segs, value),
+            Some(Value::Object(m)) => {
+                let child = build(m.get(*seg), rest, value)?;
+                Some(Value::Object(Map::from_iter([((*seg).to_owned(), child)])))
+            }
+            None | Some(Value::Null) => {
+                let child = build(None, rest, value)?;
+                Some(Value::Object(Map::from_iter([((*seg).to_owned(), child)])))
+            }
+            Some(_) => None,
+        }
+    }
+
+    build(Some(current), &segs, value).ok_or_else(bad)
+}
+
+/// The 1-based line of a dotted key in block-style YAML, or of its nearest found parent.
+fn find_line(text: &str, key: &str) -> Option<u32> {
+    let lines: Vec<&str> = text.lines().collect();
+    let indent = |l: &str| l.len() - l.trim_start().len();
+    let skip = |l: &str| {
+        let t = l.trim_start();
+        t.is_empty() || t.starts_with('#')
+    };
+    let mut found: Option<usize> = None;
+    let mut start = 0;
+    let mut parent: isize = -1;
+    for seg in key.split('.') {
+        let mut hit = None;
+        if let Ok(n) = seg.parse::<usize>() {
+            let mut count = 0;
+            let mut item_indent = None;
+            for (i, l) in lines.iter().enumerate().skip(start) {
+                if skip(l) {
+                    continue;
+                }
+                let ind = indent(l) as isize;
+                if ind <= parent && !l.trim_start().starts_with('-') {
+                    break;
+                }
+                if l.trim_start().starts_with('-') && *item_indent.get_or_insert(ind) == ind {
+                    if count == n {
+                        hit = Some((i, ind));
+                        break;
+                    }
+                    count += 1;
+                }
+            }
+            let (i, ind) = hit?;
+            found = Some(i);
+            start = i;
+            parent = ind;
+        } else {
+            let mut child = None;
+            for (i, l) in lines.iter().enumerate().skip(start) {
+                if skip(l) {
+                    continue;
+                }
+                let t = l.trim_start();
+                let (content, eff) = match t.strip_prefix("- ") {
+                    Some(rest) => (rest, indent(l) as isize + 2),
+                    None => (t, indent(l) as isize),
+                };
+                if eff <= parent {
+                    break;
+                }
+                if *child.get_or_insert(eff) == eff && content.starts_with(&format!("{seg}:")) {
+                    hit = Some((i, eff));
+                    break;
+                }
+            }
+            let Some((i, eff)) = hit else {
+                return found.map(|i| i as u32 + 1);
+            };
+            found = Some(i);
+            start = i + 1;
+            parent = eff;
+        }
+    }
+    found.map(|i| i as u32 + 1)
+}
+
+/// The template's header and the comment block above each top-level key.
+fn template_comments() -> (String, BTreeMap<String, String>) {
+    let mut header = String::new();
+    let mut sections = BTreeMap::new();
+    let mut block = String::new();
+    let mut in_header = true;
+    for l in DEFAULT_CONFIG_YAML.lines() {
+        if l.starts_with('#') {
+            block.push_str(l);
+            block.push('\n');
+        } else if l.trim().is_empty() {
+            if in_header {
+                header = std::mem::take(&mut block);
+                in_header = false;
+            }
+            block.clear();
+        } else if let Some((key, _)) = l.split_once(':').filter(|_| !l.starts_with(' ')) {
+            sections.insert(key.to_owned(), std::mem::take(&mut block));
+        }
+    }
+    (header, sections)
+}
+
+fn to_yaml<T: serde::Serialize>(v: &T) -> String {
+    serde_saphyr::to_string(v).unwrap_or_default()
+}
+
+/// The file text for `config`, keeping unknown keys from `raw` and the template's comments.
+fn render(config: &Config, raw: &Value) -> String {
+    let (header, comments) = template_comments();
+    let typed = to_json(config);
+    let mut out = header;
+    let mut section = |key: &str, yaml: String| {
+        out.push('\n');
+        if let Some(c) = comments.get(key) {
+            out.push_str(c);
+        }
+        let yaml = yaml.trim_end();
+        if yaml.contains('\n') || yaml.starts_with("- ") {
+            out.push_str(&format!("{key}:\n"));
+            for l in yaml.lines() {
+                out.push_str(&format!("  {l}\n"));
+            }
+        } else {
+            out.push_str(&format!("{key}: {yaml}\n"));
+        }
+    };
+    for key in SECTIONS {
+        let r = raw.get(key);
+        let mut unknown = Vec::new();
+        if let (Some(r), Some(t)) = (r, typed.get(key)) {
+            unknown_keys(r, t, "", &mut unknown);
+        }
+        let yaml = match (unknown.is_empty(), r) {
+            (false, Some(r)) => to_yaml(r),
+            _ => match key {
+                "app" => to_yaml(&config.app),
+                "orchestrator" => to_yaml(&config.orchestrator),
+                "agents" => to_yaml(&config.agents),
+                "repos" => to_yaml(&config.repos),
+                "integrations" => to_yaml(&config.integrations),
+                "pipelines" => to_yaml(&config.pipelines),
+                "keymap" => to_yaml(&config.keymap),
+                "notifications" => to_yaml(&config.notifications),
+                _ => to_yaml(&config.data),
+            },
+        };
+        section(key, yaml);
+    }
+    if let Value::Object(m) = raw {
+        for (k, v) in m.iter().filter(|(k, _)| !SECTIONS.contains(&k.as_str())) {
+            section(k, to_yaml(v));
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::time::Duration;
+
+    fn store() -> (tempfile::TempDir, ConfigStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let s = ConfigStore::open(dir.path().join("config.yaml")).unwrap();
+        (dir, s)
+    }
+
+    fn block_on<F: std::future::Future>(f: F) -> F::Output {
+        // The patch future never awaits, so one poll completes it.
+        let mut f = std::pin::pin!(f);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match f.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(v) => v,
+            std::task::Poll::Pending => panic!("future did not complete"),
+        }
+    }
+
+    #[test]
+    fn template_parses_to_defaults() {
+        let p = parse(DEFAULT_CONFIG_YAML).unwrap();
+        assert_eq!(p.config, Config::default());
+        assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    }
+
+    #[test]
+    fn sections_cover_every_config_key() {
+        let Value::Object(m) = to_json(&Config::default()) else {
+            panic!()
+        };
+        for k in m.keys() {
+            assert!(SECTIONS.contains(&k.as_str()), "{k} missing from SECTIONS");
+        }
+    }
+
+    #[test]
+    fn missing_file_is_created_with_comments_and_loads_cleanly() {
+        let (dir, s) = store();
+        let text = std::fs::read_to_string(dir.path().join("config.yaml")).unwrap();
+        assert!(text.starts_with("# pabrica config"));
+        assert_eq!(*s.current(), Config::default());
+        assert!(s.problems().is_empty());
+    }
+
+    #[test]
+    fn patch_round_trips_through_the_file() {
+        let (dir, s) = store();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let patched = block_on(s.patch(json!({
+            "orchestrator": { "max_parallel_agents": 1 },
+            "app": { "theme": { "light": "pabrica-light", "dark": "pabrica-dark" } },
+            "repos": [{ "id": "pabrica", "path": repo, "isolation": "in_place" }],
+            "agents": { "models": { "develop": "opus" } },
+        })))
+        .unwrap();
+        assert_eq!(patched.orchestrator.max_parallel_agents, 1);
+        let text = std::fs::read_to_string(s.path()).unwrap();
+        assert!(text.contains("# The work queue."), "{text}");
+        let reopened = ConfigStore::open(s.path()).unwrap();
+        assert_eq!(*reopened.current(), *patched);
+        assert!(reopened.problems().is_empty(), "{:?}", reopened.problems());
+    }
+
+    #[test]
+    fn invalid_patch_is_refused_and_not_written() {
+        let (_dir, s) = store();
+        let before = std::fs::read_to_string(s.path()).unwrap();
+        let err = block_on(s.patch(json!({ "orchestrator": { "max_parallel_agents": 0 } })));
+        assert!(matches!(err, Err(ConfigError::Invalid(_))));
+        let err = block_on(s.patch(json!({ "orchestrator": { "max_parallel_agents": "x" } })));
+        assert!(matches!(err, Err(ConfigError::Invalid(_))));
+        assert_eq!(std::fs::read_to_string(s.path()).unwrap(), before);
+        assert_eq!(s.current().orchestrator.max_parallel_agents, 3);
+    }
+
+    #[test]
+    fn dotted_get_and_set() {
+        let (_dir, s) = store();
+        assert_eq!(s.get("orchestrator.max_active_rows"), Some(json!(2)));
+        assert_eq!(s.get("agents.roster.1.name"), Some(json!("Developer")));
+        assert_eq!(s.get("nope.nothing"), None);
+
+        block_on(s.set("agents.roster.1.model", json!("dynamic"))).unwrap();
+        assert_eq!(
+            s.current().agents.roster[1].model,
+            pabrica_core::ModelPolicy::Dynamic
+        );
+        assert_eq!(s.current().agents.roster.len(), 4);
+
+        block_on(s.set("keymap.new_row", json!("ctrl-n"))).unwrap();
+        assert_eq!(s.current().keymap["new_row"], "ctrl-n");
+        block_on(s.set("agents.claude_path", json!("C:/bin/claude.exe"))).unwrap();
+        assert_eq!(
+            s.get("agents.claude_path"),
+            Some(json!("C:/bin/claude.exe"))
+        );
+
+        let typo = block_on(s.set("orchestrator.max_paralel_agents", json!(2)));
+        assert!(
+            matches!(typo, Err(ConfigError::BadPath(k)) if k == "orchestrator.max_paralel_agents")
+        );
+        assert!(matches!(
+            block_on(s.set("orchestrator..x", json!(1))),
+            Err(ConfigError::BadPath(_))
+        ));
+        assert!(matches!(
+            block_on(s.set("orchestrator.max_active_rows.deeper", json!(1))),
+            Err(ConfigError::BadPath(_))
+        ));
+    }
+
+    #[test]
+    fn unknown_keys_are_kept_with_a_warning() {
+        let (_dir, s) = store();
+        std::fs::write(
+            s.path(),
+            "orchestrator:\n  max_parallel_agents: 2\n  future_knob: 7\nfuture_section:\n  a: 1\n",
+        )
+        .unwrap();
+        assert!(s.reload());
+        assert_eq!(s.current().orchestrator.max_parallel_agents, 2);
+        let keys: Vec<_> = s.problems().into_iter().filter_map(|p| p.key).collect();
+        assert_eq!(keys, ["future_section", "orchestrator.future_knob"]);
+        assert_eq!(s.problems()[1].line, Some(3));
+
+        block_on(s.set("orchestrator.max_active_rows", json!(4))).unwrap();
+        let text = std::fs::read_to_string(s.path()).unwrap();
+        assert!(text.contains("future_knob: 7"), "{text}");
+        assert!(text.contains("future_section:"), "{text}");
+    }
+
+    #[test]
+    fn broken_edit_keeps_last_good_and_reports_the_line() {
+        let (_dir, s) = store();
+        let rx = s.watch();
+        std::fs::write(
+            s.path(),
+            "app:\n  launch_at_login: true\norchestrator:\n  max_parallel_agents: 0\n",
+        )
+        .unwrap();
+        assert!(s.reload());
+        assert!(s.is_broken());
+        assert!(!s.current().app.launch_at_login);
+        let p = &s.problems()[0];
+        assert_eq!(p.key.as_deref(), Some("orchestrator.max_parallel_agents"));
+        assert_eq!(p.line, Some(4));
+        let change = rx.try_recv().unwrap();
+        assert_eq!(change.problems.len(), 1);
+
+        std::fs::write(s.path(), "app:\n  launch_at_login: [oops\n").unwrap();
+        assert!(s.reload());
+        assert!(s.problems()[0].line.is_some(), "{:?}", s.problems());
+
+        // A patch would overwrite the hand edit, so it waits until the file is fixed.
+        let err = block_on(s.patch(json!({ "app": { "start_minimised": true } })));
+        assert!(matches!(err, Err(ConfigError::Invalid(_))));
+
+        std::fs::write(s.path(), "app:\n  launch_at_login: true\n").unwrap();
+        assert!(s.reload());
+        assert!(!s.is_broken());
+        assert!(s.current().app.launch_at_login);
+    }
+
+    #[test]
+    fn broken_file_at_startup_uses_defaults_and_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.yaml");
+        std::fs::write(&path, "orchestrator: [1, 2\n").unwrap();
+        let s = ConfigStore::open(&path).unwrap();
+        assert!(s.is_broken());
+        assert_eq!(*s.current(), Config::default());
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "orchestrator: [1, 2\n"
+        );
+    }
+
+    #[test]
+    fn own_writes_and_unchanged_files_do_not_notify() {
+        let (_dir, s) = store();
+        let rx = s.watch();
+        block_on(s.patch(json!({ "app": { "start_minimised": true } }))).unwrap();
+        assert!(rx.try_recv().is_ok());
+        assert!(!s.reload());
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn file_edit_reaches_subscribers_within_a_second() {
+        let (_dir, s) = store();
+        s.watch_file().unwrap();
+        let rx = s.watch();
+        std::thread::sleep(Duration::from_millis(100));
+        let start = std::time::Instant::now();
+        std::fs::write(s.path(), "orchestrator:\n  max_parallel_agents: 5\n").unwrap();
+        let change = rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert_eq!(change.config.orchestrator.max_parallel_agents, 5);
+    }
+
+    #[test]
+    fn find_line_walks_nested_keys_and_list_items() {
+        let text = "app:\n  theme: x\nagents:\n  roster:\n    - name: A\n      role: tester\n    - name: B\n      model: ''\n";
+        assert_eq!(find_line(text, "app.theme"), Some(2));
+        assert_eq!(find_line(text, "agents.roster.1.name"), Some(7));
+        assert_eq!(find_line(text, "agents.roster.1.model"), Some(8));
+        assert_eq!(find_line(text, "agents.roster.0.role"), Some(6));
+        assert_eq!(find_line(text, "agents.missing"), Some(3));
+        assert_eq!(find_line(text, "nothing"), None);
+    }
+
+    #[test]
+    fn merge_patch_follows_rfc7396() {
+        let mut v = json!({ "a": { "b": 1, "c": 2 }, "d": [1] });
+        merge_patch(&mut v, &json!({ "a": { "b": null, "e": 3 }, "d": [2, 3] }));
+        assert_eq!(v, json!({ "a": { "c": 2, "e": 3 }, "d": [2, 3] }));
+    }
+}

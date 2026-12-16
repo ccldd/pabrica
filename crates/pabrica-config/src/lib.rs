@@ -5,10 +5,12 @@
 mod config;
 mod paths;
 mod secrets;
+mod store;
 mod theme;
 mod watch;
 
 pub use config::*;
 pub use paths::*;
 pub use secrets::*;
+pub use store::*;
 pub use theme::*;

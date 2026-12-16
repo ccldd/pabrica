@@ -1,0 +1,34 @@
+# Built-in light theme. Copy this file under a new `name` to make your own.
+# Fonts: `.SystemUIFont` is the OS UI font; `default` is the platform monospace font.
+# Colours are #rrggbb or #rrggbbaa.
+name: pabrica-light
+appearance: light
+font:
+  ui: .SystemUIFont
+  mono: default
+  size: 14
+colors:
+  background: "#ffffff"
+  surface: "#f5f7fa"
+  border: "#d8dee6"
+  text: "#1f2328"
+  text_muted: "#57606a"
+  accent: "#0969da"
+  selection: "#cfe3ff"
+status:
+  waiting: "#6e7781"
+  in_progress: "#0969da"
+  blocked: "#cf222e"
+  closed: "#1a7f37"
+pr:
+  draft: "#6e7781"
+  open: "#1a7f37"
+  approved: "#0969da"
+  changes_requested: "#9a6700"
+  merged: "#8250df"
+  checks_failed: "#cf222e"
+terminal:
+  foreground: "#1f2328"
+  background: "#ffffff"
+  ansi: ["#24292f", "#cf222e", "#116329", "#4d2d00", "#0969da", "#8250df", "#1b7c83", "#6e7781",
+         "#57606a", "#a40e26", "#1a7f37", "#633c01", "#218bff", "#a475f9", "#3192aa", "#8c959f"]

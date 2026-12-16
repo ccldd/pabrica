@@ -1,0 +1,92 @@
+# pabrica config. Save this file and the running app reloads it within a second.
+# A broken edit is never applied: the app keeps the last good config and shows the error.
+# Tokens never go in this file. They live in the OS keystore under the integration id;
+# set them in Settings or with `pabrica api secret.set`.
+
+# General behaviour.
+#   launch_at_login: start pabrica when you sign in.
+#   start_minimised: start in the tray when launched at login.
+#   theme: a theme name, or { light: pabrica-light, dark: pabrica-dark } to follow the OS.
+#   default_page: board | todo | history | settings
+app:
+  launch_at_login: false
+  start_minimised: false
+  theme: pabrica-dark
+  default_page: board
+
+# The work queue.
+#   auto_start: agents pick up ready work without being told.
+#   max_parallel_agents: most agent sessions running at once (at least 1).
+#   max_active_rows: most rows in flight at once; started rows finish first. 0 means no cap.
+orchestrator:
+  auto_start: true
+  max_parallel_agents: 3
+  max_active_rows: 2
+
+# Agents. You ("me") are always in the roster and are not listed here.
+#   roster: name, role (architect | developer | reviewer | tester | dynamic),
+#     model (a model name, or `dynamic` to use the `models` table), enabled.
+#   context: share of the context window at which a session compacts, and starts fresh.
+#   permission_mode: passed to `claude --permission-mode`.
+#   chat_model: the model for Ask Claude.
+#   claude_path: the `claude` executable; leave out to use PATH.
+#   models: model per task kind for dynamic agents, e.g. `develop: opus`.
+agents:
+  roster:
+    - name: Architect
+      role: architect
+      model: fable
+      enabled: true
+    - name: Developer
+      role: developer
+      model: opus
+      enabled: true
+    - name: Reviewer
+      role: reviewer
+      model: fable
+      enabled: true
+    - name: Tester
+      role: tester
+      model: opus
+      enabled: true
+  context:
+    compact_at: 0.6
+    fresh_at: 0.85
+  permission_mode: acceptEdits
+  chat_model: opus
+  models: {}
+
+# Local repositories agents may work in.
+#   - id: pabrica
+#     path: C:/Dev/pabrica
+#     default_branch: main
+#     isolation: worktree   # worktree | clone | in_place
+repos: []
+
+# Accounts. Each id is also the name of its token in the keystore.
+#   github: id, host, user, auto_track_review_requests, ignore_bot_comments, test_check_pattern
+#   ado: id, base_url, project, api_version, tls_ca_file
+#   gitlab: id, base_url, tls_ca_file
+integrations:
+  github: []
+  ado: []
+  gitlab: []
+
+# Override the task list per row kind (feature, bug, pr_review, work_item, personal),
+# e.g. `bug: [investigate, fix, review]`. Kinds not listed use the built-in pipeline.
+pipelines: {}
+
+# Override shortcuts: action -> keystroke.
+keymap: {}
+
+# Notifications.
+#   per_kind: kind -> in_app | os_toast | off, e.g. `merge_ready: os_toast`.
+#   quiet_hours: { start: "22:00:00", end: "07:00:00" }, or leave out.
+notifications:
+  per_kind: {}
+
+# How long to keep data, in days.
+data:
+  history_retention_days: 180
+  http_cache_days: 30
+  session_events_days: 90

@@ -1,0 +1,34 @@
+# Built-in dark theme. Copy this file under a new `name` to make your own.
+# Fonts: `.SystemUIFont` is the OS UI font; `default` is the platform monospace font.
+# Colours are #rrggbb or #rrggbbaa.
+name: pabrica-dark
+appearance: dark
+font:
+  ui: .SystemUIFont
+  mono: default
+  size: 14
+colors:
+  background: "#0f1419"
+  surface: "#161c24"
+  border: "#263040"
+  text: "#d6dde6"
+  text_muted: "#8a96a6"
+  accent: "#4aa8ff"
+  selection: "#1d3a5c"
+status:
+  waiting: "#8a96a6"
+  in_progress: "#4aa8ff"
+  blocked: "#ff5c5c"
+  closed: "#5fbf7a"
+pr:
+  draft: "#8a96a6"
+  open: "#5fbf7a"
+  approved: "#4aa8ff"
+  changes_requested: "#ffb454"
+  merged: "#b48cff"
+  checks_failed: "#ff5c5c"
+terminal:
+  foreground: "#d6dde6"
+  background: "#0f1419"
+  ansi: ["#1c2330", "#ff5c5c", "#5fbf7a", "#ffb454", "#4aa8ff", "#b48cff", "#56c8d8", "#d6dde6",
+         "#56627a", "#ff8080", "#8fdca4", "#ffd08a", "#86c5ff", "#cfb3ff", "#8ee3ee", "#ffffff"]

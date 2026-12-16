@@ -1,11 +1,14 @@
 //! The config file's types and the live config interface. Owned by stream S2.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use pabrica_core::{AgentRole, ConfigProblem, ModelPolicy, PipelineTemplates, RepoId};
+use pabrica_core::{
+    AgentRole, Appearance, ConfigProblem, ModelPolicy, NotifyPrefs, Page, PipelineTemplates,
+    ProviderId, RepoId, SecretKey, TaskKind, default_model, default_pipelines,
+};
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -16,25 +19,218 @@ pub struct Config {
     pub agents: AgentsConfig,
     pub repos: Vec<RepoConfig>,
     pub integrations: IntegrationsConfig,
+    /// Overrides of the built-in task lists per row kind; see [`Config::pipeline_templates`].
     pub pipelines: PipelineTemplates,
     /// Action name to keystroke.
     pub keymap: BTreeMap<String, String>,
+    pub notifications: NotifyPrefs,
+    pub data: DataConfig,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+impl Config {
+    /// The built-in pipelines with this file's overrides on top.
+    pub fn pipeline_templates(&self) -> PipelineTemplates {
+        let mut t = default_pipelines();
+        t.0.extend(self.pipelines.0.clone());
+        t
+    }
+
+    pub fn repo(&self, id: &RepoId) -> Option<&RepoConfig> {
+        self.repos.iter().find(|r| &r.id == id)
+    }
+
+    /// Checks the rules a parse cannot: limits, uniqueness, paths. Empty means valid.
+    pub fn validate(&self) -> Vec<ConfigProblem> {
+        let mut out = Vec::new();
+        let mut bad = |key: String, message: String| {
+            out.push(ConfigProblem {
+                key: Some(key),
+                line: None,
+                message,
+            })
+        };
+
+        if self.orchestrator.max_parallel_agents < 1 {
+            bad(
+                "orchestrator.max_parallel_agents".into(),
+                "must be at least 1".into(),
+            );
+        }
+
+        let ctx = &self.agents.context;
+        for (k, v) in [("compact_at", ctx.compact_at), ("fresh_at", ctx.fresh_at)] {
+            if !(v > 0.0 && v <= 1.0) {
+                bad(
+                    format!("agents.context.{k}"),
+                    format!("must be a fraction between 0 and 1, got {v}"),
+                );
+            }
+        }
+        if ctx.compact_at >= ctx.fresh_at {
+            bad(
+                "agents.context.compact_at".into(),
+                "must be lower than agents.context.fresh_at".into(),
+            );
+        }
+        if self.agents.chat_model.trim().is_empty() {
+            bad("agents.chat_model".into(), "model name is empty".into());
+        }
+        for (kind, model) in &self.agents.models {
+            if model.trim().is_empty() {
+                bad(
+                    format!("agents.models.{}", enum_name(kind)),
+                    "model name is empty".into(),
+                );
+            }
+        }
+        let mut names = BTreeSet::new();
+        for (i, a) in self.agents.roster.iter().enumerate() {
+            if a.name.trim().is_empty() {
+                bad(format!("agents.roster.{i}.name"), "name is empty".into());
+            } else if !names.insert(a.name.to_lowercase()) {
+                bad(
+                    format!("agents.roster.{i}.name"),
+                    format!("agent name `{}` is used twice", a.name),
+                );
+            }
+            if let ModelPolicy::Fixed(m) = &a.model
+                && m.trim().is_empty()
+            {
+                bad(
+                    format!("agents.roster.{i}.model"),
+                    "model name is empty; use a model or `dynamic`".into(),
+                );
+            }
+            if a.role == AgentRole::Human {
+                bad(
+                    format!("agents.roster.{i}.role"),
+                    "`human` is reserved for you (\"me\"), who is always in the roster".into(),
+                );
+            }
+        }
+
+        let mut repo_ids = BTreeSet::new();
+        for (i, r) in self.repos.iter().enumerate() {
+            if r.id.0.trim().is_empty() {
+                bad(format!("repos.{i}.id"), "id is empty".into());
+            } else if !repo_ids.insert(r.id.0.clone()) {
+                bad(
+                    format!("repos.{i}.id"),
+                    format!("repo id `{}` is used twice", r.id),
+                );
+            }
+            if !r.path.is_dir() {
+                bad(
+                    format!("repos.{i}.path"),
+                    format!("folder `{}` does not exist", r.path.display()),
+                );
+            }
+        }
+
+        let mut ids = BTreeSet::new();
+        for (key, id) in self.integrations.keyed_ids() {
+            if id.trim().is_empty() {
+                bad(key, "id is empty".into());
+            } else if !ids.insert(id.to_owned()) {
+                bad(key, format!("integration id `{id}` is used twice"));
+            }
+        }
+        for (i, g) in self.integrations.github.iter().enumerate() {
+            if g.host.trim().is_empty() {
+                bad(
+                    format!("integrations.github.{i}.host"),
+                    "host is empty".into(),
+                );
+            }
+        }
+        for (i, a) in self.integrations.ado.iter().enumerate() {
+            if a.base_url.trim().is_empty() {
+                bad(
+                    format!("integrations.ado.{i}.base_url"),
+                    "URL is empty".into(),
+                );
+            }
+            if a.project.trim().is_empty() {
+                bad(
+                    format!("integrations.ado.{i}.project"),
+                    "project is empty".into(),
+                );
+            }
+        }
+        for (i, g) in self.integrations.gitlab.iter().enumerate() {
+            if g.base_url.trim().is_empty() {
+                bad(
+                    format!("integrations.gitlab.{i}.base_url"),
+                    "URL is empty".into(),
+                );
+            }
+        }
+        out
+    }
+}
+
+fn enum_name<T: Serialize>(v: &T) -> String {
+    match serde_json::to_value(v) {
+        Ok(serde_json::Value::String(s)) => s,
+        _ => String::new(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub launch_at_login: bool,
+    /// Start in the tray when launched at login.
     pub start_minimised: bool,
-    /// A theme name; S2 extends this to the `{ light, dark }` form.
-    pub theme: Option<String>,
+    pub theme: ThemeChoice,
+    /// The page shown at launch.
+    pub default_page: Page,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            launch_at_login: false,
+            start_minimised: false,
+            theme: ThemeChoice::default(),
+            default_page: Page::Board,
+        }
+    }
+}
+
+/// `theme: pabrica-dark`, or `theme: { light: pabrica-light, dark: pabrica-dark }` to follow the OS.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum ThemeChoice {
+    Named(String),
+    System { light: String, dark: String },
+}
+
+impl Default for ThemeChoice {
+    fn default() -> Self {
+        Self::Named(crate::theme::BUILTIN_DARK.into())
+    }
+}
+
+impl ThemeChoice {
+    /// The theme to show when the OS appearance is `os`.
+    pub fn name_for(&self, os: Appearance) -> &str {
+        match (self, os) {
+            (Self::Named(n), _) => n,
+            (Self::System { light, .. }, Appearance::Light) => light,
+            (Self::System { dark, .. }, Appearance::Dark) => dark,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrchestratorConfig {
+    /// Agents pick up ready work without being told.
     pub auto_start: bool,
+    /// At least 1.
     pub max_parallel_agents: u32,
+    /// Rows in flight at once; 0 means no cap (decision D10).
     pub max_active_rows: u32,
 }
 
@@ -48,14 +244,53 @@ impl Default for OrchestratorConfig {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AgentsConfig {
+    /// Agents other than you; "me" is always present and is not listed here.
     pub roster: Vec<RosterEntry>,
     pub context: ContextConfig,
-    pub permission_mode: Option<String>,
-    pub chat_model: Option<String>,
+    pub permission_mode: String,
+    pub chat_model: String,
+    /// The `claude` executable; unset means look it up on PATH.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub claude_path: Option<PathBuf>,
+    /// Model per task kind for dynamic agents; kinds not listed use the built-in table.
+    pub models: BTreeMap<TaskKind, String>,
+}
+
+impl Default for AgentsConfig {
+    fn default() -> Self {
+        let agent = |name: &str, role, model: &str| RosterEntry {
+            name: name.into(),
+            role,
+            model: ModelPolicy::Fixed(model.into()),
+            enabled: true,
+        };
+        Self {
+            roster: vec![
+                agent("Architect", AgentRole::Architect, "fable"),
+                agent("Developer", AgentRole::Developer, "opus"),
+                agent("Reviewer", AgentRole::Reviewer, "fable"),
+                agent("Tester", AgentRole::Tester, "opus"),
+            ],
+            context: ContextConfig::default(),
+            permission_mode: "acceptEdits".into(),
+            chat_model: "opus".into(),
+            claude_path: None,
+            models: BTreeMap::new(),
+        }
+    }
+}
+
+impl AgentsConfig {
+    /// The model a dynamic agent uses for `kind`.
+    pub fn model_for(&self, kind: TaskKind) -> String {
+        self.models
+            .get(&kind)
+            .cloned()
+            .unwrap_or_else(|| default_model(kind).to_owned())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,15 +298,21 @@ pub struct RosterEntry {
     pub name: String,
     pub role: AgentRole,
     pub model: ModelPolicy,
-    #[serde(default)]
-    pub enabled: Option<bool>,
+    #[serde(default = "yes")]
+    pub enabled: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContextConfig {
-    pub compact_at: f32,
-    pub fresh_at: f32,
+    /// Share of the context window at which a session is compacted.
+    pub compact_at: f64,
+    /// Share at which a session hands off and starts fresh.
+    pub fresh_at: f64,
 }
 
 impl Default for ContextConfig {
@@ -87,7 +328,7 @@ impl Default for ContextConfig {
 pub struct RepoConfig {
     pub id: RepoId,
     pub path: PathBuf,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_branch: Option<String>,
     #[serde(default)]
     pub isolation: Isolation,
@@ -110,14 +351,52 @@ pub struct IntegrationsConfig {
     pub gitlab: Vec<GitlabAccount>,
 }
 
+impl IntegrationsConfig {
+    /// Every integration id, with the dotted key it sits at.
+    fn keyed_ids(&self) -> Vec<(String, &str)> {
+        let g = self.github.iter().enumerate();
+        let a = self.ado.iter().enumerate();
+        let l = self.gitlab.iter().enumerate();
+        g.map(|(i, x)| (format!("integrations.github.{i}.id"), x.id.as_str()))
+            .chain(a.map(|(i, x)| (format!("integrations.ado.{i}.id"), x.id.as_str())))
+            .chain(l.map(|(i, x)| (format!("integrations.gitlab.{i}.id"), x.id.as_str())))
+            .collect()
+    }
+
+    /// Every configured integration id; each is also its token's [`SecretKey`].
+    pub fn ids(&self) -> Vec<ProviderId> {
+        self.keyed_ids()
+            .into_iter()
+            .map(|(_, id)| ProviderId(id.to_owned()))
+            .collect()
+    }
+}
+
+/// The keystore entry holding an integration's token.
+pub fn secret_key_for(id: &ProviderId) -> SecretKey {
+    SecretKey(id.0.clone())
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GithubAccount {
+    /// Also the token's keystore name, e.g. `github:github.com`.
     pub id: String,
     pub host: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
+    /// PRs that ask for your review become PR review rows.
+    #[serde(default = "yes")]
+    pub auto_track_review_requests: bool,
+    /// Bot review threads create no tasks (decision D12).
     #[serde(default)]
-    pub auto_track_review_requests: Option<bool>,
+    pub ignore_bot_comments: bool,
+    /// A failed check whose name matches this regex is a test failure.
+    #[serde(default = "test_check_pattern")]
+    pub test_check_pattern: String,
+}
+
+fn test_check_pattern() -> String {
+    "(?i)test".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -125,34 +404,73 @@ pub struct AdoAccount {
     pub id: String,
     pub base_url: String,
     pub project: String,
-    #[serde(default)]
-    pub api_version: Option<String>,
-    #[serde(default)]
+    /// Older servers need "5.0".
+    #[serde(default = "ado_api_version")]
+    pub api_version: String,
+    /// A private certificate authority.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_file: Option<PathBuf>,
+}
+
+fn ado_api_version() -> String {
+    "6.0".into()
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GitlabAccount {
     pub id: String,
     pub base_url: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls_ca_file: Option<PathBuf>,
+}
+
+/// Retention limits for the data folder.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DataConfig {
+    pub history_retention_days: u32,
+    pub http_cache_days: u32,
+    /// Session events of closed rows.
+    pub session_events_days: u32,
+}
+
+impl Default for DataConfig {
+    fn default() -> Self {
+        Self {
+            history_retention_days: 180,
+            http_cache_days: 30,
+            session_events_days: 90,
+        }
+    }
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
-    #[error("config is invalid: {0:?}")]
+    #[error("config is invalid: {}", list(.0))]
     Invalid(Vec<ConfigProblem>),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("bad config path `{0}`")]
+    BadPath(String),
     #[error("{0}")]
     Other(String),
 }
 
-/// A file edit or a patch was applied.
+fn list(problems: &[ConfigProblem]) -> String {
+    problems
+        .iter()
+        .map(crate::store::describe)
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// A file edit or a patch was applied, or a file edit was rejected.
 #[derive(Clone, Debug)]
 pub struct ConfigChange {
+    /// The active config: the new one, or the last good one if the edit was rejected.
     pub config: Arc<Config>,
+    /// Problems with the file as it is now; errors mean the edit was not applied.
+    pub problems: Vec<ConfigProblem>,
 }
 
 #[async_trait]
@@ -163,4 +481,101 @@ pub trait ConfigApi: Send + Sync {
     /// File edits and patches.
     fn watch(&self) -> flume::Receiver<ConfigChange>;
     fn problems(&self) -> Vec<ConfigProblem>;
+
+    /// The value at a dotted path such as `orchestrator.max_parallel_agents` or `agents.roster.0.model`.
+    fn get(&self, path: &str) -> Option<serde_json::Value> {
+        let v = serde_json::to_value(&*self.current()).ok()?;
+        crate::store::lookup(&v, path).cloned()
+    }
+
+    /// Sets the value at a dotted path, through [`ConfigApi::patch`].
+    async fn set(&self, path: &str, value: serde_json::Value) -> Result<Arc<Config>, ConfigError> {
+        let current = serde_json::to_value(&*self.current())
+            .map_err(|e| ConfigError::Other(e.to_string()))?;
+        let patch = crate::store::patch_for_path(&current, path, value)?;
+        self.patch(patch).await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid_and_match_the_spec() {
+        let c = Config::default();
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+        assert_eq!(c.orchestrator.max_parallel_agents, 3);
+        assert_eq!(c.orchestrator.max_active_rows, 2);
+        assert!(c.orchestrator.auto_start);
+        assert!(!c.app.launch_at_login);
+        assert_eq!(c.agents.roster.len(), 4);
+        assert_eq!(c.app.theme.name_for(Appearance::Light), "pabrica-dark");
+    }
+
+    #[test]
+    fn model_table_falls_back_to_core_defaults() {
+        let mut a = AgentsConfig::default();
+        assert_eq!(a.model_for(TaskKind::Plan), "fable");
+        assert_eq!(a.model_for(TaskKind::Develop), "opus");
+        a.models.insert(TaskKind::Develop, "sonnet-x".into());
+        assert_eq!(a.model_for(TaskKind::Develop), "sonnet-x");
+    }
+
+    #[test]
+    fn pipeline_overrides_replace_only_their_kind() {
+        use pabrica_core::{PipelineStep, RowKind};
+        let mut c = Config::default();
+        c.pipelines
+            .0
+            .insert(RowKind::Bug, vec![PipelineStep::new(TaskKind::Fix)]);
+        let t = c.pipeline_templates();
+        assert_eq!(t.0[&RowKind::Bug].len(), 1);
+        assert_eq!(t.0[&RowKind::Feature].len(), 6);
+    }
+
+    #[test]
+    fn validation_reports_each_problem_by_key() {
+        let mut c = Config::default();
+        c.orchestrator.max_parallel_agents = 0;
+        c.agents.roster[1].name = "architect".into();
+        c.agents.roster[2].model = ModelPolicy::Fixed(" ".into());
+        c.agents.context.compact_at = 0.9;
+        c.repos.push(RepoConfig {
+            id: "r".into(),
+            path: "/definitely/not/here".into(),
+            default_branch: None,
+            isolation: Isolation::Worktree,
+        });
+        let gh = GithubAccount {
+            id: "github:github.com".into(),
+            host: "github.com".into(),
+            user: None,
+            auto_track_review_requests: true,
+            ignore_bot_comments: false,
+            test_check_pattern: test_check_pattern(),
+        };
+        c.integrations.github = vec![gh.clone(), gh];
+        let keys: Vec<_> = c.validate().into_iter().filter_map(|p| p.key).collect();
+        for k in [
+            "orchestrator.max_parallel_agents",
+            "agents.roster.1.name",
+            "agents.roster.2.model",
+            "agents.context.compact_at",
+            "repos.0.path",
+            "integrations.github.1.id",
+        ] {
+            assert!(keys.iter().any(|x| x == k), "missing {k} in {keys:?}");
+        }
+    }
+
+    #[test]
+    fn theme_choice_follows_the_os() {
+        let t = ThemeChoice::System {
+            light: "l".into(),
+            dark: "d".into(),
+        };
+        assert_eq!(t.name_for(Appearance::Light), "l");
+        assert_eq!(t.name_for(Appearance::Dark), "d");
+    }
 }
