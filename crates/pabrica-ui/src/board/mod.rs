@@ -245,6 +245,10 @@ impl BoardView {
         cx.notify();
     }
 
+    pub fn has_detail(&self) -> bool {
+        self.detail.is_some()
+    }
+
     fn close_detail(&mut self, cx: &mut Context<Self>) {
         self.detail = None;
         self.refocus = true;

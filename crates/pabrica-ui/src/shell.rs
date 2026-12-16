@@ -22,7 +22,7 @@ use pabrica_core::{
 
 use crate::board::BoardView;
 use crate::chat::{ChatPanel, ChatPanelEvent};
-use crate::detail::{DetailEvent, DetailPane, DetailTarget};
+use crate::detail::{DETAIL_MIN_W, DetailEvent, DetailPane, DetailTarget};
 use crate::history::{HistoryPage, OpenEntity};
 use crate::keymap::{
     self, ActiveKeys, AskClaude, Dismiss, FocusSidebar, GoBack, GoForward, NewChat, OpenFeed,
@@ -147,6 +147,8 @@ impl Workspace {
         let settings = cx.new(|cx| SettingsPage::new(engine.clone(), window, cx));
         let chat_panel = cx.new(|cx| ChatPanel::new(engine.clone(), window, cx));
         let subs = vec![
+            // The board opening or closing its detail pane changes how side panels fit.
+            cx.observe(&board, |_, _, cx| cx.notify()),
             cx.subscribe_in(&todo, window, |this, _, ev: &OpenEntity, window, cx| {
                 this.go(Route::Entity(ev.0.clone()), window, cx)
             }),
@@ -689,10 +691,32 @@ fn detail_target(e: Option<&EntityRef>) -> Option<DetailTarget> {
     }
 }
 
-fn side_panel(cx: &Context<Workspace>) -> gpui::Div {
+/// Narrowest the page may get: side panels overlay it rather than squeeze it below this.
+pub const PAGE_MIN_W: f32 = 480.0;
+const FEED_W: f32 = 380.0;
+const CHAT_W: f32 = 420.0;
+
+/// Which side panels (in order, by width) dock beside the page; the rest overlay it from the
+/// right. One docks only while the page keeps `PAGE_MIN_W` and `detail_min` (an open detail
+/// pane's minimum width) still fits.
+pub fn docked(avail: f32, detail_min: f32, panels: &[f32]) -> Vec<bool> {
+    let mut room = avail - PAGE_MIN_W - detail_min;
+    panels
+        .iter()
+        .map(|w| {
+            let fits = *w <= room;
+            if fits {
+                room -= w;
+            }
+            fits
+        })
+        .collect()
+}
+
+fn side_panel(w: f32, cx: &Context<Workspace>) -> gpui::Div {
     let theme = cx.theme();
     v_flex()
-        .w(px(380.0))
+        .w(px(w))
         .flex_none()
         .h_full()
         .p_3()
@@ -711,28 +735,54 @@ fn send(engine: &EngineHandle, cmd: Command, cx: &mut gpui::App) {
 }
 
 impl Render for Workspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let mut main = h_flex().flex_1().min_h(px(0.0)).child(
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let board_detail = self.page == Page::Board && self.board.read(cx).has_detail();
+        let detail_min = if self.detail.is_some() || board_detail {
+            DETAIL_MIN_W
+        } else {
+            0.0
+        };
+        // The page slot holds the board's own detail pane, so it needs room for both.
+        let page_min = PAGE_MIN_W + if board_detail { DETAIL_MIN_W } else { 0.0 };
+        let avail = f32::from(window.viewport_size().width) - self.sidebar.read(cx).width();
+        let mut panels: Vec<(f32, gpui::AnyElement)> = Vec::new();
+        if self.feed_open {
+            panels.push((FEED_W, self.feed.clone().into_any_element()));
+        }
+        if self.chat_open {
+            panels.push((CHAT_W, self.chat_panel.clone().into_any_element()));
+        }
+        let dock = docked(
+            avail,
+            detail_min,
+            &panels.iter().map(|p| p.0).collect::<Vec<_>>(),
+        );
+        let mut row = h_flex().size_full().child(
             div()
                 .flex_1()
                 .h_full()
-                .min_w(px(0.0))
+                .min_w(px(page_min))
                 .child(self.page_view()),
         );
-        if self.feed_open {
-            main = main.child(side_panel(cx).p_0().child(self.feed.clone()));
-        }
         if let Some((pane, _)) = &self.detail {
-            main = main.child(pane.clone());
+            row = row.child(pane.clone());
         }
-        if self.chat_open {
-            main = main.child(
-                side_panel(cx)
-                    .w(px(420.0))
-                    .p_0()
-                    .child(self.chat_panel.clone()),
-            );
+        let mut overlay = h_flex().absolute().top_0().bottom_0().right_0();
+        for ((w, el), docks) in panels.into_iter().zip(dock) {
+            let panel = side_panel(w, cx).p_0().child(el);
+            if docks {
+                row = row.child(panel);
+            } else {
+                overlay = overlay.child(panel.shadow_lg());
+            }
         }
+        let main = div()
+            .relative()
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_hidden()
+            .child(row)
+            .child(overlay);
         let mut root = h_flex()
             .size_full()
             .track_focus(&self.focus)
@@ -809,6 +859,24 @@ mod tests {
             Page::Todo
         );
         assert_eq!(page_of(&row("r1")), Page::Board);
+    }
+
+    #[test]
+    fn side_panels_overlay_rather_than_squeeze_the_board() {
+        // 1400 px window, sidebar open: 1148 px for the page and panels.
+        let avail = 1148.0;
+        assert_eq!(docked(avail, 0.0, &[CHAT_W]), [true], "chat alone docks");
+        assert_eq!(
+            docked(avail, DETAIL_MIN_W, &[CHAT_W]),
+            [false],
+            "chat overlays the detail pane"
+        );
+        assert_eq!(docked(avail, 0.0, &[FEED_W, CHAT_W]), [true, false]);
+        // On a wide screen both fit beside a detail pane and the board keeps its minimum.
+        assert_eq!(
+            docked(2400.0, DETAIL_MIN_W, &[FEED_W, CHAT_W]),
+            [true, true]
+        );
     }
 
     #[test]

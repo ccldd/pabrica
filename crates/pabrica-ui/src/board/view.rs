@@ -60,7 +60,7 @@ pub(super) fn render(
 ) -> impl IntoElement {
     let mut board = v_flex()
         .flex_1()
-        .min_w_0()
+        .min_w(px(crate::shell::PAGE_MIN_W))
         .overflow_hidden()
         .h_full()
         .child(toolbar(this, search, cx));

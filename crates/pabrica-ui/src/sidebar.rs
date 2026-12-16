@@ -155,6 +155,10 @@ impl Sidebar {
         cx.notify();
     }
 
+    pub fn width(&self) -> f32 {
+        if self.collapsed { 52.0 } else { 252.0 }
+    }
+
     /// Marks `page` as current and moves the keyboard cursor onto it, so one row stands out.
     pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
@@ -405,7 +409,7 @@ impl Render for Sidebar {
             }))
             .on_action(cx.listener(|s, _: &OpenSelected, _, cx| s.open(s.cursor, cx)))
             .on_action(cx.listener(|s, _: &TogglePin, _, cx| s.toggle_pin(cx)))
-            .w(px(if collapsed { 52.0 } else { 252.0 }))
+            .w(px(self.width()))
             .flex_none()
             .h_full()
             .p_2()
