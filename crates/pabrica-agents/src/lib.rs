@@ -9,8 +9,11 @@ mod model;
 mod prompt;
 mod pty;
 mod session;
-mod stream;
+pub mod stream;
 
 pub use context::*;
 pub use driver::*;
+pub use model::*;
+pub use prompt::*;
 pub use pty::*;
+pub use session::*;

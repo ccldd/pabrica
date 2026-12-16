@@ -126,4 +126,10 @@ Default roster: Architect (fable), Developer (opus), Reviewer (fable), Tester (o
 
 ## Status
 
-Not started.
+S6 driver done (2026-12-16). In `pabrica-agents`:
+
+- **Done:** `ClaudeDriver` (spawns `claude -p` in stream-json mode behind a `Launcher` trait), `FakeDriver`, stream parser `stream::parse_line` + `StreamState`, session helpers (`apply_event`, `needs_human`, `resume_spec`, `state_after_restart`, `transcript_event`), `ContextPolicy`/`decide`/`ContextMonitor`/`handoff_request`, `ModelTable`/`pick_model`/`default_roster`, `system_rules` and `task_prompt`.
+- **Protocol checked** against Claude Code 2.1.348: `--permission-prompt-tool stdio` is a hidden flag that works; permission prompts arrive as `control_request`/`can_use_tool`; `AskUserQuestion` arrives the same way and becomes `AgentEvent::Question`. Context size is the last main-thread assistant message's input + cache + output tokens; the limit is `modelUsage.*.contextWindow` from the result.
+- **Fixtures:** two real opus turns in `crates/pabrica-agents/tests/fixtures/` (trimmed of local paths and account data).
+- **Acceptance criteria:** 1-5 covered by tests. 6: defaults and `ModelTable` overrides exist, but config has no field for the table yet. 7: `real_claude_turn` exists as an `#[ignore]` test and has not been run.
+- **Left:** a config field for the model table (S2); wiring in the orchestrator (S8).
