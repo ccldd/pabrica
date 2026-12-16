@@ -268,3 +268,9 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - **UI polish (opus) done**, last commit 9575426; 131 ui tests, clippy clean. Board lanes virtualised (200 rows / 2,000 tasks tested); saved board filters (`ui.board.filters`); repo picker on new row; Settings → Pipelines and Notifications (plus Allowed tools under Agents); row Timeline tab; Merge "Not yet" snooze (`task.snooze`); Ctrl+T shell; in-app diagram lightbox (wheel zoom, drag pan, Esc/close/backdrop); work-item pane shows area + links. Screenshots checked by me: lightbox and timeline look right.
   - Decision (agent): the timeline shows each task's current status, since the engine keeps no status history.
 - Forwarded `task.snooze` engine handling to the pipeline follow-up agent.
+
+## 2026-12-17 12:20 — Pipeline follow-up done; verified; batch 5
+- **Pipeline follow-up (opus) done**, commits 63f86ec…1a7f026: `agents.allowed_tools` + `repos[].allowed_tools` (trusted sessions only); roster `count` (Developer, Developer 2, …); branch push to origin after Develop/Fix (never force, never default branch, skips review rows; result as a "Branch push" artifact, failure notifies); send-back reopens Review/Test; one Summary per report; `task.snooze` handled and persisted.
+  - Decision (agent): the branch is pushed even when the repo has an integration account. Flip: remove `Effect::PushBranch` for repos with a provider.
+- **Verified by me:** fmt clean, **555 tests pass, 0 fail**, clippy 0 warnings, tree clean.
+- Spawned (opus): **second read-only review** of everything since 0210757 → `docs/REVIEW-2.md`; **engine follow-up**: finishing slot counting, chained-command prompts, task status history for the timeline, chat compaction.
