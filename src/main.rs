@@ -38,14 +38,16 @@ fn main() -> anyhow::Result<()> {
             if !cli.fake && pabrica_api::focus_running_app(&socket) {
                 return Ok(());
             }
-            // TODO(S0): once the root Cargo.toml depends on pabrica-orchestrator, use
-            // `let app = pabrica_orchestrator::start_from_system()?; let engine = app.handle.clone();`
-            // when `--fake` is off, and keep `app` alive until `run` returns.
-            let engine = pabrica_core::fixtures::FakeEngine::start();
-            if !cli.fake {
-                pabrica_api::spawn_server(engine.clone(), &socket)?;
+            if cli.fake {
+                pabrica_ui::run(pabrica_core::fixtures::FakeEngine::start());
+                return Ok(());
             }
+            // Keep `app` alive until the UI exits: dropping it stops the engine.
+            let app = pabrica_orchestrator::start_from_system()?;
+            let engine = app.handle.clone();
+            pabrica_api::spawn_server(engine.clone(), &socket)?;
             pabrica_ui::run(engine);
+            drop(app);
         }
         Command::Api {
             method,

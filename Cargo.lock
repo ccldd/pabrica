@@ -4751,6 +4751,7 @@ dependencies = [
  "clap",
  "pabrica-api",
  "pabrica-core",
+ "pabrica-orchestrator",
  "pabrica-ui",
 ]
 

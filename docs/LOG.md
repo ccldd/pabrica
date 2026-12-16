@@ -165,3 +165,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Check the stray keystroke incident (03:10 entry).
 
 **Rules:** no `gh auth switch` (push with `GH_TOKEN=$(gh auth token --user ccldd) git push`); no synthetic input; Fable for design only, Opus for everything else, never Sonnet or Haiku.
+
+## 2026-12-17 05:00 — Final cleanup (user asked to stop)
+- S8 engine and UI integration agents finished and pushed (S8 last commit 0e6bc1f; UI e048ea6, 894bbc0, f6560e7).
+- I wired the real engine into `src/main.rs` (`--fake` keeps FakeEngine). Smoke test in a throwaway data folder: `pabrica api row.create` → engine → SQLite → `board.get` returned the row; window ran with "Queue running 0/3".
+- Bugs seen in that run: the app opened on History, and both Todo and History were highlighted in the sidebar.
+- `docs/api.md` is stale (new commands since S9). Fix: `PABRICA_BLESS=1 cargo test -p pabrica-api --test docs`. Its regeneration was stopped mid-run, so check `git diff docs/api.md` first.
+- Not built yet: `chat.*`, `integration.test`, `cache.clear` (engine returns Unsupported); ContextMonitor/ModelTable not wired; keymap overrides; board min width.
+- Stopped all my background work and deleted scratch builds. No processes left running.
