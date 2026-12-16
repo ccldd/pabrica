@@ -37,3 +37,10 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Spawned **S0 Core and scaffold (model: opus)**: full pabrica-core (types, rules, Command/Reply/Event, EngineHandle, FakeEngine), every crate's Cargo.toml and stub files, UI migrated to the new model. Commits and pushes its own work.
 - Working rule for all streams: one shared working tree (no worktrees), each stream only edits files it owns per `docs/PLAN.md`, commits only its own paths, builds/tests its own crate with `-p`.
 - Next once S0 lands: spawn S1 store, S2 config, S3 GitHub, S6 Claude driver, S8 orchestrator, S9 API, S10 UI shell, S11 board in parallel (all opus). Later wave: S4 ADO, S5 GitLab, S7 terminal, S12 todo/history, S13 settings/chat.
+
+## 2026-12-16 22:15 — Correction: no more `gh auth switch`
+- **User stop:** my `gh auth switch --user ccldd` at 21:00 changed the active gh account for every session on this PC. The user switched it back to lindsenC-gallagher. New rule in `docs/MISSION.md` (GitHub account section).
+- Never run `gh auth switch` again. Use `GH_TOKEN=$(gh auth token --user ccldd)` per command, for `gh` and for `git push`/`pull` (the global git helper for github.com is `gh auth git-credential`, which honours `GH_TOKEN`).
+- Checked: without `GH_TOKEN`, the helper returns no credential for username ccldd, so a plain push fails rather than pushing as the work account.
+- Updated `docs/AGENTS.md` push step and messaged the running S0 agent.
+- The CI scope fix for the user changes to: `gh auth refresh -h github.com -s workflow --user ccldd`. I did not run it, because it's interactive and it's their account.
