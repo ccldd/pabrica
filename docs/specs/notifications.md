@@ -12,7 +12,7 @@ pabrica tells you when something needs you, so you do not have to watch the boar
 |---|---|---|---|
 | PR approved, green and mergeable | Action | "Ready to merge: fix-login #482" | Open, Merge, Not yet |
 | Agent asks a question | Action | "Developer asks: which auth library?" | Open, Reply |
-| Agent needs permission | Action | "Tester wants to run `npm install`" | Allow, Deny, Open |
+| Agent needs permission | Action | "Tester wants to run `npm install`" (a cut or multi-line command says "+N more lines"; the body holds the whole command) | Allow, Deny, Open for a short one-line command. Otherwise "Open to review" and Deny, with no one-click Allow |
 | Human review ready | Action | "Ready for your review: export feature" | Open |
 | You are @mentioned | Action | "Sam mentioned you on #482" | Open, Open in browser |
 | Todo reminder | Action | "Reminder: Send KPIs (due 15:00)" | Open, Done, Snooze |

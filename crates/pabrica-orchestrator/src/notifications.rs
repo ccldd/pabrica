@@ -243,16 +243,33 @@ impl State {
                 note: None,
             },
         };
+        let more = detail.trim().lines().count().saturating_sub(1);
+        let open = open_action(EntityRef::Task(task.id.clone()));
+        // A one-click Allow is only safe when the whole command is in the title, uncut.
+        let (title, actions) = if more == 0 && detail.trim().chars().count() <= 80 {
+            let title = format!("{who} wants to run {tool}: {}", first_line(detail));
+            (
+                title,
+                vec![answer("Allow", true), answer("Deny", false), open],
+            )
+        } else {
+            let cut = match more {
+                0 => "cut short".to_owned(),
+                n => format!("+{n} more lines"),
+            };
+            let title = format!("{who} wants to run {tool}: {} ({cut})", first_line(detail));
+            let review = NotificationAction {
+                label: "Open to review".into(),
+                ..open
+            };
+            (title, vec![review, answer("Deny", false)])
+        };
         self.notify(
             NotificationKind::AgentPermission,
-            format!("{who} wants to run {tool}: {}", first_line(detail)),
+            title,
             detail.into(),
             Some(EntityRef::Task(task.id.clone())),
-            vec![
-                answer("Allow", true),
-                answer("Deny", false),
-                open_action(EntityRef::Task(task.id.clone())),
-            ],
+            actions,
             format!("permission:{session}:{request_id}"),
             now,
         );

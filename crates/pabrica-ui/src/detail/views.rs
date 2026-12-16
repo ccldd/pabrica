@@ -487,8 +487,9 @@ fn task_session(
                     div()
                         .text_sm()
                         .text_color(theme.danger)
-                        .child(format!("Wants to run {}: {}", p.tool, p.input)),
+                        .child(format!("Wants to run {}:", p.tool)),
                 )
+                .child(command_block("perm-input", &p.input, cx))
                 .child(
                     h_flex()
                         .gap_2()
@@ -515,12 +516,14 @@ fn task_session(
                 ),
         );
     } else if let Some(BlockReason::PermissionRequest { tool, detail }) = &t.view.task.block {
-        body = body.child(
-            div()
-                .text_sm()
-                .text_color(theme.danger)
-                .child(format!("Wants to run {tool}: {detail}")),
-        );
+        body = body
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(theme.danger)
+                    .child(format!("Wants to run {tool}:")),
+            )
+            .child(command_block("perm-detail", detail, cx));
     }
 
     let mut log = v_flex().gap_1().pt_2();
@@ -747,4 +750,23 @@ pub(super) fn muted(text: &'static str, cx: &Context<DetailPane>) -> Div {
         .text_sm()
         .text_color(cx.theme().muted_foreground)
         .child(text)
+}
+
+/// The whole command a permission request asks for: every line, monospace, scrollable.
+fn command_block(id: &'static str, text: &str, cx: &Context<DetailPane>) -> impl IntoElement {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .max_h(px(240.0))
+        .overflow_y_scroll()
+        .p_2()
+        .rounded_md()
+        .bg(theme.muted)
+        .font_family("monospace")
+        .text_xs()
+        .text_color(theme.foreground)
+        .children(
+            text.lines()
+                .map(|l| div().child(if l.is_empty() { " " } else { l }.to_owned())),
+        )
 }

@@ -1301,7 +1301,8 @@ impl Core {
                     .map_or_else(|| "claude".to_owned(), |p| p.to_string_lossy().into_owned());
                 let mut spec = PtySpec::claude_resume(claude, &t.claude_id, t.cwd, size);
                 if t.untrusted {
-                    spec.args.extend(pabrica_agents::UNTRUSTED_ARGS.map(String::from));
+                    spec.args
+                        .extend(pabrica_agents::UNTRUSTED_ARGS.map(String::from));
                 }
                 spec.env = t.env;
                 (spec, Some(id))

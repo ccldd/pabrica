@@ -115,7 +115,12 @@ fn merge_confirm_and_permissions_are_refused_on_the_socket() {
         let v = serde_json::to_value(&cmd).unwrap();
         let params = v.get("params").cloned().unwrap_or_default();
         let r = c.request(cmd.method(), params).unwrap();
-        assert_eq!(r.error.unwrap().code, ErrorCode::Forbidden, "{}", cmd.method());
+        assert_eq!(
+            r.error.unwrap().code,
+            ErrorCode::Forbidden,
+            "{}",
+            cmd.method()
+        );
     }
 }
 

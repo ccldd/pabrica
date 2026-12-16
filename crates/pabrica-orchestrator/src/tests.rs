@@ -715,6 +715,30 @@ async fn permission_requests_block_and_allow_resumes() {
 }
 
 #[tokio::test]
+async fn a_multi_line_command_is_shown_whole_and_has_no_one_click_allow() {
+    let h = H::new();
+    h.feature("p").await;
+    h.sessions(1).await;
+    let id = h.driver.task_of(0);
+    let command = "cat <<EOF > x\nhello\nEOF\nrm -rf ~";
+    h.driver.emit(0, bash("r1", command));
+    h.status_is(&id, TaskStatus::Blocked).await;
+    let Some(BlockReason::PermissionRequest { detail, .. }) = h.task(&id).await.block else {
+        panic!("not a permission block")
+    };
+    assert_eq!(detail, command);
+    let n = h.notifications().await;
+    let ask = n
+        .iter()
+        .find(|n| n.kind == NotificationKind::AgentPermission)
+        .unwrap();
+    assert!(ask.title.contains("+3 more lines"), "{}", ask.title);
+    assert!(ask.body.contains("rm -rf ~"));
+    let labels: Vec<&str> = ask.actions.iter().map(|a| a.label.as_str()).collect();
+    assert_eq!(labels, ["Open to review", "Deny"]);
+}
+
+#[tokio::test]
 async fn a_crash_retries_once_with_resume_then_blocks() {
     let h = H::new();
     h.feature("crash").await;

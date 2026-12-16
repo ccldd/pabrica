@@ -385,7 +385,10 @@ impl State {
     /// Rows whose checkout holds someone else's code: agents there run read-only.
     pub fn untrusted(&self, row: &Row) -> bool {
         row.kind == RowKind::PrReview
-            || row.pr.as_ref().is_some_and(|p| self.foreign_prs.contains(p))
+            || row
+                .pr
+                .as_ref()
+                .is_some_and(|p| self.foreign_prs.contains(p))
     }
 
     pub(crate) fn kv(&mut self, key: &str, v: serde_json::Value) {

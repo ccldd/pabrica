@@ -743,8 +743,12 @@ impl Command {
     }
 
     /// Methods only the app window may call: "only I merge" (D11) and my own approvals.
-    pub const UI_ONLY: [&'static str; 4] =
-        ["pr.merge", "pr.mark_ready", "app.confirm", "session.permission"];
+    pub const UI_ONLY: [&'static str; 4] = [
+        "pr.merge",
+        "pr.mark_ready",
+        "app.confirm",
+        "session.permission",
+    ];
 
     pub fn ui_only(&self) -> bool {
         Self::UI_ONLY.contains(&self.method())

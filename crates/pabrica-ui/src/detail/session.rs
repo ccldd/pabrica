@@ -34,6 +34,9 @@ pub fn pending_permission(events: &[AgentEventRecord]) -> Option<PendingPermissi
 fn compact_json(v: &serde_json::Value) -> String {
     match v {
         serde_json::Value::String(s) => s.clone(),
+        serde_json::Value::Object(o) if o.get("command").is_some_and(|c| c.is_string()) => {
+            o.get("command").map(compact_json).unwrap_or_default()
+        }
         serde_json::Value::Object(o) if o.len() == 1 => {
             o.values().next().map(compact_json).unwrap_or_default()
         }
@@ -139,6 +142,22 @@ mod tests {
         assert_eq!(p.input, "cargo test");
         let ev = vec![rec(1, ask("r1")), rec(2, reply("r1"))];
         assert_eq!(pending_permission(&ev), None);
+    }
+
+    #[test]
+    fn the_whole_command_is_pending_not_its_json() {
+        let ev = vec![rec(
+            1,
+            TranscriptEvent::PermissionRequest {
+                request_id: "r1".into(),
+                tool: "Bash".into(),
+                input: serde_json::json!({"command": "cat <<EOF > x\nrm -rf ~", "description": "d"}),
+            },
+        )];
+        assert_eq!(
+            pending_permission(&ev).unwrap().input,
+            "cat <<EOF > x\nrm -rf ~"
+        );
     }
 
     #[test]

@@ -700,9 +700,11 @@ mod tests {
             ("pabrica api board.get\ncalc.exe", false),
         ] {
             chats.permission(&id, i, "r".into(), "Bash", json!({ "command": command }));
-            let approved_now = chats.out.controls.drain(..).any(|(_, c)| {
-                matches!(c, AgentControl::PermissionReply { allow: true, .. })
-            });
+            let approved_now = chats
+                .out
+                .controls
+                .drain(..)
+                .any(|(_, c)| matches!(c, AgentControl::PermissionReply { allow: true, .. }));
             assert_eq!(approved_now, approved, "{command}");
         }
         chats.list[i].detail.chat.allow_writes = true;
@@ -713,9 +715,11 @@ mod tests {
             (r#"pabrica api pr.mark_ready '{}'"#, false),
         ] {
             chats.permission(&id, i, "r".into(), "Bash", json!({ "command": command }));
-            let approved_now = chats.out.controls.drain(..).any(|(_, c)| {
-                matches!(c, AgentControl::PermissionReply { allow: true, .. })
-            });
+            let approved_now = chats
+                .out
+                .controls
+                .drain(..)
+                .any(|(_, c)| matches!(c, AgentControl::PermissionReply { allow: true, .. }));
             assert_eq!(approved_now, approved, "{command}");
         }
     }

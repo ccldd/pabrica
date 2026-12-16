@@ -1,6 +1,8 @@
 //! Integration events to tasks, PR and work item linking, row closing, and session outcomes.
 
-use pabrica_agents::{AgentControl, AgentEvent, COMPACT_COMMAND, ContextAction, ContextMonitor, handoff_request};
+use pabrica_agents::{
+    AgentControl, AgentEvent, COMPACT_COMMAND, ContextAction, ContextMonitor, handoff_request,
+};
 use pabrica_core::*;
 
 use crate::persist::Change;
@@ -708,7 +710,7 @@ fn input_summary(input: &serde_json::Value) -> String {
         .and_then(serde_json::Value::as_str)
         .map(str::to_owned)
         .unwrap_or_else(|| input.to_string());
-    crate::state::first_line(&s)
+    s.trim().to_owned()
 }
 
 /// The first `AB#<digits>` in a text.
