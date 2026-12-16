@@ -218,6 +218,42 @@ pub struct Project {
     pub path_with_namespace: String,
 }
 
+/// One of my contributions, from `GET /events?action=commented`.
+#[derive(Debug, Deserialize)]
+pub struct Event {
+    #[serde(default)]
+    pub project_id: Option<u64>,
+    #[serde(default)]
+    pub note: Option<EventNote>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EventNote {
+    #[serde(default)]
+    pub body: String,
+    #[serde(default)]
+    pub noteable_type: Option<String>,
+    #[serde(default)]
+    pub noteable_iid: Option<u64>,
+}
+
+impl Event {
+    /// `(project id, issue iid, body)` when this is a comment on an issue.
+    pub fn issue(&self) -> Option<(u64, u64, &str)> {
+        let n = self.note.as_ref()?;
+        (n.noteable_type.as_deref() == Some("Issue")).then_some((
+            self.project_id?,
+            n.noteable_iid?,
+            n.body.as_str(),
+        ))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct Issue {
+    pub web_url: String,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct GqlResponse {
     #[serde(default)]

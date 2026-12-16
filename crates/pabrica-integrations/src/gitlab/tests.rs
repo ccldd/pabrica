@@ -22,6 +22,7 @@ const JOBS_FAILED: &str =
     "https://gitlab.com/api/v4/projects/77/pipelines/901/jobs?scope%5B%5D=failed&per_page=100";
 const JOBS_ALL: &str = "https://gitlab.com/api/v4/projects/77/pipelines/901/jobs?per_page=100";
 const TODOS: &str = "https://gitlab.com/api/v4/todos?state=pending&per_page=100";
+const EVENTS: &str = "https://gitlab.com/api/v4/events?action=commented&per_page=50";
 const REVIEW: &str = "https://gitlab.com/api/v4/merge_requests?scope=all&state=opened&reviewer_username=riley&per_page=50";
 const AUTHORED: &str =
     "https://gitlab.com/api/v4/merge_requests?scope=created_by_me&state=opened&per_page=50";
@@ -81,7 +82,8 @@ fn quiet(fake: &FakeTransport) {
     fake.on(Method::Get, &format!("{API}/user"), ok("user"))
         .on(Method::Get, TODOS, json(200, "[]"))
         .on(Method::Get, REVIEW, json(200, "[]"))
-        .on(Method::Get, AUTHORED, json(200, "[]"));
+        .on(Method::Get, AUTHORED, json(200, "[]"))
+        .on(Method::Get, EVENTS, json(200, "[]"));
 }
 
 fn hot42() -> Tracked {
@@ -111,6 +113,7 @@ fn approved_by(user: &str) -> HttpResponse {
 async fn first_poll_reports_conditions_threads_mentions_and_discovery() {
     let fake = FakeTransport::new();
     fake.on(Method::Get, &format!("{API}/user"), ok("user"))
+        .on(Method::Get, EVENTS, json(200, "[]"))
         .on(Method::Get, P42, ok("mr_42"))
         .on(Method::Get, &format!("{P42}/approvals"), ok("approvals_42"))
         .on(
@@ -464,7 +467,8 @@ async fn a_mention_todo_fires_once() {
     fake.on(Method::Get, &format!("{API}/user"), ok("user"))
         .on(Method::Get, TODOS, json(200, &one))
         .on(Method::Get, REVIEW, json(200, "[]"))
-        .on(Method::Get, AUTHORED, json(200, "[]"));
+        .on(Method::Get, AUTHORED, json(200, "[]"))
+        .on(Method::Get, EVENTS, json(200, "[]"));
     let gl = provider(&fake);
     let evs = gl.poll(&Tracked::default()).await.unwrap();
     assert_eq!(evs.len(), 1);
@@ -484,7 +488,8 @@ async fn review_requests_can_be_turned_off() {
     let fake = FakeTransport::new();
     fake.on(Method::Get, &format!("{API}/user"), ok("user"))
         .on(Method::Get, TODOS, ok("todos"))
-        .on(Method::Get, AUTHORED, json(200, "[]"));
+        .on(Method::Get, AUTHORED, json(200, "[]"))
+        .on(Method::Get, EVENTS, json(200, "[]"));
     let mut cfg = GitlabConfig::new("gitlab:gitlab.com", "https://gitlab.com");
     cfg.track_review_requests = false;
     let client = GitlabProvider::client(&cfg, fake.clone(), "t", Arc::new(MemoryCache::new()));
@@ -508,7 +513,8 @@ async fn events_survive_a_round_that_fails_later() {
         .on(Method::Get, TODOS, json(502, "bad gateway"))
         .on(Method::Get, TODOS, json(200, "[]"))
         .on(Method::Get, REVIEW, json(200, "[]"))
-        .on(Method::Get, AUTHORED, json(200, "[]"));
+        .on(Method::Get, AUTHORED, json(200, "[]"))
+        .on(Method::Get, EVENTS, json(200, "[]"));
     let gl = provider(&fake);
     let t = Tracked {
         hot_prs: vec![pr("acme/api", 7)],
@@ -930,4 +936,103 @@ async fn discussions_past_the_first_page_are_read() {
     assert_eq!(fake.count(Method::Get, &second), 1);
     assert!(evs.iter().any(|e| matches!(&e.kind,
         EventKind::ReviewThread { thread_id, .. } if thread_id == "d9late")));
+}
+
+#[tokio::test(start_paused = true)]
+async fn my_claude_mentions_on_issues_then_the_bot_reply_become_events() {
+    let issue_note = |id: u64, who: &str, body: &str, at: &str| {
+        serde_json::json!({ "id": id, "body": body, "author": { "username": who },
+            "created_at": at, "system": false })
+    };
+    const ISSUE: &str = "https://gitlab.com/acme/platform/web/-/issues/5";
+    let notes =
+        format!("{API}/projects/acme%2Fplatform%2Fweb/issues/5/notes?sort=asc&per_page=100");
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, &format!("{API}/user"), ok("user"))
+        .on(Method::Get, TODOS, json(200, "[]"))
+        .on(Method::Get, REVIEW, json(200, "[]"))
+        .on(Method::Get, AUTHORED, json(200, "[]"));
+    let events = serde_json::json!([
+        { "project_id": 77, "note": { "body": "@claude why does it loop?", "noteable_type": "Issue", "noteable_iid": 5 } },
+        { "project_id": 77, "note": { "body": "@claude on an MR", "noteable_type": "MergeRequest", "noteable_iid": 42 } },
+        { "project_id": 77, "note": { "body": "no mention here", "noteable_type": "Issue", "noteable_iid": 6 } }
+    ]);
+    fake.on(Method::Get, EVENTS, json(200, &events.to_string()))
+        .on(
+            Method::Get,
+            &format!("{API}/projects/77/issues/5"),
+            json(200, &serde_json::json!({ "web_url": ISSUE }).to_string()),
+        );
+    let old = [
+        issue_note(10, "riley", "@claude old question", "2026-12-16T08:00:00Z"),
+        issue_note(11, "claude", "Old answer", "2026-12-16T08:01:00Z"),
+    ];
+    let mine = issue_note(
+        12,
+        "riley",
+        "@claude why does it loop?",
+        "2026-12-16T09:00:00Z",
+    );
+    let theirs = issue_note(13, "sam", "@claude me too", "2026-12-16T09:01:00Z");
+    let answer = issue_note(
+        14,
+        "claude",
+        "The redirect drops state.",
+        "2026-12-16T09:03:00Z",
+    );
+    let first = serde_json::json!([old[0], old[1], mine, theirs]);
+    let second = serde_json::json!([old[0], old[1], mine, theirs, answer]);
+    fake.on(Method::Get, &notes, json(200, &first.to_string()))
+        .on(Method::Get, &notes, json(200, &second.to_string()));
+    let gl = provider(&fake);
+
+    let evs = gl.poll(&Tracked::default()).await.unwrap();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].target, EntityRef::Url(ISSUE.into()));
+    assert!(
+        matches!(&evs[0].kind, EventKind::ClaudeMention { comment_id, url, .. }
+            if comment_id == "12" && url == &format!("{ISSUE}#note_12")),
+        "only my open mention; the answered one is history and sam's is not mine"
+    );
+    assert_eq!(
+        fake.count(Method::Get, &format!("{API}/projects/77/issues/6")),
+        0
+    );
+
+    // The row now follows the issue, so it is read without the events call.
+    let t = Tracked {
+        issues: vec![ISSUE.into()],
+        ..Default::default()
+    };
+    let evs = gl.poll(&t).await.unwrap();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert!(matches!(
+        &evs[0].kind,
+        EventKind::ClaudeAnswered { comment_id, excerpt, .. }
+            if comment_id == "12" && excerpt == "The redirect drops state."
+    ));
+    assert_eq!(
+        fake.count(Method::Get, EVENTS),
+        1,
+        "events wait for discovery"
+    );
+    assert!(
+        gl.poll(&t).await.unwrap().is_empty(),
+        "nothing is sent twice"
+    );
+}
+
+#[test]
+fn issue_urls_parse_with_sub_paths_and_anchors() {
+    let fake = FakeTransport::new();
+    let p = provider(&fake);
+    assert_eq!(
+        p.issue_of("https://gitlab.com/acme/platform/web/-/issues/5#note_9"),
+        Some(("acme/platform/web".into(), 5))
+    );
+    assert_eq!(
+        p.issue_of("https://gitlab.com/acme/web/-/merge_requests/5"),
+        None
+    );
+    assert_eq!(p.issue_of("https://github.com/acme/web/issues/5"), None);
 }

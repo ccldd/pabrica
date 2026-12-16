@@ -62,6 +62,8 @@ pub struct GitlabConfig {
     pub discovery_interval: Duration,
     /// The Claude bot's username; its reply after my `@claude` comment answers it.
     pub claude_bot: String,
+    /// Watch issues where I asked `@claude` for the bot's answers.
+    pub track_claude_issues: bool,
 }
 
 impl GitlabConfig {
@@ -82,6 +84,7 @@ impl GitlabConfig {
             todos_interval: Duration::from_secs(2 * 60),
             discovery_interval: Duration::from_secs(5 * 60),
             claude_bot: "claude".into(),
+            track_claude_issues: true,
         }
     }
 
@@ -104,6 +107,10 @@ struct State {
     last_cold: Option<Instant>,
     last_todos: Option<Instant>,
     last_discovery: Option<Instant>,
+    /// Issues read at least once by this process; before that, answered mentions are history.
+    issues_seen: crate::provider::SeenKeys,
+    /// Issues where my recent comments asked `@claude`, from the last events read.
+    found_issues: Vec<String>,
 }
 
 pub struct GitlabProvider {
@@ -320,10 +327,114 @@ impl GitlabProvider {
                     at: n.created_at,
                 })
                 .collect();
-            let snaps = self.snapshots.as_ref();
-            let bot = &self.cfg.claude_bot;
-            let (claude, _) = claude_events_once(snaps, &target, &remarks, me, bot, prev.is_none());
-            evs.extend(self.fresh(claude)?);
+            evs.extend(self.claude_fresh(&target, &remarks, me, prev.is_none())?);
+        }
+        Ok(evs)
+    }
+
+    /// New `@claude` events. History found on first sight is marked sent, so a later poll
+    /// does not raise it either.
+    fn claude_fresh(
+        &self,
+        target: &EntityRef,
+        remarks: &[Remark],
+        me: &Identity,
+        first_sight: bool,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let snaps = self.snapshots.as_ref();
+        let bot = &self.cfg.claude_bot;
+        let (events, history) = claude_events_once(snaps, target, remarks, me, bot, first_sight);
+        let mut st = state!(self);
+        for k in history {
+            st.seen.insert(k);
+        }
+        drop(st);
+        self.fresh(events)
+    }
+
+    /// `https://host/sub/group/project/-/issues/5` as `(group/project, 5)` on this instance.
+    fn issue_of(&self, url: &str) -> Option<(String, u64)> {
+        let rest = url.strip_prefix(&self.cfg.base_url)?.strip_prefix('/')?;
+        let (path, tail) = rest.split_once("/-/issues/")?;
+        let iid = tail.split(['#', '?', '/']).next()?.parse().ok()?;
+        Some((path.to_owned(), iid))
+    }
+
+    /// My `@claude` comments on issues and the bot's answers. Issues on the board are read
+    /// every round. When `search` is set, my recent comments (the events API) find issues
+    /// where I asked Claude something, and those are read too.
+    async fn poll_issues(
+        &self,
+        tracked: &Tracked,
+        me: &Identity,
+        search: bool,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        if !self.cfg.track_claude_issues {
+            return Ok(Vec::new());
+        }
+        let mut urls: Vec<String> = tracked
+            .issues
+            .iter()
+            .filter(|u| self.issue_of(u).is_some())
+            .cloned()
+            .collect();
+        if search {
+            let got = self
+                .client
+                .get_json::<Vec<rest::Event>>(CachedRequest::new(
+                    self.api("/events?action=commented&per_page=50"),
+                ))
+                .await?;
+            if !got.from_cache {
+                let mut found = Vec::new();
+                for (project, iid, body) in got.value.iter().filter_map(rest::Event::issue) {
+                    if !crate::diff::mentions_claude(body) {
+                        continue;
+                    }
+                    let url = self.api(&format!("/projects/{project}/issues/{iid}"));
+                    match self.get::<rest::Issue>(url).await {
+                        Ok(issue) if !found.contains(&issue.web_url) => found.push(issue.web_url),
+                        Ok(_) | Err(ProviderError::NotFound(_)) => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                state!(self).found_issues = found;
+            }
+            for u in state!(self).found_issues.clone() {
+                if !urls.contains(&u) {
+                    urls.push(u);
+                }
+            }
+        }
+        let mut evs = Vec::new();
+        for url in urls {
+            let Some((path, iid)) = self.issue_of(&url) else {
+                continue;
+            };
+            let api = self.api(&format!(
+                "/projects/{}/issues/{iid}/notes?sort=asc&per_page=100",
+                encode_path(&path)
+            ));
+            let notes: Vec<rest::Note> = match self.client.get_pages(&api, 100, MAX_PAGES).await {
+                Ok(n) => n,
+                Err(HttpError::Status { status: 404, .. }) => continue,
+                Err(e) => return Err(e.into()),
+            };
+            let remarks: Vec<Remark> = notes
+                .iter()
+                .filter(|n| !n.system)
+                .map(|n| Remark {
+                    id: n.id.to_string(),
+                    author: n.author.username.clone(),
+                    body: n.body.clone(),
+                    url: n.url(&url),
+                    at: n.created_at,
+                })
+                .collect();
+            let first =
+                !tracked.issues.contains(&url) && state!(self).issues_seen.insert(url.clone());
+            let target = EntityRef::Url(url);
+            evs.extend(self.claude_fresh(&target, &remarks, me, first)?);
         }
         Ok(evs)
     }
@@ -464,6 +575,9 @@ impl GitlabProvider {
             }
             if discovery_due {
                 evs.extend(self.discover(tracked, &me).await?);
+            }
+            evs.extend(self.poll_issues(tracked, &me, discovery_due).await?);
+            if discovery_due {
                 state!(self).last_discovery = Some(now);
             }
             Ok::<(), ProviderError>(())
