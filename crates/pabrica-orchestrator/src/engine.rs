@@ -646,6 +646,7 @@ impl Core {
                 self.chats.launch_failed(&chat, epoch, error, now);
             }
             Internal::ChatEvent { chat, epoch, event } => {
+                self.chats.fresh_at = self.state.context_policy.fresh_at;
                 self.chats.on_event(&chat, epoch, event, now)
             }
             Internal::ChatGone { chat, epoch } => {

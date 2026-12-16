@@ -70,6 +70,9 @@ pub struct StoredChat {
     pub detail: ChatDetail,
     #[serde(default)]
     pub claude_session_id: Option<String>,
+    /// A summary of the chat so far, sent first when a full context forced a fresh session.
+    #[serde(default)]
+    pub seed: Option<String>,
 }
 
 #[async_trait]

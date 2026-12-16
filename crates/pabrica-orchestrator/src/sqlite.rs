@@ -418,6 +418,7 @@ mod chat_tests {
                 messages: vec![],
             },
             claude_session_id: Some("c1".into()),
+            seed: None,
         };
         let (a, b) = (chat("a"), chat("b"));
         es.apply(vec![

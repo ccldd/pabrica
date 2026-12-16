@@ -66,20 +66,25 @@ struct Run {
     /// An open ask-the-user request; the next message answers it.
     question: Option<String>,
     next_call: u64,
+    /// The last turn's context use, as a share of the model's limit.
+    context: f32,
 }
 
-#[derive(Default)]
 pub struct Chats {
     list: Vec<StoredChat>,
     runs: HashMap<ChatId, Run>,
     pub out: ChatOut,
+    /// At this share of the context limit, the next message starts a fresh session (config `agents.context.fresh_at`).
+    pub fresh_at: f32,
 }
 
 impl Chats {
     pub fn new(list: Vec<StoredChat>) -> Self {
         Self {
             list,
-            ..Self::default()
+            runs: HashMap::new(),
+            out: ChatOut::default(),
+            fresh_at: pabrica_agents::ContextPolicy::default().fresh_at,
         }
     }
 
@@ -136,6 +141,7 @@ impl Chats {
                 messages: Vec::new(),
             },
             claude_session_id: None,
+            seed: None,
         });
         let i = self.list.len() - 1;
         self.save(i);
@@ -212,12 +218,16 @@ impl Chats {
         } else {
             run.epoch += 1;
             run.starting = true;
+            let prompt = match self.list[i].seed.take() {
+                Some(seed) => format!("{seed}\n\n{turn}"),
+                None => turn,
+            };
             self.out.launches.push(ChatLaunch {
                 chat: id.clone(),
                 epoch: run.epoch,
                 session: self.list[i].detail.chat.session.clone(),
                 resume: self.list[i].claude_session_id.clone(),
-                prompt: turn,
+                prompt,
             });
             None
         };
@@ -378,7 +388,17 @@ impl Chats {
                 }
                 self.finish(id, None, now);
             }
-            AgentEvent::Usage { .. } => {}
+            AgentEvent::Usage {
+                context_tokens,
+                context_limit,
+                ..
+            } => {
+                if let Some(r) = self.runs.get_mut(id)
+                    && context_limit > 0
+                {
+                    r.context = context_tokens as f32 / context_limit as f32;
+                }
+            }
             AgentEvent::TurnEnded {
                 is_error,
                 last_text,
@@ -395,6 +415,7 @@ impl Chats {
                     }
                 });
                 self.finish(id, error, now);
+                self.start_fresh_if_full(id);
             }
             AgentEvent::Exited { .. } => self.gone(id, epoch, now),
         }
@@ -508,6 +529,31 @@ impl Chats {
     }
 
     /// Ends the streamed answer: settles its cards, saves it and tells the UI.
+    /// Near the context limit: end the process, and seed the next one with a summary instead of resuming.
+    fn start_fresh_if_full(&mut self, id: &ChatId) {
+        let Ok(i) = self.index(id) else { return };
+        let Some(run) = self
+            .runs
+            .get_mut(id)
+            .filter(|r| r.context >= self.fresh_at && r.answer.is_none() && r.question.is_none())
+        else {
+            return;
+        };
+        run.context = 0.0;
+        if run.live {
+            self.out.controls.push((id.clone(), AgentControl::Stop));
+        }
+        // Events from the old process no longer count.
+        run.epoch += 1;
+        run.live = false;
+        run.starting = false;
+        run.permissions.clear();
+        let c = &mut self.list[i];
+        c.seed = Some(chat_summary(&c.detail.messages));
+        c.claude_session_id = None;
+        self.save(i);
+    }
+
     fn finish(&mut self, id: &ChatId, error: Option<String>, now: Timestamp) {
         let Some(answer) = self.runs.get_mut(id).and_then(|r| r.answer.take()) else {
             return;
@@ -580,6 +626,41 @@ work out what \"this\" or \"here\" means. Only the newest block is current.
 - Do not edit files in the working folder.
 - Answer in short markdown."
         .to_owned()
+}
+
+/// The opening of a fresh session for a long chat: the newest messages, each cut short, within a fixed size.
+fn chat_summary(messages: &[ChatMessage]) -> String {
+    const CAP: usize = 4_000;
+    let cut = |s: &str, n: usize| {
+        let one: String = s.split_whitespace().collect::<Vec<_>>().join(" ");
+        match one.char_indices().nth(n) {
+            Some((at, _)) => format!("{}…", &one[..at]),
+            None => one,
+        }
+    };
+    let mut lines = Vec::new();
+    let mut size = 0;
+    for m in messages
+        .iter()
+        .rev()
+        .filter(|m| !m.text_md.trim().is_empty())
+    {
+        let line = match m.role {
+            ChatRole::User => format!("- Me: {}", cut(&m.text_md, 300)),
+            _ => format!("- You: {}", cut(&m.text_md, 500)),
+        };
+        size += line.len() + 1;
+        if size > CAP {
+            break;
+        }
+        lines.push(line);
+    }
+    lines.reverse();
+    format!(
+        "This chat grew too long for one session, so it continues in a fresh one. \
+         What we said so far, newest last:\n{}",
+        lines.join("\n")
+    )
 }
 
 /// The turn Claude gets: the screen as a fenced JSON block, then my text.
@@ -788,6 +869,62 @@ mod tests {
                 .any(|(_, c)| matches!(c, AgentControl::PermissionReply { allow: true, .. }));
             assert_eq!(approved_now, approved, "{command}");
         }
+    }
+
+    #[test]
+    fn a_chat_near_its_context_limit_starts_fresh_with_a_summary() {
+        let now = chrono::Utc::now();
+        let mut chats = Chats::new(vec![]);
+        let Reply::Chat(c) = chats.create(now) else {
+            panic!("no chat")
+        };
+        let id = c.chat.id.clone();
+        chats
+            .send(&id, "Why is row 7 blocked?".into(), None, now)
+            .unwrap();
+        let first = chats.out.launches.remove(0);
+        assert!(chats.launched(&id, first.epoch));
+        let ev = |e| (id.clone(), first.epoch, e);
+        for (chat, epoch, e) in [
+            ev(AgentEvent::Started {
+                claude_session_id: "c-1".into(),
+            }),
+            ev(AgentEvent::AssistantText(
+                "It waits on a permission.".into(),
+            )),
+            ev(AgentEvent::Usage {
+                context_tokens: 900,
+                context_limit: 1000,
+                cost_usd: 0.0,
+            }),
+            ev(AgentEvent::TurnEnded {
+                is_error: false,
+                last_text: String::new(),
+            }),
+        ] {
+            chats.on_event(&chat, epoch, e, now);
+        }
+        assert!(
+            chats
+                .out
+                .controls
+                .iter()
+                .any(|(_, c)| *c == AgentControl::Stop)
+        );
+        chats.send(&id, "And row 8?".into(), None, now).unwrap();
+        let next = chats.out.launches.remove(0);
+        assert_eq!(next.resume, None);
+        assert!(
+            next.prompt.starts_with("This chat grew too long"),
+            "{}",
+            next.prompt
+        );
+        assert!(next.prompt.contains("- Me: Why is row 7 blocked?"));
+        assert!(next.prompt.contains("- You: It waits on a permission."));
+        assert!(next.prompt.ends_with("And row 8?"));
+        // The old process's exit is not this chat's problem any more.
+        chats.on_event(&id, first.epoch, AgentEvent::Exited { code: Some(0) }, now);
+        assert!(chats.runs[&id].starting);
     }
 
     #[test]
