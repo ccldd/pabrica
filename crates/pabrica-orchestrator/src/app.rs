@@ -124,6 +124,7 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
         secrets: Some(secrets),
         themes: Some(Arc::new(themes)),
         ptys: Arc::new(OsPtys),
+        connector: Arc::new(HttpConnector),
         options: EngineOptions {
             tick: Duration::from_secs(5),
             poll_every: Some(Duration::from_secs(60)),

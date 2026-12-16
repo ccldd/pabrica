@@ -30,6 +30,8 @@ pub struct EngineDeps {
     pub secrets: Option<Arc<dyn SecretStore>>,
     pub themes: Option<Arc<dyn ThemeApi>>,
     pub ptys: Arc<dyn Ptys>,
+    /// Builds throwaway providers for `integration.test`.
+    pub connector: Arc<dyn crate::Connector>,
     pub options: EngineOptions,
 }
 
@@ -736,8 +738,22 @@ impl Core {
                 Err(e) => Err(EngineError::new(ErrorCode::Internal, e.to_string())),
             },
             AttachmentAdd { todo, name, bytes } => self.attach(todo, name, bytes).await,
-            IntegrationTest { .. }
-            | CacheClear
+            IntegrationTest { draft } => {
+                let deps = self.deps.clone();
+                tokio::spawn(async move {
+                    let cfg = deps.config.current();
+                    let secrets = deps.secrets.as_deref();
+                    let connector = deps.connector.as_ref();
+                    let r = crate::connect::test_draft(connector, secrets, &cfg, &draft)
+                        .await
+                        .map(Reply::Identity)
+                        .map_err(|m| EngineError::new(ErrorCode::Remote, m));
+                    let _ = reply.send(r);
+                });
+                return;
+            }
+            IntegrationStatus => Ok(self.integration_status()),
+            CacheClear
             | ChatList
             | ChatCreate
             | ChatGet { .. }
@@ -785,6 +801,41 @@ impl Core {
             }
             let _ = reply.send(r.map(|_| Reply::Ok));
         });
+    }
+
+    /// Live health, plus a line for each configured account that is not connected.
+    fn integration_status(&self) -> Reply {
+        let mut list: Vec<IntegrationHealth> = self.state.health.values().cloned().collect();
+        for id in self.deps.config.current().integrations.ids() {
+            if list.iter().any(|h| h.id == id) {
+                continue;
+            }
+            let running = self.provider(&id).is_some();
+            let (state, message) = if running {
+                (HealthState::Unreachable, "Not checked yet")
+            } else {
+                (
+                    HealthState::AuthFailed,
+                    "Not connected: save a token, then restart pabrica",
+                )
+            };
+            let identity = self
+                .state
+                .identities
+                .iter()
+                .find(|i| i.provider == id)
+                .map(|i| i.login.clone());
+            list.push(IntegrationHealth {
+                id,
+                state,
+                identity,
+                last_poll: None,
+                rate: None,
+                message: Some(message.into()),
+            });
+        }
+        list.sort_by(|a, b| a.id.cmp(&b.id));
+        Reply::Integrations(list)
     }
 
     fn config_applied(

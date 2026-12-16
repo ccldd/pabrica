@@ -10,7 +10,9 @@ use pabrica_agents::{
     AgentControl, AgentDriver, AgentError, AgentEvent, PtyHandle, PtyInput, PtySpec, SessionHandle,
     SessionSpec,
 };
-use pabrica_config::{Config, ConfigApi, ConfigChange, ConfigError, RepoConfig};
+use pabrica_config::{
+    Config, ConfigApi, ConfigChange, ConfigError, MemorySecretStore, RepoConfig, SecretStore,
+};
 use pabrica_core::*;
 use pabrica_integrations::{Provider, ProviderAction, ProviderError, Tracked};
 
@@ -115,6 +117,8 @@ impl Workspaces for Arc<FakeWorkspaces> {
 struct FakeProvider {
     details: Arc<Mutex<HashMap<PrRef, PrDetail>>>,
     actions: Arc<Mutex<Vec<ProviderAction>>>,
+    /// Refuses every sign-in, like a bad token.
+    refuse: bool,
 }
 
 #[async_trait]
@@ -123,6 +127,9 @@ impl Provider for FakeProvider {
         "github:github.com".into()
     }
     async fn identity(&self) -> Result<Identity, ProviderError> {
+        if self.refuse {
+            return Err(ProviderError::Auth);
+        }
         Ok(Identity {
             provider: self.id(),
             login: "ccldd".into(),
@@ -240,6 +247,27 @@ struct H {
     provider: FakeProvider,
     notifier: Arc<RecordingNotifier>,
     clock: Arc<FakeClock>,
+    secrets: Arc<MemorySecretStore>,
+    connector: FakeConnector,
+}
+
+/// Records the tokens it is given; "bad" is refused at sign-in.
+#[derive(Clone, Default)]
+struct FakeConnector(Arc<Mutex<Vec<(ProviderId, String)>>>);
+
+impl Connector for FakeConnector {
+    fn connect(
+        &self,
+        id: ProviderId,
+        _draft: &IntegrationDraft,
+        token: &str,
+    ) -> Result<Arc<dyn Provider>, ProviderError> {
+        self.0.lock().unwrap().push((id, token.to_owned()));
+        Ok(Arc::new(FakeProvider {
+            refuse: token == "bad",
+            ..FakeProvider::default()
+        }))
+    }
 }
 
 fn config() -> Config {
@@ -268,6 +296,8 @@ impl H {
         let notifier = Arc::new(RecordingNotifier::default());
         let clock = Arc::new(FakeClock::new(t0()));
         let ptys = FakePtys::default();
+        let secrets = Arc::new(MemorySecretStore::new());
+        let connector = FakeConnector::default();
         let running = Engine::spawn(EngineDeps {
             store: store.clone(),
             config: Arc::new(TestConfig(Mutex::new(Arc::new(cfg)))),
@@ -277,9 +307,10 @@ impl H {
             clock: clock.clone(),
             notifier: notifier.clone(),
             autostart: Arc::new(MemoryAutostart::default()),
-            secrets: None,
+            secrets: Some(secrets.clone()),
             themes: None,
             ptys: Arc::new(ptys.clone()),
+            connector: Arc::new(connector.clone()),
             options: EngineOptions {
                 tick: Duration::from_secs(3600),
                 poll_every: None,
@@ -297,6 +328,8 @@ impl H {
             provider,
             notifier,
             clock,
+            secrets,
+            connector,
         }
     }
 
@@ -1043,4 +1076,71 @@ async fn take_over_pauses_the_agent_and_hands_back_on_exit() {
     h.sessions(2).await;
     assert_eq!(h.driver.spec(1).resume.as_deref(), Some("claude-1"));
     assert_eq!(h.driver.task_of(1), task);
+}
+
+fn with_github_account() -> Config {
+    let mut c = config();
+    c.integrations.github.push(
+        serde_json::from_value(serde_json::json!({"id": "github:work", "host": "github.com"}))
+            .unwrap(),
+    );
+    c
+}
+
+fn github_draft(token: &str) -> IntegrationDraft {
+    IntegrationDraft::Github {
+        host: "github.com".into(),
+        token: token.into(),
+    }
+}
+
+#[tokio::test]
+async fn integration_test_uses_the_typed_token_then_the_saved_one() {
+    let h = H::with(
+        Arc::new(MemoryStore::new()),
+        LiveDriver::default(),
+        with_github_account(),
+    );
+    let test = |t: &str| {
+        h.engine.call(Command::IntegrationTest {
+            draft: github_draft(t),
+        })
+    };
+    match test("typed").await {
+        Ok(Reply::Identity(me)) => assert_eq!(me.login, "ccldd"),
+        r => panic!("{r:?}"),
+    }
+    // Blank and nothing saved: a clear message, no connection attempt.
+    let err = test(" ").await.unwrap_err();
+    assert!(err.message.contains("No token"), "{}", err.message);
+
+    h.secrets
+        .set(&SecretKey("github:work".into()), "saved")
+        .unwrap();
+    assert!(matches!(test("").await, Ok(Reply::Identity(_))));
+    let err = test("bad").await.unwrap_err();
+    assert!(err.message.contains("refused the token"), "{}", err.message);
+
+    let seen = h.connector.0.lock().unwrap().clone();
+    let tokens: Vec<&str> = seen.iter().map(|(_, t)| t.as_str()).collect();
+    assert_eq!(tokens, ["typed", "saved", "bad"]);
+    assert!(seen.iter().all(|(id, _)| id.0 == "github:work"));
+}
+
+#[tokio::test]
+async fn integration_status_lists_accounts_that_are_not_connected() {
+    let h = H::with(
+        Arc::new(MemoryStore::new()),
+        LiveDriver::default(),
+        with_github_account(),
+    );
+    match h.call(Command::IntegrationStatus).await {
+        Reply::Integrations(list) => {
+            assert_eq!(list.len(), 1);
+            assert_eq!(list[0].id.0, "github:work");
+            assert_eq!(list[0].state, HealthState::AuthFailed);
+            assert!(list[0].message.as_deref().unwrap().contains("save a token"));
+        }
+        r => panic!("{r:?}"),
+    }
 }

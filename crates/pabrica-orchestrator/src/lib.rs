@@ -5,6 +5,7 @@
 mod app;
 mod autostart;
 mod clock;
+mod connect;
 mod engine;
 mod events;
 mod notifications;
@@ -19,6 +20,7 @@ mod workspace;
 pub use app::{App, start as start_app, start_from_system};
 pub use autostart::*;
 pub use clock::*;
+pub use connect::{Connector, HttpConnector};
 pub use engine::*;
 pub use notifier::*;
 pub use persist::*;
