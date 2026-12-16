@@ -8,6 +8,8 @@ license.workspace = true
 gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true
+# Embeds the icon SVGs gpui-component draws; without an asset source icons render blank.
+gpui-kit-assets = { version = "=1.0.0", default-features = false, features = ["gpui-pre", "bundled"] }
 anyhow.workspace = true
 chrono.workspace = true
 flume.workspace = true

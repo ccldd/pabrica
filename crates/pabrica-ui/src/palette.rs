@@ -1,1 +1,635 @@
 //! The Ctrl+K command palette and global search. Owned by stream S10.
+//!
+//! Local commands and agents are matched here; rows, tasks, todos, PRs and work items come from
+//! `Command::Search`. Ranking is pure (`rank`) so it is unit tested.
+
+use gpui::{
+    Action, App, AppContext, Context, Entity, EventEmitter, IntoElement, ParentElement, Render,
+    Styled, Task, Window, div,
+};
+use gpui_component::{
+    ActiveTheme, IndexPath, Sizable,
+    command::{Command as CommandView, CommandGroup, CommandItem, CommandState},
+    h_flex,
+    kbd::Kbd,
+    v_flex,
+};
+use pabrica_core::{
+    Agent, Command, EngineHandle, EntityRef, RecentItem, Reply, Route, SearchHit, SearchKind,
+    SearchQuery,
+};
+
+use crate::keymap::{SHORTCUTS, display_keys};
+
+/// Result groups, in display order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Group {
+    Recent,
+    Board,
+    Todos,
+    Agents,
+    PullRequests,
+    WorkItems,
+    Artifacts,
+    Commands,
+}
+
+impl Group {
+    pub fn label(self) -> &'static str {
+        match self {
+            Group::Recent => "Recent",
+            Group::Board => "Board",
+            Group::Todos => "Todos",
+            Group::Agents => "Agents and sessions",
+            Group::PullRequests => "Pull requests",
+            Group::WorkItems => "Work items",
+            Group::Artifacts => "Artifacts and decisions",
+            Group::Commands => "Commands",
+        }
+    }
+
+    fn of(kind: SearchKind) -> Self {
+        match kind {
+            SearchKind::Row | SearchKind::Task => Group::Board,
+            SearchKind::Todo => Group::Todos,
+            SearchKind::Agent | SearchKind::Session => Group::Agents,
+            SearchKind::Pr => Group::PullRequests,
+            SearchKind::WorkItem => Group::WorkItems,
+            SearchKind::Artifact | SearchKind::Decision => Group::Artifacts,
+            SearchKind::Command => Group::Commands,
+        }
+    }
+}
+
+/// What a prefix narrows the search to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Scope {
+    All,
+    /// `>`
+    Commands,
+    /// `#`: PRs and work items by number.
+    Numbers,
+    /// `@`
+    Agents,
+    /// `t:`
+    Todos,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Query {
+    pub scope: Scope,
+    pub text: String,
+}
+
+pub fn parse_query(raw: &str) -> Query {
+    let raw = raw.trim_start();
+    let (scope, rest) = if let Some(r) = raw.strip_prefix('>') {
+        (Scope::Commands, r)
+    } else if let Some(r) = raw.strip_prefix('#') {
+        (Scope::Numbers, r)
+    } else if let Some(r) = raw.strip_prefix('@') {
+        (Scope::Agents, r)
+    } else if let Some(r) = raw.strip_prefix("t:") {
+        (Scope::Todos, r)
+    } else {
+        (Scope::All, raw)
+    };
+    Query {
+        scope,
+        text: rest.trim().to_owned(),
+    }
+}
+
+impl Query {
+    /// The engine search this query needs, if any.
+    pub fn search(&self) -> Option<SearchQuery> {
+        let kinds = match self.scope {
+            Scope::Commands => return None,
+            Scope::All => vec![],
+            Scope::Numbers => vec![SearchKind::Pr, SearchKind::WorkItem],
+            Scope::Agents => vec![SearchKind::Agent, SearchKind::Session],
+            Scope::Todos => vec![SearchKind::Todo],
+        };
+        if self.text.is_empty() {
+            return None;
+        }
+        Some(SearchQuery {
+            text: self.text.clone(),
+            kinds,
+            limit: 50,
+        })
+    }
+
+    fn wants(&self, group: Group) -> bool {
+        match self.scope {
+            Scope::All => true,
+            Scope::Commands => group == Group::Commands,
+            Scope::Numbers => matches!(group, Group::PullRequests | Group::WorkItems),
+            Scope::Agents => group == Group::Agents,
+            Scope::Todos => group == Group::Todos,
+        }
+    }
+}
+
+/// What a palette command does.
+#[derive(Clone)]
+pub enum Run {
+    Action(fn() -> Box<dyn Action>),
+    Theme(String),
+}
+
+#[derive(Clone)]
+pub struct PaletteCommand {
+    pub label: String,
+    pub keys: Option<&'static str>,
+    pub run: Run,
+}
+
+/// The palette's commands: every keyboard action, then one per theme.
+pub fn commands(themes: &[String]) -> Vec<PaletteCommand> {
+    SHORTCUTS
+        .iter()
+        .filter(|s| s.command)
+        .map(|s| PaletteCommand {
+            label: s.help.to_owned(),
+            keys: Some(s.keys),
+            run: Run::Action(s.action),
+        })
+        .chain(themes.iter().map(|t| PaletteCommand {
+            label: format!("Theme: {t}"),
+            keys: None,
+            run: Run::Theme(t.clone()),
+        }))
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Target {
+    Go(Route),
+    /// Index into the command list.
+    Command(usize),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Entry {
+    pub group: Group,
+    pub title: String,
+    pub subtitle: String,
+    pub target: Target,
+    pub score: f32,
+}
+
+/// How well `label` matches `text`; `None` if some word of `text` is missing.
+pub fn fuzzy(label: &str, text: &str) -> Option<f32> {
+    let label = label.to_lowercase();
+    let mut total = 0.0;
+    let mut words = 0;
+    for word in text.to_lowercase().split_whitespace() {
+        words += 1;
+        total += if label == word {
+            3.0
+        } else if label.starts_with(word) {
+            2.0
+        } else if label
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|w| w.starts_with(word))
+        {
+            1.5
+        } else if label.contains(word) {
+            1.0
+        } else if is_subsequence(word, &label) {
+            0.4
+        } else {
+            return None;
+        };
+    }
+    Some(if words == 0 {
+        1.0
+    } else {
+        total / words as f32
+    })
+}
+
+fn is_subsequence(needle: &str, hay: &str) -> bool {
+    let mut hay = hay.chars();
+    needle.chars().all(|c| hay.any(|h| h == c))
+}
+
+/// Results shown per group.
+pub const PER_GROUP: usize = 8;
+
+/// Merges engine hits with local agents and commands, boosts things opened lately, and orders
+/// the result by group then score.
+pub fn rank(
+    q: &Query,
+    hits: &[SearchHit],
+    agents: &[Agent],
+    commands: &[PaletteCommand],
+    recent: &[RecentItem],
+) -> Vec<Entry> {
+    let boost = |target: &EntityRef| {
+        recent
+            .iter()
+            .position(|r| &r.target == target)
+            .map_or(0.0, |i| 1.0 - i as f32 / (recent.len() as f32 + 1.0))
+    };
+    let mut out: Vec<Entry> = Vec::new();
+    if q.scope == Scope::All && q.text.is_empty() {
+        out.extend(recent.iter().map(|r| Entry {
+            group: Group::Recent,
+            title: r.title.clone(),
+            subtitle: kind_label(&r.target).into(),
+            target: Target::Go(Route::Entity(r.target.clone())),
+            score: if r.pinned { 2.0 } else { 1.0 },
+        }));
+    }
+    out.extend(
+        hits.iter()
+            .filter(|h| q.wants(Group::of(h.kind)))
+            .map(|h| Entry {
+                group: Group::of(h.kind),
+                title: h.title.clone(),
+                subtitle: if h.snippet.is_empty() {
+                    kind_label(&h.target).into()
+                } else {
+                    h.snippet.clone()
+                },
+                target: Target::Go(Route::Entity(h.target.clone())),
+                score: h.score + boost(&h.target),
+            }),
+    );
+    if q.wants(Group::Agents) && (q.scope == Scope::Agents || !q.text.is_empty()) {
+        out.extend(agents.iter().filter_map(|a| {
+            Some(Entry {
+                group: Group::Agents,
+                title: a.name.clone(),
+                subtitle: format!("{:?}", a.role).to_lowercase(),
+                target: Target::Go(Route::Settings(Some("agents".into()))),
+                score: fuzzy(&a.name, &q.text)?,
+            })
+        }));
+    }
+    if q.wants(Group::Commands) {
+        out.extend(commands.iter().enumerate().filter_map(|(i, c)| {
+            Some(Entry {
+                group: Group::Commands,
+                title: c.label.clone(),
+                subtitle: c.keys.map(display_keys).unwrap_or_default(),
+                target: Target::Command(i),
+                score: fuzzy(&c.label, &q.text)?,
+            })
+        }));
+    }
+    // Stable sort: equal scores keep engine and table order.
+    out.sort_by(|a, b| a.group.cmp(&b.group).then(b.score.total_cmp(&a.score)));
+    let mut kept: Vec<Entry> = Vec::with_capacity(out.len());
+    for e in out {
+        let in_group = kept.iter().filter(|k| k.group == e.group).count();
+        let limit = if e.group == Group::Commands && q.scope == Scope::Commands {
+            usize::MAX
+        } else {
+            PER_GROUP
+        };
+        if in_group < limit {
+            kept.push(e);
+        }
+    }
+    kept
+}
+
+pub fn kind_label(target: &EntityRef) -> &'static str {
+    match target {
+        EntityRef::Row(_) => "Row",
+        EntityRef::Task(_) => "Task",
+        EntityRef::Todo(_) => "Todo",
+        EntityRef::Pr(_) => "Pull request",
+        EntityRef::WorkItem(_) => "Work item",
+        EntityRef::Url(_) => "Link",
+    }
+}
+
+pub enum PaletteEvent {
+    Go(Route),
+    Run(Run),
+    Dismissed,
+}
+
+pub struct Palette {
+    engine: EngineHandle,
+    state: Entity<CommandState>,
+    query: Query,
+    hits: Vec<SearchHit>,
+    agents: Vec<Agent>,
+    commands: Vec<PaletteCommand>,
+    recent: Vec<RecentItem>,
+    entries: Vec<Entry>,
+    _search: Option<Task<()>>,
+}
+
+impl EventEmitter<PaletteEvent> for Palette {}
+
+impl Palette {
+    pub fn new(engine: EngineHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let state = cx.new(|cx| CommandState::new(window, cx));
+        let mut p = Self {
+            engine,
+            state,
+            query: parse_query(""),
+            hits: Vec::new(),
+            agents: Vec::new(),
+            commands: commands(&[]),
+            recent: Vec::new(),
+            entries: Vec::new(),
+            _search: None,
+        };
+        p.rerank();
+        p
+    }
+
+    /// Types `text` into the search box, as if from the keyboard.
+    pub fn type_query(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let text = text.to_owned();
+        self.state.update(cx, |s, cx| s.set_query(text, window, cx));
+    }
+
+    /// Clears the query, reloads agents, themes and recent items, and takes focus.
+    pub fn open(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.update(cx, |s, cx| s.set_query("", window, cx));
+        self.set_query("", cx);
+        self.state.update(cx, |s, cx| s.focus(window, cx));
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let agents = engine.call(Command::AgentList).await;
+            let themes = engine.call(Command::ThemeList).await;
+            let recent = engine.call(Command::HistoryRecent { limit: 15 }).await;
+            let _ = this.update(cx, |p, cx| {
+                if let Ok(Reply::Agents(a)) = agents {
+                    p.agents = a;
+                }
+                let names: Vec<String> = match themes {
+                    Ok(Reply::Themes(t)) => t
+                        .into_iter()
+                        .filter(|t| t.error.is_none())
+                        .map(|t| t.name)
+                        .collect(),
+                    // No theme service (e.g. the fake engine): offer the built-ins.
+                    _ => vec!["pabrica-dark".into(), "pabrica-light".into()],
+                };
+                p.commands = commands(&names);
+                if let Ok(Reply::Recent(r)) = recent {
+                    p.recent = r;
+                }
+                p.rerank();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn set_query(&mut self, raw: &str, cx: &mut Context<Self>) {
+        self.query = parse_query(raw);
+        self.hits.clear();
+        self.rerank();
+        cx.notify();
+        let Some(search) = self.query.search() else {
+            self._search = None;
+            return;
+        };
+        let engine = self.engine.clone();
+        // Replacing the task drops (cancels) the previous search.
+        self._search = Some(cx.spawn(async move |this, cx| {
+            let result = engine.call(Command::Search(search)).await;
+            let _ = this.update(cx, |p, cx| {
+                if let Ok(Reply::SearchHits(h)) = result {
+                    p.hits = h;
+                    p.rerank();
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn rerank(&mut self) {
+        self.entries = rank(
+            &self.query,
+            &self.hits,
+            &self.agents,
+            &self.commands,
+            &self.recent,
+        );
+    }
+
+    /// The entry index for a confirmed item path.
+    fn entry_at(&self, path: IndexPath) -> Option<&Entry> {
+        let mut groups = self.entries.iter().map(|e| e.group).collect::<Vec<_>>();
+        groups.dedup();
+        let group = *groups.get(path.section)?;
+        self.entries
+            .iter()
+            .filter(|e| e.group == group)
+            .nth(path.row)
+    }
+
+    fn confirm(&mut self, path: IndexPath, cx: &mut Context<Self>) {
+        let Some(entry) = self.entry_at(path) else {
+            return;
+        };
+        let event = match &entry.target {
+            Target::Go(route) => PaletteEvent::Go(route.clone()),
+            Target::Command(i) => match self.commands.get(*i) {
+                Some(c) => PaletteEvent::Run(c.run.clone()),
+                None => return,
+            },
+        };
+        cx.emit(event);
+    }
+}
+
+impl Render for Palette {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let this = cx.entity().downgrade();
+        let mut view = CommandView::new(&self.state)
+            .filterable(false)
+            .bordered(false)
+            .large()
+            .max_h(gpui::px(420.0))
+            .placeholder("Search rows, tasks, todos, PRs, work items, agents.  > commands  # numbers  @ agents  t: todos");
+        let mut i = 0;
+        while i < self.entries.len() {
+            let group = self.entries[i].group;
+            let mut g = CommandGroup::new().label(group.label());
+            while i < self.entries.len() && self.entries[i].group == group {
+                g = g.item(item(&self.entries[i], cx));
+                i += 1;
+            }
+            view = view.group(g);
+        }
+        let on_query = this.clone();
+        let on_confirm = this.clone();
+        view = view
+            .on_query(move |q, _, cx| {
+                let q = q.to_owned();
+                let _ = on_query.update(cx, |p, cx| p.set_query(&q, cx));
+            })
+            .on_confirm(move |path, _, cx| {
+                let _ = on_confirm.update(cx, |p, cx| p.confirm(path, cx));
+            })
+            .on_cancel(move |_, cx| {
+                let _ = this.update(cx, |_, cx| cx.emit(PaletteEvent::Dismissed));
+            })
+            .empty(|_, _, cx| {
+                div()
+                    .p_4()
+                    .text_color(cx.theme().muted_foreground)
+                    .child("Nothing matches")
+            });
+        v_flex().w_full().child(view)
+    }
+}
+
+fn item(e: &Entry, cx: &App) -> CommandItem {
+    let title = e.title.clone();
+    let subtitle = e.subtitle.clone();
+    let muted = cx.theme().muted_foreground;
+    let is_keys = e.group == Group::Commands && !subtitle.is_empty();
+    CommandItem::new().label(title.clone()).child(move |_, _| {
+        let right = if is_keys {
+            Kbd::label(subtitle.clone()).into_any_element()
+        } else {
+            div()
+                .text_xs()
+                .text_color(muted)
+                .child(subtitle.clone())
+                .into_any_element()
+        };
+        h_flex()
+            .w_full()
+            .justify_between()
+            .gap_3()
+            .child(div().truncate().child(title.clone()))
+            .child(right)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use pabrica_core::{AgentRole, ModelPolicy, RowId, TodoId};
+
+    use super::*;
+
+    fn hit(kind: SearchKind, target: EntityRef, title: &str, score: f32) -> SearchHit {
+        SearchHit {
+            target,
+            kind,
+            title: title.into(),
+            snippet: String::new(),
+            score,
+        }
+    }
+
+    fn row(id: &str) -> EntityRef {
+        EntityRef::Row(RowId::from(id))
+    }
+
+    #[test]
+    fn prefixes_narrow_the_scope() {
+        assert_eq!(parse_query(">theme").scope, Scope::Commands);
+        assert_eq!(parse_query("#482").text, "482");
+        assert_eq!(parse_query("#482").scope, Scope::Numbers);
+        assert_eq!(parse_query("@ dev").scope, Scope::Agents);
+        assert_eq!(parse_query("t:kpi").text, "kpi");
+        assert_eq!(parse_query("  login ").text, "login");
+        assert!(parse_query(">x").search().is_none());
+        assert!(parse_query("").search().is_none());
+        let s = parse_query("#482").search().unwrap();
+        assert_eq!(s.kinds, vec![SearchKind::Pr, SearchKind::WorkItem]);
+    }
+
+    #[test]
+    fn fuzzy_prefers_prefix_over_substring() {
+        let prefix = fuzzy("Go to Board", "go").unwrap();
+        let word = fuzzy("Go to Board", "board").unwrap();
+        let inner = fuzzy("Go to Board", "oar").unwrap();
+        let sub = fuzzy("Go to Board", "gtb").unwrap();
+        assert!(prefix > word && word > inner && inner > sub);
+        assert!(fuzzy("Go to Board", "todo").is_none());
+        assert!(fuzzy("Pause or resume the agent queue", "queue pause").is_some());
+    }
+
+    #[test]
+    fn groups_come_in_fixed_order_and_recent_boosts() {
+        let hits = vec![
+            hit(
+                SearchKind::Todo,
+                EntityRef::Todo(TodoId::from("t1")),
+                "login todo",
+                1.0,
+            ),
+            hit(SearchKind::Row, row("r1"), "login page", 1.0),
+            hit(SearchKind::Row, row("r2"), "login api", 1.0),
+        ];
+        let recent = vec![RecentItem {
+            target: row("r2"),
+            title: "login api".into(),
+            state: None,
+            last_visited: chrono::Utc::now(),
+            pinned: false,
+        }];
+        let cmds = commands(&[]);
+        let out = rank(&parse_query("login"), &hits, &[], &cmds, &recent);
+        let titles: Vec<&str> = out.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(titles, ["login api", "login page", "login todo"]);
+        assert_eq!(out[0].group, Group::Board);
+    }
+
+    #[test]
+    fn command_scope_lists_only_commands() {
+        let hits = vec![hit(SearchKind::Row, row("r1"), "theme row", 1.0)];
+        let cmds = commands(&["pabrica-dark".into(), "pabrica-light".into()]);
+        let out = rank(&parse_query(">theme"), &hits, &[], &cmds, &[]);
+        assert!(out.iter().all(|e| e.group == Group::Commands));
+        assert_eq!(out.len(), 2);
+        let all = rank(&parse_query(">"), &[], &[], &cmds, &[]);
+        assert_eq!(all.len(), cmds.len());
+    }
+
+    #[test]
+    fn empty_query_shows_recent_then_commands() {
+        let recent = vec![RecentItem {
+            target: row("r1"),
+            title: "fix login".into(),
+            state: None,
+            last_visited: chrono::Utc::now(),
+            pinned: true,
+        }];
+        let out = rank(&parse_query(""), &[], &[], &commands(&[]), &recent);
+        assert_eq!(out[0].group, Group::Recent);
+        assert_eq!(out[0].target, Target::Go(Route::Entity(row("r1"))));
+        assert!(out[1..].iter().all(|e| e.group == Group::Commands));
+    }
+
+    #[test]
+    fn agents_match_locally() {
+        let agents = vec![Agent {
+            id: "a1".into(),
+            name: "Developer".into(),
+            role: AgentRole::Developer,
+            model: ModelPolicy::Dynamic,
+            enabled: true,
+        }];
+        let out = rank(&parse_query("@dev"), &[], &agents, &commands(&[]), &[]);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].group, Group::Agents);
+        let all = rank(&parse_query("@"), &[], &agents, &commands(&[]), &[]);
+        assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn groups_are_capped() {
+        let hits: Vec<SearchHit> = (0..20)
+            .map(|i| hit(SearchKind::Row, row(&format!("r{i}")), "x", 1.0))
+            .collect();
+        let out = rank(&parse_query("x"), &hits, &[], &[], &[]);
+        assert_eq!(out.len(), PER_GROUP);
+    }
+}

@@ -2,27 +2,31 @@
 
 use gpui::{App, AppContext, Bounds, TaskExt, WindowBounds, WindowOptions, px, size};
 use gpui_component::Root;
-use pabrica_core::EngineHandle;
+use pabrica_core::{Appearance, EngineHandle};
 
-use crate::{keymap, shell::Workspace};
+use crate::{keymap, shell::Workspace, theme};
 
 /// Opens the main window and blocks until the app quits.
 pub fn run(engine: EngineHandle) {
-    gpui_platform::application().run(move |cx: &mut App| {
-        gpui_component::init(cx);
-        keymap::bind(cx);
-        let bounds = Bounds::centered(None, size(px(1400.0), px(860.0)), cx);
-        cx.open_window(
-            WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            },
-            move |window, cx| {
-                let workspace = cx.new(|cx| Workspace::new(engine, window, cx));
-                cx.new(|cx| Root::new(workspace, window, cx))
-            },
-        )
-        .detach_and_log_err(cx);
-        cx.activate(true);
-    });
+    gpui_platform::application()
+        .with_assets(gpui_kit_assets::Assets)
+        .run(move |cx: &mut App| {
+            gpui_component::init(cx);
+            // Paint the built-in theme at once; the engine's active theme follows when it answers.
+            theme::apply_theme(&theme::builtin(Appearance::Dark), cx);
+            keymap::bind(cx);
+            let bounds = Bounds::centered(None, size(px(1400.0), px(860.0)), cx);
+            cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    ..Default::default()
+                },
+                move |window, cx| {
+                    let workspace = cx.new(|cx| Workspace::new(engine, window, cx));
+                    cx.new(|cx| Root::new(workspace, window, cx))
+                },
+            )
+            .detach_and_log_err(cx);
+            cx.activate(true);
+        });
 }
