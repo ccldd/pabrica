@@ -10,6 +10,7 @@ mod personal;
 mod remote;
 mod search;
 mod sqlite;
+mod usage;
 
 pub use api::{StoreApi, StoreError};
 pub use board::{BoardData, agent_target};
