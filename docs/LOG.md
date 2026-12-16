@@ -256,3 +256,10 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 ## 2026-12-17 11:55 — Integrations batch done
 - **Integrations (opus) done**, commits 8a7c365, 43cfe9d, 8ef6f4e, 81fd67e, 24100c8, 3f9f08b. Paging past 100 (REST Link headers, GraphQL pageInfo, cap 10 pages); `WorkItemDetail.area` + `links` in core; ADO comments on 5.0 servers; ADO work item search with WIQL fallback; GitLab issue @claude via the events API; `Provider::refresh_pr`. 105 integration tests.
 - Forwarded: `pr.refresh` wiring + GitLab issue tracking to the E2E agent (owns the orchestrator); area/links display to the UI agent.
+
+## 2026-12-17 12:10 — E2E run done; pipeline follow-up started
+- **E2E (opus) done**, last commit c277c20; report in `docs/E2E.md`. Real opus sessions took a feature and a bug row (throwaway Node repo, local bare origin) to Human review: worktree + branch per row, Claude ids saved, `task.complete/block` and `decision.add` reports, usage recorded ($2.00 over 8 turns, a little more spent before a fix), three mid-run restarts resumed (one during a live turn). Permission allow/deny and question/reply worked.
+  - Bugs fixed with tests: `pabrica` not on child PATH; research did the whole feature (per-phase briefs, read-only phases told not to edit); every report asked permission (`--allowedTools` for report methods + safe heredoc form); "Bash: Bash:" label; `task.complete` killed the process before usage arrived (`AgentControl::Finish`, 120 s); plural grammar.
+  - Also wired `pr.refresh` → `refresh_pr`; GitLab issue rows titled `Issue group/project#N`.
+  - Decision (agent): debug-only `PABRICA_E2E_SOCKET_AS_UI` lets the socket do window-only commands in debug builds only.
+- Spawned **pipeline follow-up (opus)**: `allowed_tools` config, agent pool (count per role), push the branch without an integration, send-back re-queues review/test, dedupe Summary artifacts.
