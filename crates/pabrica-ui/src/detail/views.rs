@@ -11,7 +11,10 @@ use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use pabrica_core::{BlockReason, SessionState, TaskKind, TaskStatus};
 
 use super::session::{LineKind, lines};
-use super::{DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_WI, remote};
+use super::{
+    DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_TIMELINE, ROW_TAB_WI, remote,
+    timeline,
+};
 use crate::theme::status_color;
 
 pub(super) fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
@@ -741,6 +744,7 @@ pub(super) fn row_body(pane: &DetailPane, cx: &mut Context<DetailPane>) -> AnyEl
             Some(_) => remote::wi_view(pane, cx).into_any_element(),
             None => muted("This row has no work item.", cx).into_any_element(),
         },
+        ROW_TAB_TIMELINE => timeline_view(pane, &r, cx).into_any_element(),
         _ => div().into_any_element(),
     }
 }
@@ -769,4 +773,54 @@ fn command_block(id: &'static str, text: &str, cx: &Context<DetailPane>) -> impl
             text.lines()
                 .map(|l| div().child(if l.is_empty() { " " } else { l }.to_owned())),
         )
+}
+
+fn timeline_view(
+    pane: &DetailPane,
+    r: &pabrica_core::RowDetail,
+    cx: &mut Context<DetailPane>,
+) -> impl IntoElement {
+    let theme = cx.theme().clone();
+    let mut list = v_flex().gap_1();
+    for (i, e) in timeline::row_timeline(r, &pane.sessions, pane.pr.as_ref())
+        .into_iter()
+        .enumerate()
+    {
+        let color = match e.kind {
+            timeline::Kind::Row => theme.primary,
+            timeline::Kind::Task => theme.muted_foreground,
+            timeline::Kind::Session => theme.info,
+            timeline::Kind::Artifact | timeline::Kind::Decision => theme.warning,
+            timeline::Kind::Pr => theme.accent_foreground,
+            timeline::Kind::Answer => theme.success,
+        };
+        let when =
+            e.at.with_timezone(&chrono::Local)
+                .format("%d %b %H:%M")
+                .to_string();
+        let mut line = h_flex()
+            .id(("timeline", i))
+            .gap_2()
+            .items_start()
+            .p_1()
+            .rounded_sm()
+            .child(div().mt_1p5().size(px(8.0)).rounded_full().bg(color))
+            .child(
+                div()
+                    .w(px(92.0))
+                    .flex_none()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(when),
+            )
+            .child(div().flex_1().min_w_0().text_sm().child(e.text));
+        if let Some(url) = e.url {
+            line = line
+                .cursor_pointer()
+                .hover(|s| s.bg(theme.secondary))
+                .on_click(move |_, _, cx| cx.open_url(&url));
+        }
+        list = list.child(line);
+    }
+    list
 }

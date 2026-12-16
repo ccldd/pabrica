@@ -2,6 +2,7 @@
 
 mod remote;
 mod session;
+mod timeline;
 mod views;
 
 use std::time::Duration;
@@ -14,8 +15,8 @@ use gpui_component::input::{InputEvent, InputState};
 use gpui_component::{ActiveTheme, v_flex};
 use pabrica_core::{
     AgentEventRecord, Command, EngineError, EngineHandle, EntityRef, PrDetail, PrRef, PrSnapshot,
-    Reply, Resolution, RowDetail, RowId, TaskDetail, TaskId, TaskKind, TerminalTarget, Topic,
-    Topics, WorkItemDetail, WorkItemRef, WorkItemSnapshot,
+    Reply, Resolution, RowDetail, RowId, Session, TaskDetail, TaskId, TaskKind, TerminalTarget,
+    Topic, Topics, WorkItemDetail, WorkItemRef, WorkItemSnapshot,
 };
 
 pub use session::{PendingPermission, pending_permission};
@@ -52,17 +53,19 @@ impl DetailTarget {
     }
 }
 
-pub const ROW_TABS: [&str; 6] = [
+pub const ROW_TABS: [&str; 7] = [
     "Overview",
     "Tasks",
     "Artifacts",
     "Decisions",
     "PR",
     "Work item",
+    "Timeline",
 ];
 pub const TASK_TABS: [&str; 3] = ["Overview", "Session", "Terminal"];
 pub const ROW_TAB_PR: usize = 4;
 pub const ROW_TAB_WI: usize = 5;
+pub const ROW_TAB_TIMELINE: usize = 6;
 pub const TASK_TAB_SESSION: usize = 1;
 pub const TASK_TAB_TERMINAL: usize = 2;
 /// Preferred and smallest width of the pane.
@@ -84,6 +87,8 @@ pub struct DetailPane {
     task: Option<TaskDetail>,
     transcript: Vec<AgentEventRecord>,
     row: Option<RowDetail>,
+    /// Sessions of this row's tasks, for the Timeline tab.
+    sessions: Vec<Session>,
     pr: Option<PrDetail>,
     pr_snap: Option<PrSnapshot>,
     wi: Option<WorkItemDetail>,
@@ -131,6 +136,7 @@ impl DetailPane {
             tab: 0,
             task: None,
             transcript: Vec::new(),
+            sessions: Vec::new(),
             row: None,
             pr: None,
             pr_snap: None,
@@ -159,6 +165,7 @@ impl DetailPane {
             self.task = None;
             self.row = None;
             self.transcript.clear();
+            self.sessions.clear();
             self.pr = None;
             self.pr_snap = None;
             self.wi = None;
@@ -260,9 +267,36 @@ impl DetailPane {
         }
     }
 
+    fn load_sessions(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Reply::Sessions(all)) = engine.call(Command::SessionList { task: None }).await
+            {
+                let _ = this.update(cx, |this, cx| {
+                    let tasks: Vec<TaskId> = this
+                        .row
+                        .iter()
+                        .flat_map(|r| r.view.tasks.iter().map(|t| t.task.id.clone()))
+                        .collect();
+                    this.sessions = all
+                        .into_iter()
+                        .filter(|s| s.task_id.as_ref().is_some_and(|t| tasks.contains(t)))
+                        .collect();
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn load_remote_for_tab(&mut self, fresh: bool, cx: &mut Context<Self>) {
         let wanted = match (&self.target, self.tab) {
             (DetailTarget::Row(_), ROW_TAB_PR) => self.pr.is_none() || fresh,
+            (DetailTarget::Row(_), ROW_TAB_TIMELINE) => {
+                self.load_sessions(cx);
+                self.row.as_ref().is_some_and(|r| r.view.row.pr.is_some())
+                    && (self.pr.is_none() || fresh)
+            }
             (DetailTarget::Row(_), ROW_TAB_WI) => self.wi.is_none() || fresh,
             _ => false,
         };
@@ -278,7 +312,7 @@ impl DetailPane {
         match (&self.target, self.tab) {
             (DetailTarget::Pr(pr), _) => Some(EntityRef::Pr(pr.clone())),
             (DetailTarget::WorkItem(wi), _) => Some(EntityRef::WorkItem(wi.clone())),
-            (DetailTarget::Row(_), ROW_TAB_PR) => self
+            (DetailTarget::Row(_), ROW_TAB_PR | ROW_TAB_TIMELINE) => self
                 .row
                 .as_ref()
                 .and_then(|r| r.view.row.pr.clone())

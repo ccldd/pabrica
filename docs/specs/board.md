@@ -124,9 +124,11 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **Repo picker (2026-12-17):** the new-row form lists "No repo" and every `config.repos` id. The first repo is picked by default; the choice fills `NewRow::repo` (`nav::config_repos`).
 
+- **Timeline tab (2026-12-17):** the row pane's seventh tab lists the row's history newest first: row created and closed, each task added (with its status now), Claude answers, each session of the row's tasks (state, model, cost, last update), artifacts, decisions, and the PR's last update and comments when the row has a PR. Entries with a link open it. Built from `row.get`, `session.list` and `pr.get` (`detail::timeline::row_timeline`). The engine keeps no log of status changes, so a task shows its current status, not each change.
+
 **Left**
 
 - **Layout with chat open (done):** the board keeps at least 480 px. The detail pane narrows from 520 to 360 px first. A side panel (chat or notifications) docks only while the board and a detail pane still fit at their minimum widths; otherwise it overlays the detail pane from the right. The window cannot shrink below 1100 x 600.
 
-- Timeline tab, "Not yet" on a Merge task (no snooze command) and Ctrl+T shell.
+- "Not yet" on a Merge task (no snooze command) and Ctrl+T shell.
 - The Terminal tab waits for S7; "Take over in terminal" is disabled.
