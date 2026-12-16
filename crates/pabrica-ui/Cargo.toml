@@ -9,7 +9,12 @@ gpui.workspace = true
 gpui_platform.workspace = true
 gpui-component.workspace = true
 anyhow.workspace = true
-pabrica-core.workspace = true
+chrono.workspace = true
+flume.workspace = true
+serde_json.workspace = true
+vt100.workspace = true
+pabrica-core = { workspace = true, features = ["fixtures"] }
+pabrica-config.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 gpui_platform = { workspace = true, features = ["wayland", "x11"] }
