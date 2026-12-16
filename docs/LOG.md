@@ -231,3 +231,7 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - **Usage agent (opus) done**, commits ab1154e…f207550+. Core usage types + `usage.summary`, store migration 2 (`usage` table), driver usage sink per turn, Settings → **Models** (picker per operation + chat, shows the resolved model) and Settings → **Usage** (ranges, totals, cost-per-day chart, by model/operation/row).
   - Decision (agent): a per-kind override in `agents.models` now beats an agent's fixed model (otherwise the pickers did nothing with the default all-fixed roster).
 - Engine wiring saved to `docs/handoff/usage-wiring.md`; the security-fix agent applies it.
+
+## 2026-12-17 — Engine gaps done; security-fix agent started
+- **Engine gaps (opus) done**, commits df67050…32a81c1. Tokens/accounts apply without restart (`ProviderFactory`, `reconcile_providers`); @claude on GitHub issues (search `commenter:@me`, my mentions only; an issue with no row gets a Personal row "Issue o/r#N"); review findings 8, 10, 11, 12, 19, 20, 24 fixed with tests. Full workspace green per the agent.
+- Spawned **security + correctness fix (opus)**: findings 1–7, 9, 13–18, 21–23, 25, 26; the usage wiring from `docs/handoff/usage-wiring.md`; and the restart re-raise of answered mentions.
