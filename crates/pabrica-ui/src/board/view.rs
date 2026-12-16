@@ -108,7 +108,6 @@ fn toolbar(
         .child(
             h_flex()
                 .gap_2()
-                .child(div().text_lg().child("Board"))
                 .child(
                     div()
                         .text_xs()

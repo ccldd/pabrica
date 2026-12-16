@@ -378,7 +378,6 @@ impl HistoryPage {
             .gap_3()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_lg().child("History"))
             .child(chips)
             .child(
                 div()

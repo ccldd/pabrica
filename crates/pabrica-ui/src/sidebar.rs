@@ -23,6 +23,7 @@ use crate::keymap::{
     ShowHistory, ShowSettings, ShowTodo, TogglePin, display_keys,
 };
 use crate::theme::{remote_state_color, status_color};
+use crate::todo::logic::badge_count;
 
 pub enum SidebarEvent {
     Go(Route),
@@ -131,11 +132,9 @@ impl Sidebar {
                     s.recent = r;
                 }
                 if let Ok(Reply::Todos(t)) = todos {
-                    let end = end_of_today();
-                    s.todo_due = t
-                        .iter()
-                        .filter(|t| !t.todo.is_done() && t.todo.due_at.is_some_and(|d| d <= end))
-                        .count() as u32;
+                    let todos: Vec<_> = t.into_iter().map(|t| t.todo).collect();
+                    s.todo_due =
+                        badge_count(&todos, chrono::Utc::now(), crate::history::local_tz()) as u32;
                 }
                 if let Ok(Reply::Notifications(n)) = unread {
                     s.unread = n.len() as u32;
@@ -284,14 +283,6 @@ pub fn active_agents(b: &BoardSnapshot) -> Vec<ActiveAgent> {
         .collect();
     out.sort_by_key(|a| a.state != SessionState::WaitingHuman);
     out
-}
-
-fn end_of_today() -> pabrica_core::Timestamp {
-    chrono::Local::now()
-        .date_naive()
-        .and_hms_opt(23, 59, 59)
-        .and_then(|d| d.and_local_timezone(chrono::Local).single())
-        .map_or_else(chrono::Utc::now, |d| d.with_timezone(&chrono::Utc))
 }
 
 fn badge(n: u32, bg: Hsla, fg: Hsla) -> impl IntoElement {

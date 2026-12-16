@@ -29,34 +29,40 @@ pub trait MermaidRenderer: Send + Sync {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MermaidError {
-    /// No in-app renderer is installed.
-    Unavailable,
-    /// The renderer rejected the diagram. Built by the mermaid crate renderer once S10 adds it.
-    #[allow(dead_code)]
+    /// The renderer rejected the diagram.
     Invalid(String),
 }
 
 impl fmt::Display for MermaidError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            MermaidError::Unavailable => f.write_str("Diagrams are not drawn in the app yet"),
             MermaidError::Invalid(e) => write!(f, "Could not draw this diagram: {e}"),
         }
     }
 }
 
-/// The fallback renderer: every diagram shows as code with the browser button.
-pub struct BrowserOnly;
+/// Draws diagrams in-process with `mermaid-rs-renderer`, in the app's light or dark scheme.
+pub struct InApp;
 
-impl MermaidRenderer for BrowserOnly {
-    fn render_svg(&self, _: &str, _: bool) -> Result<String, MermaidError> {
-        Err(MermaidError::Unavailable)
+impl MermaidRenderer for InApp {
+    fn render_svg(&self, source: &str, dark: bool) -> Result<String, MermaidError> {
+        use mermaid_rs_renderer::{RenderOptions, Theme, render_with_options};
+        let options = RenderOptions {
+            theme: if dark { Theme::dark() } else { Theme::modern() },
+            ..RenderOptions::default()
+        };
+        // The renderer is young; a panic on odd input must not take the app down.
+        match std::panic::catch_unwind(|| render_with_options(source, options)) {
+            Ok(Ok(svg)) => Ok(svg),
+            Ok(Err(e)) => Err(MermaidError::Invalid(e.to_string())),
+            Err(_) => Err(MermaidError::Invalid("the renderer crashed".into())),
+        }
     }
 }
 
 /// The renderer the app uses.
 pub fn default_renderer() -> Arc<dyn MermaidRenderer> {
-    Arc::new(BrowserOnly)
+    Arc::new(InApp)
 }
 
 /// A piece of markdown source: plain markdown, or the body of a fenced mermaid block.
@@ -405,11 +411,13 @@ mod tests {
     }
 
     #[test]
-    fn browser_only_falls_back() {
-        assert_eq!(
-            BrowserOnly.render_svg("graph TD", false),
-            Err(MermaidError::Unavailable)
-        );
+    fn in_app_draws_and_rejects() {
+        let svg = InApp.render_svg("flowchart LR; A-->B", true).unwrap();
+        assert!(svg.contains("<svg"));
+        assert!(matches!(
+            InApp.render_svg("not a diagram {{{", false),
+            Err(MermaidError::Invalid(_))
+        ));
     }
 
     #[test]

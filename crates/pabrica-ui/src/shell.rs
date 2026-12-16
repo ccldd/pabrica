@@ -265,6 +265,15 @@ impl Workspace {
             window.focus(&pane.focus_handle(cx), cx);
             (pane, sub)
         });
+        match (&route, self.page) {
+            (Route::Entity(EntityRef::Todo(id)), _) => {
+                let id = id.clone();
+                self.todo.update(cx, |t, cx| t.open_todo(id, window, cx));
+            }
+            (_, Page::Todo) => window.focus(&self.todo.focus_handle(cx), cx),
+            (_, Page::History) => window.focus(&self.history.focus_handle(cx), cx),
+            _ => {}
+        }
         self.sidebar.update(cx, |s, cx| {
             s.page = self.page;
             cx.notify();

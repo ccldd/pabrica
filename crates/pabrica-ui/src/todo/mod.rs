@@ -1220,7 +1220,6 @@ impl Render for TodoPage {
             .gap_3()
             .border_b_1()
             .border_color(theme.border)
-            .child(div().text_lg().child("Todo"))
             .child(
                 div()
                     .text_xs()
