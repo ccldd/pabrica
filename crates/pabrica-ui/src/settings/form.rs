@@ -1,0 +1,662 @@
+//! Pure settings logic: sections, field parsing and the patches a form edit sends.
+
+use pabrica_config::{Config, patch_for_path};
+use pabrica_core::{ConfigProblem, IntegrationDraft};
+use serde_json::{Value, json};
+
+/// The sections in the page's left list, in order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Section {
+    General,
+    Agents,
+    Repositories,
+    Github,
+    Ado,
+    Gitlab,
+    Appearance,
+    Keyboard,
+    Data,
+}
+
+impl Section {
+    pub const ALL: [Section; 9] = [
+        Section::General,
+        Section::Agents,
+        Section::Repositories,
+        Section::Github,
+        Section::Ado,
+        Section::Gitlab,
+        Section::Appearance,
+        Section::Keyboard,
+        Section::Data,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Section::General => "General",
+            Section::Agents => "Agents",
+            Section::Repositories => "Repositories",
+            Section::Github => "GitHub",
+            Section::Ado => "Azure DevOps",
+            Section::Gitlab => "GitLab",
+            Section::Appearance => "Appearance",
+            Section::Keyboard => "Keyboard",
+            Section::Data => "Data",
+        }
+    }
+
+    /// The route name, as in `Route::Settings(Some("agents"))`.
+    pub fn slug(self) -> &'static str {
+        match self {
+            Section::General => "general",
+            Section::Agents => "agents",
+            Section::Repositories => "repositories",
+            Section::Github => "github",
+            Section::Ado => "ado",
+            Section::Gitlab => "gitlab",
+            Section::Appearance => "appearance",
+            Section::Keyboard => "keyboard",
+            Section::Data => "data",
+        }
+    }
+
+    pub fn from_slug(slug: &str) -> Option<Section> {
+        Section::ALL.into_iter().find(|s| s.slug() == slug)
+    }
+
+    /// Words the `/` filter matches besides the title.
+    fn keywords(self) -> &'static str {
+        match self {
+            Section::General => "launch login startup auto start queue default page minimised",
+            Section::Agents => {
+                "parallel active rows roster model role context compact permission claude chat"
+            }
+            Section::Repositories => "repo path branch isolation worktree clone",
+            Section::Github => "github token host user review bot check integration account",
+            Section::Ado => "azure devops ado tfs token url project api ca integration account",
+            Section::Gitlab => "gitlab token url ca integration account",
+            Section::Appearance => "theme dark light colour color system",
+            Section::Keyboard => "keymap shortcut key binding",
+            Section::Data => "folder path cache history retention logs config file",
+        }
+    }
+
+    /// Sections that match the `/` filter, all of them when it is blank.
+    pub fn matching(query: &str) -> Vec<Section> {
+        let q = query.trim().to_lowercase();
+        Section::ALL
+            .into_iter()
+            .filter(|s| {
+                q.is_empty()
+                    || s.title().to_lowercase().contains(&q)
+                    || s.keywords().split(' ').any(|k| k.starts_with(&q))
+            })
+            .collect()
+    }
+}
+
+/// How a text field's input becomes a config value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FieldKind {
+    /// A whole number of at least `min`.
+    Count { min: u32 },
+    /// A share between 0 and 1.
+    Fraction,
+    /// Required text.
+    Text,
+    /// Text that is removed from the file when blank.
+    Optional,
+    /// An `http(s)://` URL.
+    Url,
+    /// A model alias such as `opus`, `fable` or `dynamic`. Any non-blank alias is accepted.
+    Model,
+    /// A GPUI keystroke such as `ctrl-shift-k`; blank resets to the default.
+    Keystroke,
+}
+
+/// Turns what was typed into the value written at the field's path.
+pub fn parse_field(kind: FieldKind, raw: &str) -> Result<Value, String> {
+    let s = raw.trim();
+    match kind {
+        FieldKind::Count { min } => match s.parse::<u32>() {
+            Ok(n) if n >= min => Ok(json!(n)),
+            Ok(_) => Err(format!("Must be at least {min}.")),
+            Err(_) => Err("Enter a whole number.".into()),
+        },
+        FieldKind::Fraction => match s.parse::<f64>() {
+            Ok(f) if f > 0.0 && f <= 1.0 => Ok(json!(f)),
+            _ => Err("Enter a share between 0 and 1, such as 0.6.".into()),
+        },
+        FieldKind::Text => non_blank(s),
+        FieldKind::Model => non_blank(s).map_err(|_| "Enter a model, or `dynamic`.".into()),
+        FieldKind::Optional | FieldKind::Keystroke if s.is_empty() => Ok(Value::Null),
+        FieldKind::Optional => Ok(json!(s)),
+        FieldKind::Url => {
+            let lower = s.to_lowercase();
+            let rest = lower
+                .strip_prefix("https://")
+                .or_else(|| lower.strip_prefix("http://"));
+            match rest {
+                Some(host) if !host.is_empty() => Ok(json!(s.trim_end_matches('/'))),
+                _ => Err("Enter a URL that starts with https://.".into()),
+            }
+        }
+        FieldKind::Keystroke => {
+            let s = s.to_lowercase();
+            let ok = s.split(' ').all(|chord| {
+                let mut parts: Vec<&str> = chord.split('-').collect();
+                let key = parts.pop().unwrap_or_default();
+                !key.is_empty()
+                    && parts
+                        .iter()
+                        .all(|m| matches!(*m, "ctrl" | "alt" | "shift" | "cmd" | "platform"))
+            });
+            if ok {
+                Ok(json!(s))
+            } else {
+                Err("Write keys like ctrl-shift-k.".into())
+            }
+        }
+    }
+}
+
+fn non_blank(s: &str) -> Result<Value, String> {
+    if s.is_empty() {
+        Err("Cannot be blank.".into())
+    } else {
+        Ok(json!(s))
+    }
+}
+
+/// A checked edit: the merge patch to send, or the message to show beside the field.
+pub fn edit(current: &Value, path: &str, value: Value) -> Result<Value, String> {
+    let patch = patch_for_path(current, path, value).map_err(|e| e.to_string())?;
+    let mut next = current.clone();
+    pabrica_config::merge_patch(&mut next, &patch);
+    let config: Config =
+        serde_json::from_value(next).map_err(|e| format!("Not a valid value: {e}"))?;
+    match problem_for(&config.validate(), path) {
+        Some(p) => Err(sentence(&p.message)),
+        None => Ok(patch),
+    }
+}
+
+/// The problem that belongs to `path`, or to the list item it sits in.
+pub fn problem_for<'a>(problems: &'a [ConfigProblem], path: &str) -> Option<&'a ConfigProblem> {
+    problems.iter().find(|p| {
+        p.key
+            .as_deref()
+            .is_some_and(|k| k == path || k.starts_with(&format!("{path}.")))
+    })
+}
+
+fn sentence(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => format!("{}{}.", f.to_uppercase(), c.as_str().trim_end_matches('.')),
+        None => String::new(),
+    }
+}
+
+/// A merge patch that replaces the list at `path` with `items`.
+pub fn list_patch(current: &Value, path: &str, items: Vec<Value>) -> Result<Value, String> {
+    patch_for_path(current, path, Value::Array(items)).map_err(|e| e.to_string())
+}
+
+/// The list at `path` without item `index`.
+pub fn without(current: &Value, path: &str, index: usize) -> Vec<Value> {
+    let mut items = list(current, path);
+    if index < items.len() {
+        items.remove(index);
+    }
+    items
+}
+
+/// The list at `path` with `item` appended.
+pub fn with(current: &Value, path: &str, item: Value) -> Vec<Value> {
+    let mut items = list(current, path);
+    items.push(item);
+    items
+}
+
+fn list(current: &Value, path: &str) -> Vec<Value> {
+    pabrica_config::lookup(current, path)
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default()
+}
+
+/// Model aliases offered in the roster's picker. Any other alias can be typed.
+pub const MODEL_CHOICES: [&str; 3] = ["fable", "opus", "dynamic"];
+
+/// Roles a roster agent can have; `human` is reserved for "me".
+pub const ROLE_CHOICES: [&str; 5] = ["architect", "developer", "reviewer", "tester", "dynamic"];
+
+/// The model a new agent of `role` starts with: planning work on fable, building on opus.
+pub fn default_model(role: &str) -> &'static str {
+    match role {
+        "architect" | "reviewer" => "fable",
+        "dynamic" => "dynamic",
+        _ => "opus",
+    }
+}
+
+/// A roster entry for "Add agent", named so it does not clash with `taken`.
+pub fn new_agent(taken: &[String]) -> Value {
+    let name = (1..)
+        .map(|n| format!("Agent {n}"))
+        .find(|n| !taken.iter().any(|t| t.eq_ignore_ascii_case(n)))
+        .unwrap_or_default();
+    json!({ "name": name, "role": "developer", "model": default_model("developer"), "enabled": true })
+}
+
+/// Which integration list an account lives in.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Provider {
+    Github,
+    Ado,
+    Gitlab,
+}
+
+impl Provider {
+    pub fn list_path(self) -> &'static str {
+        match self {
+            Provider::Github => "integrations.github",
+            Provider::Ado => "integrations.ado",
+            Provider::Gitlab => "integrations.gitlab",
+        }
+    }
+
+    /// A new account whose id does not clash with `taken`. The id is also the token's key.
+    pub fn new_account(self, taken: &[String]) -> Value {
+        let free = |base: &str| {
+            std::iter::once(base.to_owned())
+                .chain((2..).map(|n| format!("{base}-{n}")))
+                .find(|id| !taken.contains(id))
+                .unwrap_or_default()
+        };
+        match self {
+            Provider::Github => json!({ "id": free("github:github.com"), "host": "github.com" }),
+            Provider::Ado => json!({
+                "id": free("ado:work"),
+                "base_url": "https://tfs.example.com/tfs/DefaultCollection",
+                "project": "MyProject",
+            }),
+            Provider::Gitlab => {
+                json!({ "id": free("gitlab:gitlab.com"), "base_url": "https://gitlab.com" })
+            }
+        }
+    }
+}
+
+/// The draft "Test" sends for account `index`, with the token typed so far.
+/// A blank token asks the engine to use the stored one.
+pub fn draft(
+    config: &Config,
+    provider: Provider,
+    index: usize,
+    token: &str,
+) -> Option<IntegrationDraft> {
+    let token = token.trim().to_owned();
+    let i = &config.integrations;
+    Some(match provider {
+        Provider::Github => {
+            let a = i.github.get(index)?;
+            IntegrationDraft::Github {
+                host: a.host.clone(),
+                token,
+            }
+        }
+        Provider::Ado => {
+            let a = i.ado.get(index)?;
+            IntegrationDraft::Ado {
+                base_url: a.base_url.clone(),
+                project: a.project.clone(),
+                api_version: a.api_version.clone(),
+                token,
+            }
+        }
+        Provider::Gitlab => {
+            let a = i.gitlab.get(index)?;
+            IntegrationDraft::Gitlab {
+                base_url: a.base_url.clone(),
+                token,
+            }
+        }
+    })
+}
+
+/// Every account id in the config, in page order.
+pub fn account_ids(config: &Config, provider: Provider) -> Vec<String> {
+    let i = &config.integrations;
+    match provider {
+        Provider::Github => i.github.iter().map(|a| a.id.clone()).collect(),
+        Provider::Ado => i.ado.iter().map(|a| a.id.clone()).collect(),
+        Provider::Gitlab => i.gitlab.iter().map(|a| a.id.clone()).collect(),
+    }
+}
+
+/// Dotted paths of every scalar config key, with list indexes written as `*`.
+#[cfg(test)]
+pub fn leaf_paths(v: &Value) -> Vec<String> {
+    fn walk(v: &Value, prefix: &str, out: &mut Vec<String>) {
+        let join = |k: &str| {
+            if prefix.is_empty() {
+                k.to_owned()
+            } else {
+                format!("{prefix}.{k}")
+            }
+        };
+        match v {
+            Value::Object(m) if !m.is_empty() => m.iter().for_each(|(k, v)| walk(v, &join(k), out)),
+            Value::Array(a) if !a.is_empty() => a.iter().for_each(|v| walk(v, &join("*"), out)),
+            _ => out.push(prefix.to_owned()),
+        }
+    }
+    let mut out = Vec::new();
+    walk(v, "", &mut out);
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Config keys the page has a control for. `*` is a list index, `**` any key below.
+#[cfg(test)]
+pub const CONTROLLED: &[&str] = &[
+    "app.launch_at_login",
+    "app.start_minimised",
+    "app.theme",
+    "app.theme.light",
+    "app.theme.dark",
+    "app.default_page",
+    "orchestrator.auto_start",
+    "orchestrator.max_parallel_agents",
+    "orchestrator.max_active_rows",
+    "agents.roster.*.name",
+    "agents.roster.*.role",
+    "agents.roster.*.model",
+    "agents.roster.*.enabled",
+    "agents.context.compact_at",
+    "agents.context.fresh_at",
+    "agents.permission_mode",
+    "agents.chat_model",
+    "agents.claude_path",
+    "repos.*.id",
+    "repos.*.path",
+    "repos.*.default_branch",
+    "repos.*.isolation",
+    "integrations.github.*.id",
+    "integrations.github.*.host",
+    "integrations.github.*.user",
+    "integrations.github.*.auto_track_review_requests",
+    "integrations.github.*.ignore_bot_comments",
+    "integrations.github.*.test_check_pattern",
+    "integrations.ado.*.id",
+    "integrations.ado.*.base_url",
+    "integrations.ado.*.project",
+    "integrations.ado.*.api_version",
+    "integrations.ado.*.tls_ca_file",
+    "integrations.gitlab.*.id",
+    "integrations.gitlab.*.base_url",
+    "integrations.gitlab.*.tls_ca_file",
+    "keymap.**",
+    "data.history_retention_days",
+    "data.http_cache_days",
+    "data.session_events_days",
+];
+
+/// Keys deliberately left to the file and the API for now.
+#[cfg(test)]
+pub const NOT_ON_PAGE: &[&str] = &["agents.models", "pipelines", "notifications.**"];
+
+/// Whether `path` (with `*` indexes) matches a pattern from [`CONTROLLED`] or [`NOT_ON_PAGE`].
+#[cfg(test)]
+pub fn covered(path: &str, patterns: &[&str]) -> bool {
+    patterns.iter().any(|p| match p.strip_suffix(".**") {
+        Some(prefix) => path == prefix || path.starts_with(&format!("{prefix}.")),
+        None => *p == path,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pabrica_config::{AdoAccount, GithubAccount, GitlabAccount, RepoConfig};
+
+    fn current() -> Value {
+        serde_json::to_value(Config::default()).unwrap()
+    }
+
+    #[test]
+    fn counts_need_a_whole_number_at_or_above_the_minimum() {
+        let one = FieldKind::Count { min: 1 };
+        assert_eq!(parse_field(one, " 4 "), Ok(json!(4)));
+        assert_eq!(parse_field(one, "0"), Err("Must be at least 1.".into()));
+        assert!(parse_field(one, "two").is_err());
+        assert!(parse_field(one, "-1").is_err());
+        assert_eq!(parse_field(FieldKind::Count { min: 0 }, "0"), Ok(json!(0)));
+    }
+
+    #[test]
+    fn fractions_sit_between_zero_and_one() {
+        assert_eq!(parse_field(FieldKind::Fraction, "0.6"), Ok(json!(0.6)));
+        assert!(parse_field(FieldKind::Fraction, "0").is_err());
+        assert!(parse_field(FieldKind::Fraction, "1.5").is_err());
+    }
+
+    #[test]
+    fn urls_need_a_scheme_and_lose_a_trailing_slash() {
+        assert_eq!(
+            parse_field(FieldKind::Url, "https://tfs.local/tfs/Coll/"),
+            Ok(json!("https://tfs.local/tfs/Coll"))
+        );
+        assert!(parse_field(FieldKind::Url, "tfs.local").is_err());
+        assert!(parse_field(FieldKind::Url, "https://").is_err());
+    }
+
+    #[test]
+    fn any_model_alias_is_accepted_but_blank_is_not() {
+        for m in ["fable", "opus", "dynamic", "sonnet", "claude-opus-5-5"] {
+            assert_eq!(parse_field(FieldKind::Model, m), Ok(json!(m)));
+        }
+        assert!(parse_field(FieldKind::Model, "  ").is_err());
+    }
+
+    #[test]
+    fn the_picker_never_offers_sonnet_or_haiku() {
+        assert!(
+            MODEL_CHOICES
+                .iter()
+                .all(|m| !m.contains("sonnet") && !m.contains("haiku"))
+        );
+        for role in ROLE_CHOICES {
+            assert!(!default_model(role).contains("sonnet"));
+            assert!(!default_model(role).contains("haiku"));
+        }
+        assert_eq!(default_model("architect"), "fable");
+        assert_eq!(default_model("developer"), "opus");
+    }
+
+    #[test]
+    fn blank_optional_fields_are_removed() {
+        assert_eq!(parse_field(FieldKind::Optional, " "), Ok(Value::Null));
+        assert_eq!(
+            parse_field(FieldKind::Optional, "C:/ca.pem"),
+            Ok(json!("C:/ca.pem"))
+        );
+    }
+
+    #[test]
+    fn keystrokes_use_gpui_syntax() {
+        assert_eq!(
+            parse_field(FieldKind::Keystroke, "Ctrl-Shift-K"),
+            Ok(json!("ctrl-shift-k"))
+        );
+        assert_eq!(parse_field(FieldKind::Keystroke, "g b"), Ok(json!("g b")));
+        assert_eq!(parse_field(FieldKind::Keystroke, ""), Ok(Value::Null));
+        assert!(parse_field(FieldKind::Keystroke, "hyper-k").is_err());
+        assert!(parse_field(FieldKind::Keystroke, "ctrl-").is_err());
+    }
+
+    #[test]
+    fn an_edit_becomes_a_merge_patch() {
+        let patch = edit(&current(), "orchestrator.max_parallel_agents", json!(1)).unwrap();
+        assert_eq!(patch, json!({"orchestrator": {"max_parallel_agents": 1}}));
+    }
+
+    #[test]
+    fn a_list_item_edit_replaces_the_whole_list() {
+        let patch = edit(&current(), "agents.roster.1.model", json!("dynamic")).unwrap();
+        let roster = &patch["agents"]["roster"];
+        assert_eq!(roster.as_array().unwrap().len(), 4);
+        assert_eq!(roster[1]["model"], "dynamic");
+        assert_eq!(roster[0]["model"], "fable");
+    }
+
+    #[test]
+    fn an_edit_that_breaks_a_config_rule_is_refused() {
+        let err = edit(&current(), "agents.roster.1.name", json!("architect")).unwrap_err();
+        assert!(err.contains("used twice"), "{err}");
+        let err = edit(&current(), "agents.context.compact_at", json!(0.9)).unwrap_err();
+        assert!(err.contains("lower than"), "{err}");
+        let err = edit(&current(), "agents.roster.0.role", json!("human")).unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+        assert!(edit(&current(), "agents.roster.0.role", json!("wizard")).is_err());
+    }
+
+    #[test]
+    fn problems_match_their_field_or_its_children() {
+        let p = |k: &str| ConfigProblem {
+            key: Some(k.into()),
+            line: None,
+            message: "x".into(),
+        };
+        let problems = [p("agents.roster.10.name"), p("repos.0.path")];
+        assert!(problem_for(&problems, "repos.0").is_some());
+        assert!(problem_for(&problems, "agents.roster.1").is_none());
+        assert!(problem_for(&problems, "agents.roster.10.name").is_some());
+    }
+
+    #[test]
+    fn adding_and_removing_list_items() {
+        let cur = current();
+        let names: Vec<String> = ["Architect", "Agent 1"].map(String::from).to_vec();
+        let agent = new_agent(&names);
+        assert_eq!(agent["name"], "Agent 2");
+        assert_eq!(agent["model"], "opus");
+        let added = with(&cur, "agents.roster", agent);
+        assert_eq!(added.len(), 5);
+        let removed = without(&cur, "agents.roster", 0);
+        assert_eq!(removed[0]["name"], "Developer");
+        let patch = list_patch(&cur, "agents.roster", removed).unwrap();
+        assert_eq!(patch["agents"]["roster"].as_array().unwrap().len(), 3);
+    }
+
+    #[test]
+    fn new_accounts_get_free_ids() {
+        let taken = vec!["github:github.com".to_owned()];
+        assert_eq!(
+            Provider::Github.new_account(&taken)["id"],
+            "github:github.com-2"
+        );
+        assert_eq!(Provider::Ado.new_account(&[])["id"], "ado:work");
+        let cur = current();
+        let patch = list_patch(
+            &cur,
+            Provider::Ado.list_path(),
+            with(
+                &cur,
+                Provider::Ado.list_path(),
+                Provider::Ado.new_account(&[]),
+            ),
+        )
+        .unwrap();
+        let mut next = cur.clone();
+        pabrica_config::merge_patch(&mut next, &patch);
+        let c: Config = serde_json::from_value(next).unwrap();
+        assert!(c.validate().is_empty(), "{:?}", c.validate());
+        assert_eq!(c.integrations.ado[0].api_version, "6.0");
+    }
+
+    #[test]
+    fn drafts_carry_the_account_and_the_typed_token() {
+        let mut c = Config::default();
+        c.integrations.ado.push(AdoAccount {
+            id: "ado:work".into(),
+            base_url: "https://tfs.local/tfs/Coll".into(),
+            project: "Proj".into(),
+            api_version: "5.0".into(),
+            tls_ca_file: None,
+        });
+        assert_eq!(
+            draft(&c, Provider::Ado, 0, " pat "),
+            Some(IntegrationDraft::Ado {
+                base_url: "https://tfs.local/tfs/Coll".into(),
+                project: "Proj".into(),
+                api_version: "5.0".into(),
+                token: "pat".into(),
+            })
+        );
+        assert_eq!(draft(&c, Provider::Github, 0, "x"), None);
+    }
+
+    #[test]
+    fn sections_filter_by_title_and_keyword() {
+        assert_eq!(Section::matching(""), Section::ALL.to_vec());
+        assert_eq!(Section::matching("theme"), vec![Section::Appearance]);
+        assert!(Section::matching("token").contains(&Section::Ado));
+        assert_eq!(
+            Section::matching("git"),
+            vec![Section::Github, Section::Gitlab]
+        );
+        assert_eq!(Section::from_slug("ado"), Some(Section::Ado));
+    }
+
+    /// Acceptance criterion 1: every config key has a control, or is listed as not on the page.
+    #[test]
+    fn every_config_key_has_a_control() {
+        let mut c = Config::default();
+        c.agents.claude_path = Some("claude".into());
+        c.app.theme = pabrica_config::ThemeChoice::System {
+            light: "pabrica-light".into(),
+            dark: "pabrica-dark".into(),
+        };
+        c.repos.push(RepoConfig {
+            id: "r".into(),
+            path: ".".into(),
+            default_branch: Some("main".into()),
+            isolation: Default::default(),
+        });
+        c.integrations.github.push(GithubAccount {
+            id: "github:github.com".into(),
+            host: "github.com".into(),
+            user: Some("me".into()),
+            auto_track_review_requests: true,
+            ignore_bot_comments: false,
+            test_check_pattern: "test".into(),
+        });
+        c.integrations.ado.push(AdoAccount {
+            id: "ado:w".into(),
+            base_url: "https://x".into(),
+            project: "p".into(),
+            api_version: "6.0".into(),
+            tls_ca_file: Some("ca.pem".into()),
+        });
+        c.integrations.gitlab.push(GitlabAccount {
+            id: "gitlab:x".into(),
+            base_url: "https://x".into(),
+            tls_ca_file: Some("ca.pem".into()),
+        });
+        c.keymap
+            .insert("pabrica::ShowBoard".into(), "ctrl-1".into());
+        let all = [CONTROLLED, NOT_ON_PAGE].concat();
+        let missing: Vec<String> = leaf_paths(&serde_json::to_value(&c).unwrap())
+            .into_iter()
+            .filter(|p| !covered(p, &all))
+            .collect();
+        assert!(
+            missing.is_empty(),
+            "config keys with no control: {missing:?}"
+        );
+    }
+}

@@ -1,1 +1,811 @@
 //! The Settings page. Owned by stream S13. See `docs/specs/settings.md`.
+//!
+//! The page keeps no config of its own: it renders the engine's `config.get` answer and sends
+//! `config.patch` for every edit, so the page, the file and the API always agree.
+
+mod form;
+mod sections;
+
+use std::collections::{BTreeMap, HashMap};
+
+use gpui::prelude::FluentBuilder as _;
+use gpui::{
+    AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
+    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, px,
+};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::{ActiveTheme, Sizable, WindowExt, h_flex, v_flex};
+use pabrica_config::{Config, Paths, lookup, secret_key_for};
+use pabrica_core::{
+    Command, ConfigProblem, EngineError, EngineHandle, IntegrationHealth, Page, ProviderId, Reply,
+    ScreenContext, SecretKey, ThemeInfo, Topic, Topics,
+};
+use serde_json::Value;
+
+pub use form::{FieldKind, Provider, Section};
+
+/// A text field bound to one dotted config path.
+struct Field {
+    state: Entity<InputState>,
+    kind: FieldKind,
+    _sub: Subscription,
+}
+
+/// The result of the last "Test" press for an account.
+#[derive(Clone, Debug, PartialEq)]
+enum TestResult {
+    Running,
+    Ok(String),
+    Failed(String),
+}
+
+pub struct SettingsPage {
+    engine: EngineHandle,
+    section: Section,
+    filter: Entity<InputState>,
+    /// The engine's config as JSON, the base every patch is built from.
+    value: Value,
+    config: Config,
+    problems: Vec<ConfigProblem>,
+    /// Set when the engine could not give us the config.
+    notice: Option<String>,
+    secrets: BTreeMap<String, bool>,
+    health: Vec<IntegrationHealth>,
+    tests: BTreeMap<String, TestResult>,
+    themes: Vec<ThemeInfo>,
+    /// A theme shown but not yet saved.
+    preview: Option<String>,
+    autostart: Option<bool>,
+    fields: HashMap<String, Field>,
+    /// The field being typed in; a config refresh leaves it alone.
+    editing: Option<String>,
+    errors: BTreeMap<String, String>,
+    paths: Paths,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+    _events: Task<()>,
+}
+
+impl Focusable for SettingsPage {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl SettingsPage {
+    pub fn new(engine: EngineHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter settings  /"));
+        let subs = vec![cx.subscribe(&filter, |this, _, ev: &InputEvent, cx| {
+            if let InputEvent::Change = ev {
+                this.follow_filter(cx);
+            }
+        })];
+        let events = engine.subscribe(Topics::of(&[
+            Topic::Config,
+            Topic::Integrations,
+            Topic::Theme,
+        ]));
+        let watch = cx.spawn(async move |this, cx| {
+            while let Ok(ev) = events.recv_async().await {
+                let topic = ev.topic();
+                if this.update(cx, |this, cx| this.refresh(topic, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let config = Config::default();
+        let mut page = Self {
+            engine,
+            section: Section::General,
+            filter,
+            value: serde_json::to_value(&config).unwrap_or_default(),
+            config,
+            problems: Vec::new(),
+            notice: None,
+            secrets: BTreeMap::new(),
+            health: Vec::new(),
+            tests: BTreeMap::new(),
+            themes: Vec::new(),
+            preview: None,
+            autostart: None,
+            fields: HashMap::new(),
+            editing: None,
+            errors: BTreeMap::new(),
+            paths: Paths::from_system(),
+            focus: cx.focus_handle(),
+            _subs: subs,
+            _events: watch,
+        };
+        page.load(cx);
+        page
+    }
+
+    /// Shows a section by its route name, e.g. `agents` from `Route::Settings(Some("agents"))`.
+    pub fn show_section(&mut self, slug: Option<&str>, cx: &mut Context<Self>) {
+        self.section = slug
+            .and_then(Section::from_slug)
+            .unwrap_or(Section::General);
+        cx.notify();
+    }
+
+    /// What Ask Claude sees on this page. Holds config values, never tokens.
+    pub fn screen_context(&self) -> ScreenContext {
+        screen_context(self.section, &self.value)
+    }
+
+    fn load(&mut self, cx: &mut Context<Self>) {
+        self.load_config(cx);
+        self.load_integrations(cx);
+        self.load_themes(cx);
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Reply::Autostart { enabled }) = engine.call(Command::AutostartGet).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.autostart = Some(enabled);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn refresh(&mut self, topic: Topic, cx: &mut Context<Self>) {
+        match topic {
+            Topic::Config => self.load_config(cx),
+            Topic::Integrations => self.load_integrations(cx),
+            Topic::Theme => self.load_themes(cx),
+            _ => {}
+        }
+    }
+
+    fn load_config(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let config = engine.call(Command::ConfigGet).await;
+            let problems = engine.call(Command::ConfigProblems).await;
+            let _ = this.update(cx, |this, cx| {
+                match config {
+                    Ok(Reply::Config(v)) => {
+                        this.notice = None;
+                        this.apply_config(v, cx);
+                    }
+                    other => {
+                        this.notice = Some(format!(
+                            "Showing default settings, because the engine could not load yours: {}",
+                            describe(other)
+                        ))
+                    }
+                }
+                if let Ok(Reply::ConfigProblems(p)) = problems {
+                    this.problems = p;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Takes a new config from the engine and drops fields whose text is now stale.
+    fn apply_config(&mut self, value: Value, cx: &mut Context<Self>) {
+        match serde_json::from_value::<Config>(value.clone()) {
+            Ok(c) => self.config = c,
+            Err(e) => self.notice = Some(format!("The engine's config does not parse here: {e}")),
+        }
+        self.value = value;
+        let stale: Vec<String> = self
+            .fields
+            .iter()
+            .filter(|(path, f)| {
+                Some(*path) != self.editing.as_ref()
+                    && !path.starts_with("token:")
+                    && f.state.read(cx).value().as_ref() != text_at(&self.value, path)
+            })
+            .map(|(p, _)| p.clone())
+            .collect();
+        for p in stale {
+            self.fields.remove(&p);
+        }
+        self.load_integrations(cx);
+        cx.notify();
+    }
+
+    fn load_integrations(&mut self, cx: &mut Context<Self>) {
+        let keys: Vec<SecretKey> = self
+            .config
+            .integrations
+            .ids()
+            .iter()
+            .map(secret_key_for)
+            .collect();
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let secrets = engine.call(Command::SecretStatus { keys }).await;
+            let health = engine.call(Command::IntegrationStatus).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Ok(Reply::Secrets(s)) = secrets {
+                    this.secrets = s.into_iter().map(|s| (s.key.0, s.set)).collect();
+                }
+                if let Ok(Reply::Integrations(h)) = health {
+                    this.health = h;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_themes(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            if let Ok(Reply::Themes(t)) = engine.call(Command::ThemeList).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.themes = t;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// The input bound to `path`, made on first use with the config's current value.
+    fn field(
+        &mut self,
+        path: &str,
+        kind: FieldKind,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        if let Some(f) = self.fields.get(path) {
+            return f.state.clone();
+        }
+        let masked = path.starts_with("token:");
+        let text = if masked {
+            String::new()
+        } else {
+            text_at(&self.value, path)
+        };
+        let state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(masked)
+                .default_value(text)
+        });
+        let key = path.to_owned();
+        let sub = cx.subscribe_in(
+            &state,
+            window,
+            move |this, _, ev: &InputEvent, _, cx| match ev {
+                InputEvent::Focus => this.editing = Some(key.clone()),
+                InputEvent::Blur => {
+                    this.editing = None;
+                    this.commit(&key, cx);
+                }
+                InputEvent::PressEnter { .. } => this.commit(&key, cx),
+                InputEvent::Change => {}
+            },
+        );
+        self.fields.insert(
+            path.to_owned(),
+            Field {
+                state: state.clone(),
+                kind,
+                _sub: sub,
+            },
+        );
+        state
+    }
+
+    /// Validates the field's text and, if it changed, sends the patch.
+    fn commit(&mut self, path: &str, cx: &mut Context<Self>) {
+        let Some(f) = self.fields.get(path) else {
+            return;
+        };
+        let raw = f.state.read(cx).value().to_string();
+        if let Some(id) = path.strip_prefix("token:") {
+            if !raw.trim().is_empty() {
+                self.save_token(id.to_owned(), cx);
+            }
+            return;
+        }
+        match form::parse_field(f.kind, &raw) {
+            Ok(v) => self.set(path, v, cx),
+            Err(e) => {
+                self.errors.insert(path.to_owned(), e);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Writes `value` at `path` through `config.patch`, after the same checks the engine runs.
+    fn set(&mut self, path: &str, value: Value, cx: &mut Context<Self>) {
+        let unchanged = match lookup(&self.value, path) {
+            Some(cur) => *cur == value,
+            None => value.is_null(),
+        };
+        if unchanged {
+            self.errors.remove(path);
+            cx.notify();
+            return;
+        }
+        match form::edit(&self.value, path, value) {
+            Ok(patch) => self.patch(path.to_owned(), patch, cx),
+            Err(e) => {
+                self.errors.insert(path.to_owned(), e);
+                cx.notify();
+            }
+        }
+    }
+
+    /// Replaces the list at `path`, e.g. after adding or removing an agent.
+    fn set_list(&mut self, path: &str, items: Vec<Value>, cx: &mut Context<Self>) {
+        match form::list_patch(&self.value, path, items) {
+            Ok(patch) => {
+                // Indexes shift, so every field inside the list is rebuilt.
+                self.fields
+                    .retain(|p, _| !p.starts_with(&format!("{path}.")));
+                self.patch(path.to_owned(), patch, cx);
+            }
+            Err(e) => {
+                self.errors.insert(path.to_owned(), e);
+                cx.notify();
+            }
+        }
+    }
+
+    fn patch(&mut self, path: String, patch: Value, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = engine.call(Command::ConfigPatch { patch }).await;
+            let _ = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(Reply::Config(v)) => {
+                        this.errors.remove(&path);
+                        this.apply_config(v, cx);
+                    }
+                    Ok(_) => {
+                        this.errors.remove(&path);
+                        this.load_config(cx);
+                    }
+                    Err(e) => {
+                        this.errors.insert(path, e.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn save_token(&mut self, id: String, cx: &mut Context<Self>) {
+        let key = format!("token:{id}");
+        let Some(f) = self.fields.remove(&key) else {
+            return;
+        };
+        let value = f.state.read(cx).value().trim().to_owned();
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = engine
+                .call(Command::SecretSet {
+                    key: SecretKey(id.clone()),
+                    value,
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(_) => {
+                        this.errors.remove(&key);
+                        this.secrets.insert(id, true);
+                    }
+                    Err(e) => {
+                        this.errors.insert(key, e.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn remove_token(&mut self, id: String, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = engine
+                .call(Command::SecretDelete {
+                    key: SecretKey(id.clone()),
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(_) => {
+                        this.secrets.insert(id, false);
+                    }
+                    Err(e) => {
+                        this.errors.insert(format!("token:{id}"), e.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Tests the account with the token typed so far, without saving either.
+    fn test_account(&mut self, provider: Provider, index: usize, cx: &mut Context<Self>) {
+        let Some(id) = form::account_ids(&self.config, provider)
+            .get(index)
+            .cloned()
+        else {
+            return;
+        };
+        let typed = self
+            .fields
+            .get(&format!("token:{id}"))
+            .map(|f| f.state.read(cx).value().to_string())
+            .unwrap_or_default();
+        let Some(draft) = form::draft(&self.config, provider, index, &typed) else {
+            return;
+        };
+        self.tests.insert(id.clone(), TestResult::Running);
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = engine.call(Command::IntegrationTest { draft }).await;
+            let _ = this.update(cx, |this, cx| {
+                let result = match reply {
+                    Ok(Reply::Identity(who)) => TestResult::Ok(match who.display_name {
+                        Some(d) => format!("Signed in as {} ({d})", who.login),
+                        None => format!("Signed in as {}", who.login),
+                    }),
+                    other => TestResult::Failed(describe(other)),
+                };
+                this.tests.insert(id, result);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Asks before removing an account, then drops it and its token.
+    fn remove_account(
+        &mut self,
+        provider: Provider,
+        index: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(id) = form::account_ids(&self.config, provider)
+            .get(index)
+            .cloned()
+        else {
+            return;
+        };
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let (this, id) = (this.clone(), id.clone());
+            alert
+                .title(format!("Remove {id}?"))
+                .description(
+                    "Its token is removed from the keystore too. Tracked PRs stop updating.",
+                )
+                .ok_text("Remove")
+                .cancel_text("Keep")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    let id = id.clone();
+                    let _ = this.update(cx, |p, cx| {
+                        let path = provider.list_path();
+                        let items = form::without(&p.value, path, index);
+                        p.set_list(path, items, cx);
+                        p.remove_token(id, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    /// Asks before removing a list item such as an agent or a repo.
+    fn confirm_remove(
+        &mut self,
+        path: &'static str,
+        index: usize,
+        what: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        window.open_alert_dialog(cx, move |alert, _, _| {
+            let this = this.clone();
+            alert
+                .title(format!("Remove {what}?"))
+                .description("A running session keeps going; nothing new starts for it.")
+                .ok_text("Remove")
+                .cancel_text("Keep")
+                .show_cancel(true)
+                .on_ok(move |_, _, cx| {
+                    let _ = this.update(cx, |p, cx| {
+                        let items = form::without(&p.value, path, index);
+                        p.set_list(path, items, cx);
+                    });
+                    true
+                })
+        });
+    }
+
+    fn add(&mut self, path: &str, item: Value, cx: &mut Context<Self>) {
+        let items = form::with(&self.value, path, item);
+        self.set_list(path, items, cx);
+    }
+
+    fn set_autostart(&mut self, on: bool, cx: &mut Context<Self>) {
+        self.autostart = Some(on);
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = engine.call(Command::AutostartSet { enabled: on }).await;
+            let _ = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(_) => {
+                        this.errors.remove("app.launch_at_login");
+                        this.set("app.launch_at_login", Value::Bool(on), cx);
+                    }
+                    Err(e) => {
+                        this.autostart = Some(!on);
+                        this.errors.insert("app.launch_at_login".into(), e.message);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Shows a theme without saving it.
+    fn preview_theme(&mut self, name: Option<String>, cx: &mut Context<Self>) {
+        self.preview = name.clone();
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = engine.call(Command::ThemeGet { name }).await;
+            let _ = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(Reply::Theme(t)) => {
+                        this.errors.remove("app.theme");
+                        crate::theme::apply_theme(&t, cx);
+                    }
+                    other => {
+                        this.errors.insert("app.theme".into(), describe(other));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn use_theme(&mut self, name: String, cx: &mut Context<Self>) {
+        self.preview = None;
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = engine.call(Command::ThemeSet { name }).await {
+                let _ = this.update(cx, |this, cx| {
+                    this.errors.insert("app.theme".into(), e.message);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn clear_cache(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = engine.call(Command::CacheClear).await;
+            let _ = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(_) => this.errors.insert("cache".into(), "Cache cleared.".into()),
+                    Err(e) => this.errors.insert("cache".into(), e.message),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn follow_filter(&mut self, cx: &mut Context<Self>) {
+        let q = self.filter.read(cx).value().to_string();
+        let hits = Section::matching(&q);
+        if !hits.contains(&self.section)
+            && let Some(first) = hits.first()
+        {
+            self.section = *first;
+        }
+        cx.notify();
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let typing =
+            self.editing.is_some() || self.filter.read(cx).focus_handle(cx).is_focused(window);
+        let k = &ev.keystroke;
+        if typing || k.modifiers.control || k.modifiers.alt {
+            return;
+        }
+        let shown = Section::matching(&self.filter.read(cx).value());
+        let at = shown.iter().position(|s| *s == self.section).unwrap_or(0);
+        match k.key.as_str() {
+            "/" => self.filter.update(cx, |s, cx| s.focus(window, cx)),
+            "down" | "j" if at + 1 < shown.len() => self.section = shown[at + 1],
+            "up" | "k" if at > 0 => self.section = shown[at - 1],
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
+    }
+
+    fn section_list(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let q = self.filter.read(cx).value().to_string();
+        let mut list = v_flex().gap_0p5();
+        for s in Section::matching(&q) {
+            let selected = s == self.section;
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("section-{}", s.slug())))
+                    .px_3()
+                    .py_1p5()
+                    .rounded_md()
+                    .text_sm()
+                    .cursor_pointer()
+                    .when(selected, |d| {
+                        d.bg(theme.secondary)
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                    })
+                    .hover(|d| d.bg(theme.secondary_hover))
+                    .child(s.title())
+                    .on_click(cx.listener(move |p, _, _, cx| {
+                        p.section = s;
+                        cx.notify();
+                    })),
+            );
+        }
+        v_flex()
+            .w(px(220.0))
+            .flex_none()
+            .h_full()
+            .p_3()
+            .gap_3()
+            .border_r_1()
+            .border_color(theme.border)
+            .child(Input::new(&self.filter).small().cleanable(true))
+            .child(list)
+    }
+}
+
+/// The screen context for `section`: its part of the config, which never holds tokens.
+fn screen_context(section: Section, value: &Value) -> ScreenContext {
+    let keys: &[&str] = match section {
+        Section::General => &["app", "orchestrator"],
+        Section::Agents => &["agents", "orchestrator"],
+        Section::Repositories => &["repos"],
+        Section::Github => &["integrations.github"],
+        Section::Ado => &["integrations.ado"],
+        Section::Gitlab => &["integrations.gitlab"],
+        Section::Appearance => &["app.theme"],
+        Section::Keyboard => &["keymap"],
+        Section::Data => &["data"],
+    };
+    let detail: serde_json::Map<String, Value> = keys
+        .iter()
+        .filter_map(|k| Some(((*k).to_owned(), lookup(value, k)?.clone())))
+        .collect();
+    let mut ctx = ScreenContext::page_only(Page::Settings);
+    ctx.summary = format!("Settings, {} section", section.title());
+    ctx.detail = Some(Value::Object(detail));
+    ctx
+}
+
+/// The text a field shows for the config value at `path`.
+fn text_at(value: &Value, path: &str) -> String {
+    match lookup(value, path) {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Null) | None => String::new(),
+        Some(v) => v.to_string(),
+    }
+}
+
+fn describe(reply: Result<Reply, EngineError>) -> String {
+    match reply {
+        Ok(other) => format!("unexpected answer {other:?}"),
+        Err(e) => e.message,
+    }
+}
+
+fn health_of<'a>(health: &'a [IntegrationHealth], id: &str) -> Option<&'a IntegrationHealth> {
+    health.iter().find(|h| h.id == ProviderId(id.to_owned()))
+}
+
+impl Render for SettingsPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mut body = v_flex().gap_4().p_6().max_w(px(860.0));
+        if let Some(n) = &self.notice {
+            body = body.child(sections::banner(n.clone(), theme.warning));
+        }
+        let broken: Vec<String> = self
+            .problems
+            .iter()
+            .map(|p| match (&p.key, p.line) {
+                (Some(k), Some(l)) => format!("config.yaml line {l}, {k}: {}", p.message),
+                (Some(k), None) => format!("{k}: {}", p.message),
+                (None, Some(l)) => format!("config.yaml line {l}: {}", p.message),
+                (None, None) => p.message.clone(),
+            })
+            .collect();
+        if !broken.is_empty() {
+            body = body.child(sections::banner(broken.join("\n"), theme.danger));
+        }
+        body = body.child(
+            div()
+                .text_xl()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(self.section.title()),
+        );
+        body = body.child(self.render_section(window, cx));
+        h_flex()
+            .size_full()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .bg(theme.background)
+            .child(self.section_list(cx))
+            .child(
+                div()
+                    .id("settings-body")
+                    .flex_1()
+                    .h_full()
+                    .min_w(px(0.0))
+                    .overflow_y_scroll()
+                    .child(body),
+            )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn fields_show_the_config_value_as_text() {
+        let v = json!({"a": {"n": 3, "s": "opus", "none": null, "f": 0.6}});
+        assert_eq!(text_at(&v, "a.n"), "3");
+        assert_eq!(text_at(&v, "a.s"), "opus");
+        assert_eq!(text_at(&v, "a.none"), "");
+        assert_eq!(text_at(&v, "a.missing"), "");
+        assert_eq!(text_at(&v, "a.f"), "0.6");
+    }
+
+    #[test]
+    fn the_screen_context_is_the_section_and_its_config() {
+        let mut c = Config::default();
+        c.integrations.github.push(pabrica_config::GithubAccount {
+            id: "github:github.com".into(),
+            host: "github.com".into(),
+            user: Some("ccldd".into()),
+            auto_track_review_requests: true,
+            ignore_bot_comments: false,
+            test_check_pattern: "test".into(),
+        });
+        let v = serde_json::to_value(&c).unwrap();
+        let ctx = screen_context(Section::Agents, &v);
+        assert_eq!(ctx.page, Page::Settings);
+        assert_eq!(ctx.summary, "Settings, Agents section");
+        let d = ctx.detail.unwrap();
+        assert_eq!(d["orchestrator"]["max_parallel_agents"], 3);
+        assert_eq!(d["agents"]["roster"][0]["model"], "fable");
+
+        let gh = screen_context(Section::Github, &v).detail.unwrap();
+        assert_eq!(gh["integrations.github"][0]["user"], "ccldd");
+        assert!(!gh.to_string().contains("token"));
+    }
+}

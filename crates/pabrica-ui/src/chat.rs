@@ -1,1 +1,1149 @@
 //! The Ask Claude chat panel. Owned by stream S13. See `docs/specs/chat.md`.
+//!
+//! The shell opens [`ChatPanel`] in its side slot and calls [`ChatPanel::set_context`] whenever
+//! the screen changes. Each message carries the screen as it is when you press Send.
+
+use gpui::{
+    AppContext, ClickEvent, Context, Entity, EventEmitter, FocusHandle, Focusable,
+    InteractiveElement, IntoElement, ParentElement, Render, ScrollHandle, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Task, Window, div, px,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::switch::Switch;
+use gpui_component::text::TextView;
+use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
+use pabrica_core::{
+    BoardFilter, Chat, ChatDeltaKind, ChatDetail, ChatId, ChatMessage, ChatRole, Command,
+    EngineError, EngineHandle, EntityRef, Event, MessageId, Page, PrRef, Reply, ScreenContext,
+    ToolCallState, ToolCallView, Topic, Topics,
+};
+use serde_json::Value;
+
+/// What the panel asks its host to do.
+#[derive(Clone, Debug, PartialEq)]
+pub enum ChatPanelEvent {
+    Close,
+    /// Open an item Claude linked to.
+    Open(EntityRef),
+}
+
+/// Object keys whose values never leave the app in a context payload.
+const SECRET_WORDS: [&str; 6] = [
+    "token",
+    "secret",
+    "password",
+    "authorization",
+    "api_key",
+    "pat",
+];
+
+/// The context sent with a message: `None` when you turned it off, else a capped, scrubbed copy.
+pub fn outgoing_context(ctx: Option<&ScreenContext>, include: bool) -> Option<ScreenContext> {
+    let mut ctx = ctx.filter(|_| include)?.clone();
+    if ctx.summary.chars().count() > ScreenContext::SUMMARY_CAP {
+        ctx.summary = ctx
+            .summary
+            .chars()
+            .take(ScreenContext::SUMMARY_CAP)
+            .collect();
+    }
+    if let Some(d) = ctx.detail.as_mut() {
+        scrub(d);
+    }
+    Some(ctx)
+}
+
+fn scrub(v: &mut Value) {
+    match v {
+        Value::Object(m) => {
+            m.retain(|k, _| {
+                let k = k.to_lowercase();
+                !SECRET_WORDS.iter().any(|w| {
+                    k == *w || k.ends_with(&format!("_{w}")) || k.starts_with(&format!("{w}_"))
+                })
+            });
+            m.values_mut().for_each(scrub);
+        }
+        Value::Array(a) => a.iter_mut().for_each(scrub),
+        _ => {}
+    }
+}
+
+/// The chip above the input: "Board, 3 filters", "PR #482 o/r", "Todo: Send KPIs".
+pub fn context_label(ctx: &ScreenContext) -> String {
+    if let Some(focus) = &ctx.focus {
+        return match focus {
+            EntityRef::Pr(pr) => format!("PR #{} {}", pr.number, pr.repo),
+            EntityRef::WorkItem(wi) => format!("Work item {}", wi.id),
+            EntityRef::Row(id) => format!("Row {id}"),
+            EntityRef::Task(id) => format!("Task {id}"),
+            EntityRef::Todo(id) => format!("Todo {id}"),
+            EntityRef::Url(u) => u.clone(),
+        };
+    }
+    let page = ctx.page.label();
+    match ctx.board_filter.as_ref().map(filter_count) {
+        Some(n) if n > 0 && ctx.page == Page::Board => {
+            format!("{page}, {n} filter{}", if n == 1 { "" } else { "s" })
+        }
+        _ => {
+            let first = ctx.summary.lines().next().unwrap_or_default().trim();
+            if first.is_empty() || first == page {
+                page.to_owned()
+            } else {
+                short(first, 48)
+            }
+        }
+    }
+}
+
+fn filter_count(f: &BoardFilter) -> usize {
+    [
+        f.assigned_to_me,
+        f.blocked,
+        f.has_pr,
+        f.draft_pr,
+        f.has_session,
+        f.reviewing,
+        f.include_closed,
+        !f.kinds.is_empty(),
+        f.text.as_deref().is_some_and(|t| !t.trim().is_empty()),
+    ]
+    .iter()
+    .filter(|b| **b)
+    .count()
+}
+
+fn short(s: &str, max: usize) -> String {
+    if s.chars().count() <= max {
+        s.to_owned()
+    } else {
+        format!("{}...", s.chars().take(max).collect::<String>())
+    }
+}
+
+/// The item a link in an answer points at: `pabrica://row/<id>` (also `task`, `todo`) or a
+/// GitHub pull request URL. Other links open in the browser.
+pub fn parse_link(url: &str) -> Option<EntityRef> {
+    if let Some(rest) = url.strip_prefix("pabrica://") {
+        let (kind, id) = rest.trim_end_matches('/').split_once('/')?;
+        if id.is_empty() {
+            return None;
+        }
+        return match kind {
+            "row" => Some(EntityRef::Row(id.into())),
+            "task" => Some(EntityRef::Task(id.into())),
+            "todo" => Some(EntityRef::Todo(id.into())),
+            _ => None,
+        };
+    }
+    let rest = url.strip_prefix("https://")?;
+    let parts: Vec<&str> = rest.split(['/', '#', '?']).collect();
+    match parts.as_slice() {
+        [host, owner, repo, "pull", n, ..] => Some(EntityRef::Pr(PrRef {
+            provider: format!("github:{host}").into(),
+            repo: format!("{owner}/{repo}"),
+            number: n.parse().ok()?,
+        })),
+        _ => None,
+    }
+}
+
+/// Starter questions for an empty chat, fitted to what is on screen.
+pub fn suggestions(ctx: Option<&ScreenContext>) -> Vec<&'static str> {
+    let mut out = vec!["What is blocked on me?"];
+    match ctx.and_then(|c| c.focus.as_ref()) {
+        Some(EntityRef::Pr(_)) => {
+            out.push("Summarise the open review threads on this PR");
+            out.push("Why are the checks failing?");
+        }
+        Some(EntityRef::Row(_)) => out.push("What is left to do on this row?"),
+        Some(EntityRef::Task(_)) => out.push("What is this task waiting for?"),
+        Some(EntityRef::WorkItem(_)) => out.push("Summarise this work item"),
+        Some(EntityRef::Todo(_)) => out.push("Remind me about this on Friday"),
+        _ => match ctx.map(|c| c.page) {
+            Some(Page::Settings) => out.push("Explain the agent settings"),
+            Some(Page::Todo) => out.push("What is due this week?"),
+            _ => out.push("What did the agents finish today?"),
+        },
+    }
+    out
+}
+
+/// One chat's messages and streaming state, without any UI.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Conversation {
+    pub chat: Option<Chat>,
+    pub messages: Vec<ChatMessage>,
+    /// An answer is streaming.
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl Conversation {
+    pub fn id(&self) -> Option<&ChatId> {
+        self.chat.as_ref().map(|c| &c.id)
+    }
+
+    /// Replaces everything with the engine's copy of the chat.
+    pub fn load(&mut self, detail: ChatDetail) {
+        self.chat = Some(detail.chat);
+        self.messages = detail.messages;
+    }
+
+    /// Shows your message at once, before the engine echoes it.
+    pub fn push_user(&mut self, chat: &ChatId, text: &str, label: Option<String>) {
+        self.messages.push(ChatMessage {
+            id: MessageId::from(format!("local-{}", self.messages.len())),
+            chat: chat.clone(),
+            role: ChatRole::User,
+            text_md: text.to_owned(),
+            tool_calls: Vec::new(),
+            context_label: label,
+            at: chrono::Utc::now(),
+        });
+        self.busy = true;
+        self.error = None;
+    }
+
+    /// Applies one streamed piece. Returns true when the answer finished.
+    pub fn apply(&mut self, chat: &ChatId, delta: &ChatDeltaKind) -> bool {
+        if self.id() != Some(chat) {
+            return false;
+        }
+        match delta {
+            ChatDeltaKind::Text { message, text } => {
+                self.answer(chat, Some(message)).text_md.push_str(text);
+                false
+            }
+            ChatDeltaKind::ToolCall(call) => {
+                let calls = &mut self.answer(chat, None).tool_calls;
+                match calls.iter_mut().find(|c| c.call_id == call.call_id) {
+                    Some(c) => *c = call.clone(),
+                    None => calls.push(call.clone()),
+                }
+                false
+            }
+            ChatDeltaKind::Done { .. } => {
+                self.busy = false;
+                true
+            }
+            ChatDeltaKind::Error { message } => {
+                self.busy = false;
+                self.error = Some(message.clone());
+                true
+            }
+        }
+    }
+
+    /// The answer being streamed: the one with `id`, else the assistant message after your last one.
+    fn answer(&mut self, chat: &ChatId, id: Option<&MessageId>) -> &mut ChatMessage {
+        let found = match id {
+            Some(id) => self.messages.iter().position(|m| &m.id == id),
+            None => None,
+        }
+        .or_else(|| {
+            let last_user = self.messages.iter().rposition(|m| m.role == ChatRole::User);
+            let i = self.messages.len().checked_sub(1)?;
+            (self.messages[i].role == ChatRole::Assistant && last_user.is_none_or(|u| u < i))
+                .then_some(i)
+        });
+        if let Some(i) = found {
+            // A pending placeholder takes the real id once text arrives.
+            if let Some(id) = id {
+                self.messages[i].id = id.clone();
+            }
+            return &mut self.messages[i];
+        }
+        self.messages.push(ChatMessage {
+            id: id.cloned().unwrap_or_else(|| MessageId::from("pending")),
+            chat: chat.clone(),
+            role: ChatRole::Assistant,
+            text_md: String::new(),
+            tool_calls: Vec::new(),
+            context_label: None,
+            at: chrono::Utc::now(),
+        });
+        let last = self.messages.len() - 1;
+        &mut self.messages[last]
+    }
+
+    /// Tool calls waiting for you to allow or deny them.
+    pub fn pending_confirms(&self) -> Vec<&ToolCallView> {
+        self.messages
+            .iter()
+            .flat_map(|m| &m.tool_calls)
+            .filter(|c| c.state == ToolCallState::AwaitingConfirm)
+            .collect()
+    }
+}
+
+/// The Ask Claude side panel.
+pub struct ChatPanel {
+    engine: EngineHandle,
+    convo: Conversation,
+    chats: Vec<Chat>,
+    context: Option<ScreenContext>,
+    include_context: bool,
+    input: Entity<InputState>,
+    scroll: ScrollHandle,
+    focus: FocusHandle,
+    _subs: Vec<Subscription>,
+    _events: Task<()>,
+    /// Link clicks arrive here; the markdown view's handler must be `Send`.
+    links: flume::Sender<String>,
+    _links: Task<()>,
+}
+
+impl EventEmitter<ChatPanelEvent> for ChatPanel {}
+
+impl Focusable for ChatPanel {
+    fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl ChatPanel {
+    pub fn new(engine: EngineHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Ask about the board or what is on screen")
+        });
+        let subs = vec![
+            cx.subscribe_in(&input, window, |this, _, ev: &InputEvent, window, cx| {
+                if let InputEvent::PressEnter { shift: false, .. } = ev {
+                    this.send(window, cx);
+                }
+            }),
+        ];
+        let events = engine.subscribe(Topics::of(&[Topic::Chat]));
+        let watch = cx.spawn(async move |this, cx| {
+            while let Ok(ev) = events.recv_async().await {
+                if this.update(cx, |this, cx| this.on_event(ev, cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        let (links, clicked) = flume::unbounded::<String>();
+        let open_links = cx.spawn(async move |this, cx| {
+            while let Ok(url) = clicked.recv_async().await {
+                let done = this.update(cx, |_, cx| match parse_link(&url) {
+                    Some(e) => cx.emit(ChatPanelEvent::Open(e)),
+                    None => cx.open_url(&url),
+                });
+                if done.is_err() {
+                    break;
+                }
+            }
+        });
+        let mut panel = Self {
+            engine,
+            convo: Conversation::default(),
+            chats: Vec::new(),
+            context: None,
+            include_context: true,
+            input,
+            scroll: ScrollHandle::new(),
+            focus: cx.focus_handle(),
+            _subs: subs,
+            _events: watch,
+            links,
+            _links: open_links,
+        };
+        panel.load_latest(cx);
+        panel
+    }
+
+    /// The screen your next message describes. Call it when the page or the open item changes.
+    pub fn set_context(&mut self, context: ScreenContext, cx: &mut Context<Self>) {
+        self.context = Some(context);
+        cx.notify();
+    }
+
+    /// Puts the cursor in the message box.
+    pub fn focus_input(&self, window: &mut Window, cx: &mut Context<Self>) {
+        self.input.update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Starts an empty chat; the engine creates it on the first message.
+    pub fn new_chat(&mut self, cx: &mut Context<Self>) {
+        self.convo = Conversation::default();
+        cx.notify();
+    }
+
+    fn load_latest(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let chats = match engine.call(Command::ChatList).await {
+                Ok(Reply::Chats(c)) => c,
+                _ => return,
+            };
+            let latest = chats
+                .iter()
+                .max_by_key(|c| c.updated_at)
+                .map(|c| c.id.clone());
+            let _ = this.update(cx, |this, cx| {
+                this.chats = chats;
+                if let Some(id) = latest {
+                    this.open_chat(id, cx);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_chat(&mut self, id: ChatId, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let reply = engine.call(Command::ChatGet { id }).await;
+            let _ = this.update(cx, |this, cx| {
+                match reply {
+                    Ok(Reply::Chat(d)) => {
+                        this.convo.load(*d);
+                        this.scroll.scroll_to_bottom();
+                    }
+                    other => this.convo.error = Some(describe(other)),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn on_event(&mut self, ev: Event, cx: &mut Context<Self>) {
+        let Event::ChatDelta { chat, delta } = ev else {
+            return;
+        };
+        if self.convo.apply(&chat, &delta) {
+            // The engine's copy has the final ids and tool call states.
+            self.open_chat(chat, cx);
+        }
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+    }
+
+    fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).value().trim().to_owned();
+        if text.is_empty() || self.convo.busy {
+            return;
+        }
+        self.input.update(cx, |s, cx| s.set_value("", window, cx));
+        self.ask(text, cx);
+    }
+
+    fn ask(&mut self, text: String, cx: &mut Context<Self>) {
+        let context = outgoing_context(self.context.as_ref(), self.include_context);
+        let label = context.as_ref().map(context_label);
+        let engine = self.engine.clone();
+        let existing = self.convo.id().cloned();
+        let shown = existing.clone().unwrap_or_else(|| ChatId::from("new"));
+        self.convo.push_user(&shown, &text, label);
+        self.scroll.scroll_to_bottom();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let chat = match existing {
+                Some(id) => Ok(id),
+                None => match engine.call(Command::ChatCreate).await {
+                    Ok(Reply::Created { id }) => Ok(ChatId::from(id)),
+                    Ok(Reply::Chat(d)) => Ok(d.chat.id),
+                    other => Err(describe(other)),
+                },
+            };
+            let chat = match chat {
+                Ok(id) => {
+                    let _ = this.update(cx, |this, _| this.adopt(&id));
+                    id
+                }
+                Err(e) => return this.update(cx, |this, cx| this.fail(e, cx)),
+            };
+            let reply = engine
+                .call(Command::ChatSend {
+                    chat,
+                    text,
+                    context,
+                })
+                .await;
+            if let Err(e) = reply {
+                let _ = this.update(cx, |this, cx| this.fail(e.message, cx));
+            }
+            Ok(())
+        })
+        .detach();
+    }
+
+    /// Ties a just-created chat to the conversation shown, so its deltas apply.
+    fn adopt(&mut self, id: &ChatId) {
+        if self.convo.chat.is_none() {
+            self.convo.chat = Some(Chat {
+                id: id.clone(),
+                title: "New chat".into(),
+                session: Default::default(),
+                allow_writes: false,
+                updated_at: chrono::Utc::now(),
+            });
+            for m in &mut self.convo.messages {
+                m.chat = id.clone();
+            }
+        }
+    }
+
+    fn fail(&mut self, message: String, cx: &mut Context<Self>) {
+        self.convo.busy = false;
+        self.convo.error = Some(message);
+        cx.notify();
+    }
+
+    fn call(&self, cmd: Command, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            if let Err(e) = engine.call(cmd).await {
+                let _ = this.update(cx, |this, cx| this.fail(e.message, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn confirm(&mut self, call_id: String, allow: bool, cx: &mut Context<Self>) {
+        if let Some(chat) = self.convo.id().cloned() {
+            self.call(
+                Command::ChatConfirm {
+                    chat,
+                    call_id,
+                    allow,
+                },
+                cx,
+            );
+        }
+    }
+
+    fn stop(&mut self, cx: &mut Context<Self>) {
+        if let Some(chat) = self.convo.id().cloned() {
+            self.call(Command::ChatStop { chat }, cx);
+        }
+        self.convo.busy = false;
+        cx.notify();
+    }
+
+    fn set_allow_writes(&mut self, allow: bool, cx: &mut Context<Self>) {
+        if let Some(c) = self.convo.chat.as_mut() {
+            c.allow_writes = allow;
+            let chat = c.id.clone();
+            self.call(Command::ChatSetAllowWrites { chat, allow }, cx);
+        }
+        cx.notify();
+    }
+
+    fn header(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let this = cx.entity().downgrade();
+        let chats = self.chats.clone();
+        let current = self.convo.id().cloned();
+        h_flex()
+            .justify_between()
+            .child(div().text_lg().child("Ask Claude"))
+            .child(
+                h_flex()
+                    .gap_1()
+                    .child(
+                        Button::new("chat-history")
+                            .icon(IconName::Inbox)
+                            .ghost()
+                            .xsmall()
+                            .disabled(chats.is_empty())
+                            .dropdown_menu(move |mut menu, _, _| {
+                                for c in &chats {
+                                    let (this, id) = (this.clone(), c.id.clone());
+                                    menu = menu.item(
+                                        PopupMenuItem::new(c.title.clone())
+                                            .checked(current.as_ref() == Some(&c.id))
+                                            .on_click(move |_, _, cx| {
+                                                let id = id.clone();
+                                                let _ =
+                                                    this.update(cx, |p, cx| p.open_chat(id, cx));
+                                            }),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
+                    .child(
+                        Button::new("chat-new")
+                            .icon(IconName::Plus)
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|p, _, _, cx| p.new_chat(cx))),
+                    )
+                    .child(
+                        Button::new("chat-close")
+                            .icon(IconName::Close)
+                            .ghost()
+                            .xsmall()
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatPanelEvent::Close))),
+                    ),
+            )
+    }
+
+    fn message(&self, ix: usize, m: &ChatMessage, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let mut col = v_flex().gap_1().w_full();
+        if m.role == ChatRole::User {
+            if let Some(label) = &m.context_label {
+                col = col.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("with {label}")),
+                );
+            }
+            return col
+                .items_end()
+                .child(
+                    div()
+                        .max_w(px(300.0))
+                        .px_3()
+                        .py_2()
+                        .rounded_lg()
+                        .bg(theme.secondary)
+                        .text_sm()
+                        .child(m.text_md.clone()),
+                )
+                .into_any_element();
+        }
+        for (j, call) in m.tool_calls.iter().enumerate() {
+            col = col.child(self.tool_call(ix, j, call, cx));
+        }
+        if !m.text_md.is_empty() {
+            let links = self.links.clone();
+            col = col.child(
+                TextView::markdown(
+                    SharedString::from(format!("chat-md-{ix}")),
+                    m.text_md.clone(),
+                )
+                .selectable(true)
+                .on_link_click(move |url, _, _, _| {
+                    let _ = links.send(url.to_string());
+                }),
+            );
+        }
+        col.into_any_element()
+    }
+
+    fn tool_call(
+        &self,
+        ix: usize,
+        j: usize,
+        call: &ToolCallView,
+        cx: &mut Context<Self>,
+    ) -> gpui::AnyElement {
+        let theme = cx.theme().clone();
+        let params = short(&call.params.to_string(), 80);
+        let state = match call.state {
+            ToolCallState::Running => "running",
+            ToolCallState::AwaitingConfirm => "needs your OK",
+            ToolCallState::Done => "done",
+            ToolCallState::Denied => "denied",
+            ToolCallState::Failed => "failed",
+        };
+        let line = h_flex()
+            .gap_2()
+            .text_xs()
+            .font_family("monospace")
+            .text_color(theme.muted_foreground)
+            .child(format!("{} {params}", call.method))
+            .child(div().text_color(theme.foreground).child(state));
+        if call.state != ToolCallState::AwaitingConfirm {
+            return line.into_any_element();
+        }
+        let (allow_id, deny_id) = (call.call_id.clone(), call.call_id.clone());
+        v_flex()
+            .gap_2()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.warning)
+            .child(div().text_sm().child("Claude wants to make a change:"))
+            .child(line)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(
+                        Button::new(SharedString::from(format!("allow-{ix}-{j}")))
+                            .label("Allow")
+                            .primary()
+                            .xsmall()
+                            .on_click(cx.listener(move |p, _: &ClickEvent, _, cx| {
+                                p.confirm(allow_id.clone(), true, cx)
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("deny-{ix}-{j}")))
+                            .label("Deny")
+                            .outline()
+                            .xsmall()
+                            .on_click(cx.listener(move |p, _: &ClickEvent, _, cx| {
+                                p.confirm(deny_id.clone(), false, cx)
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn empty_state(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let mut col = v_flex().gap_2().child(
+            div()
+                .text_sm()
+                .text_color(cx.theme().muted_foreground)
+                .child("Ask about the board, or about what is on screen."),
+        );
+        for (i, q) in suggestions(self.context.as_ref()).into_iter().enumerate() {
+            col = col.child(
+                Button::new(("chat-suggest", i))
+                    .label(q)
+                    .outline()
+                    .small()
+                    .on_click(cx.listener(move |p, _, _, cx| p.ask(q.to_owned(), cx))),
+            );
+        }
+        col
+    }
+
+    fn composer(&self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let theme = cx.theme().clone();
+        let chip = match (&self.context, self.include_context) {
+            (Some(ctx), true) => h_flex()
+                .gap_1()
+                .px_2()
+                .rounded_md()
+                .bg(theme.secondary)
+                .text_xs()
+                .child(context_label(ctx))
+                .child(
+                    Button::new("chat-drop-context")
+                        .icon(IconName::Close)
+                        .ghost()
+                        .xsmall()
+                        .on_click(cx.listener(|p, _, _, cx| {
+                            p.include_context = false;
+                            cx.notify();
+                        })),
+                )
+                .into_any_element(),
+            (Some(_), false) => Button::new("chat-add-context")
+                .label("Include screen")
+                .ghost()
+                .xsmall()
+                .on_click(cx.listener(|p, _, _, cx| {
+                    p.include_context = true;
+                    cx.notify();
+                }))
+                .into_any_element(),
+            (None, _) => div().into_any_element(),
+        };
+        let allow = self.convo.chat.as_ref().is_some_and(|c| c.allow_writes);
+        let send = if self.convo.busy {
+            Button::new("chat-stop")
+                .label("Stop")
+                .outline()
+                .small()
+                .on_click(cx.listener(|p, _, _, cx| p.stop(cx)))
+        } else {
+            Button::new("chat-send")
+                .label("Send")
+                .primary()
+                .small()
+                .on_click(cx.listener(|p, _, window, cx| p.send(window, cx)))
+        };
+        v_flex()
+            .gap_2()
+            .child(
+                h_flex().justify_between().child(chip).child(
+                    Switch::new("chat-allow-writes")
+                        .label("Allow changes without asking")
+                        .checked(allow)
+                        .disabled(self.convo.chat.is_none())
+                        .xsmall()
+                        .on_click(cx.listener(|p, on: &bool, _, cx| p.set_allow_writes(*on, cx))),
+                ),
+            )
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&self.input).small()))
+                    .child(send),
+            )
+    }
+}
+
+fn describe(reply: Result<Reply, EngineError>) -> String {
+    match reply {
+        Ok(other) => format!("Unexpected answer from the engine: {other:?}"),
+        Err(e) => e.message,
+    }
+}
+
+impl Render for ChatPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let mut list = v_flex()
+            .id("chat-messages")
+            .track_scroll(&self.scroll)
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .gap_3();
+        if self.convo.messages.is_empty() {
+            list = list.child(self.empty_state(cx));
+        }
+        let messages = self.convo.messages.clone();
+        for (i, m) in messages.iter().enumerate() {
+            list = list.child(self.message(i, m, cx));
+        }
+        if self.convo.busy {
+            list = list.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("Claude is answering..."),
+            );
+        }
+        let waiting = self.convo.pending_confirms().len();
+        if waiting > 0 {
+            list = list.child(div().text_xs().text_color(theme.warning).child(format!(
+                "Claude is waiting for your OK on {waiting} change(s)."
+            )));
+        }
+        if let Some(e) = &self.convo.error {
+            list = list.child(div().text_sm().text_color(theme.danger).child(e.clone()));
+        }
+        v_flex()
+            .track_focus(&self.focus)
+            .size_full()
+            .gap_3()
+            .child(self.header(cx))
+            .child(list)
+            .child(self.composer(cx))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use pabrica_core::{RowId, SessionId};
+    use serde_json::json;
+
+    use super::*;
+
+    fn pr_ctx() -> ScreenContext {
+        let mut ctx = ScreenContext::page_only(Page::Board);
+        ctx.focus = Some(EntityRef::Pr(PrRef {
+            provider: "github:github.com".into(),
+            repo: "o/r".into(),
+            number: 482,
+        }));
+        ctx
+    }
+
+    #[test]
+    fn context_is_left_out_when_you_turn_it_off() {
+        assert_eq!(outgoing_context(Some(&pr_ctx()), false), None);
+        assert_eq!(outgoing_context(None, true), None);
+        assert_eq!(outgoing_context(Some(&pr_ctx()), true), Some(pr_ctx()));
+    }
+
+    #[test]
+    fn the_summary_is_capped() {
+        let mut ctx = ScreenContext::page_only(Page::Board);
+        ctx.summary = "é".repeat(ScreenContext::SUMMARY_CAP + 10);
+        let out = outgoing_context(Some(&ctx), true).unwrap();
+        assert_eq!(out.summary.chars().count(), ScreenContext::SUMMARY_CAP);
+    }
+
+    /// Acceptance criterion 8: no secret value reaches a context payload.
+    #[test]
+    fn secrets_are_scrubbed_from_the_detail() {
+        let mut ctx = ScreenContext::page_only(Page::Settings);
+        ctx.detail = Some(json!({
+            "integrations": [{"id": "github:github.com", "token": "ghp_x", "host": "github.com"}],
+            "auth": {"api_key": "k", "client_secret": "s", "Password": "p", "pat": "q"},
+            "path": "C:/x", "patch": 1
+        }));
+        let out = outgoing_context(Some(&ctx), true).unwrap().detail.unwrap();
+        let text = out.to_string();
+        for leaked in ["ghp_x", "\"k\"", "\"s\"", "\"p\"", "\"q\""] {
+            assert!(!text.contains(leaked), "{leaked} leaked: {text}");
+        }
+        assert_eq!(out["integrations"][0]["host"], "github.com");
+        assert_eq!(out["path"], "C:/x");
+        assert_eq!(out["patch"], 1);
+    }
+
+    #[test]
+    fn labels_name_what_claude_will_see() {
+        assert_eq!(context_label(&pr_ctx()), "PR #482 o/r");
+        let mut board = ScreenContext::page_only(Page::Board);
+        assert_eq!(context_label(&board), "Board");
+        board.board_filter = Some(BoardFilter {
+            blocked: true,
+            assigned_to_me: true,
+            text: Some("login".into()),
+            ..Default::default()
+        });
+        assert_eq!(context_label(&board), "Board, 3 filters");
+        let mut todo = ScreenContext::page_only(Page::Todo);
+        todo.summary = "Todo: Send KPIs\nmore".into();
+        assert_eq!(context_label(&todo), "Todo: Send KPIs");
+        let mut row = ScreenContext::page_only(Page::Board);
+        row.focus = Some(EntityRef::Row(RowId::from("r1")));
+        assert_eq!(context_label(&row), "Row r1");
+    }
+
+    /// Acceptance criterion 7: links in answers open the right item.
+    #[test]
+    fn links_open_items_in_pabrica() {
+        assert_eq!(
+            parse_link("pabrica://row/row_1"),
+            Some(EntityRef::Row(RowId::from("row_1")))
+        );
+        assert_eq!(
+            parse_link("pabrica://todo/t9/"),
+            Some(EntityRef::Todo("t9".into()))
+        );
+        assert_eq!(
+            parse_link("https://github.com/o/r/pull/482#discussion_r1"),
+            Some(pr_ctx().focus.unwrap())
+        );
+        assert_eq!(parse_link("pabrica://row/"), None);
+        assert_eq!(parse_link("pabrica://nope/x"), None);
+        assert_eq!(parse_link("https://example.com/docs"), None);
+        assert_eq!(parse_link("https://github.com/o/r/pull/abc"), None);
+    }
+
+    #[test]
+    fn suggestions_follow_the_screen() {
+        assert_eq!(suggestions(None)[0], "What is blocked on me?");
+        assert!(
+            suggestions(Some(&pr_ctx()))
+                .iter()
+                .any(|s| s.contains("PR"))
+        );
+        let settings = ScreenContext::page_only(Page::Settings);
+        assert!(
+            suggestions(Some(&settings))
+                .iter()
+                .any(|s| s.contains("settings"))
+        );
+    }
+
+    fn chat(id: &str) -> Chat {
+        Chat {
+            id: ChatId::from(id),
+            title: "t".into(),
+            session: SessionId::from("s"),
+            allow_writes: false,
+            updated_at: chrono::Utc::now(),
+        }
+    }
+
+    #[test]
+    fn deltas_stream_into_one_answer() {
+        let id = ChatId::from("c1");
+        let mut c = Conversation {
+            chat: Some(chat("c1")),
+            ..Default::default()
+        };
+        c.push_user(&id, "what is blocked on me?", Some("Board".into()));
+        assert!(c.busy);
+        let call = ToolCallView {
+            call_id: "k1".into(),
+            method: "board.get".into(),
+            params: json!({"filter": {"blocked": true}}),
+            state: ToolCallState::Running,
+        };
+        assert!(!c.apply(&id, &ChatDeltaKind::ToolCall(call.clone())));
+        let m = MessageId::from("m1");
+        c.apply(
+            &id,
+            &ChatDeltaKind::Text {
+                message: m.clone(),
+                text: "Two tasks ".into(),
+            },
+        );
+        c.apply(
+            &id,
+            &ChatDeltaKind::Text {
+                message: m.clone(),
+                text: "are blocked.".into(),
+            },
+        );
+        let done = ToolCallView {
+            state: ToolCallState::Done,
+            ..call
+        };
+        c.apply(&id, &ChatDeltaKind::ToolCall(done));
+        assert!(c.apply(&id, &ChatDeltaKind::Done { message: m.clone() }));
+
+        assert!(!c.busy);
+        assert_eq!(c.messages.len(), 2);
+        let answer = &c.messages[1];
+        assert_eq!(answer.id, m);
+        assert_eq!(answer.role, ChatRole::Assistant);
+        assert_eq!(answer.text_md, "Two tasks are blocked.");
+        assert_eq!(answer.tool_calls.len(), 1);
+        assert_eq!(answer.tool_calls[0].state, ToolCallState::Done);
+    }
+
+    #[test]
+    fn a_second_question_gets_its_own_answer() {
+        let id = ChatId::from("c1");
+        let mut c = Conversation {
+            chat: Some(chat("c1")),
+            ..Default::default()
+        };
+        c.push_user(&id, "one", None);
+        c.apply(
+            &id,
+            &ChatDeltaKind::Text {
+                message: "a1".into(),
+                text: "first".into(),
+            },
+        );
+        c.apply(
+            &id,
+            &ChatDeltaKind::Done {
+                message: "a1".into(),
+            },
+        );
+        c.push_user(&id, "two", None);
+        c.apply(
+            &id,
+            &ChatDeltaKind::Text {
+                message: "a2".into(),
+                text: "second".into(),
+            },
+        );
+        let texts: Vec<&str> = c.messages.iter().map(|m| m.text_md.as_str()).collect();
+        assert_eq!(texts, ["one", "first", "two", "second"]);
+    }
+
+    #[test]
+    fn other_chats_and_errors() {
+        let id = ChatId::from("c1");
+        let mut c = Conversation {
+            chat: Some(chat("c1")),
+            ..Default::default()
+        };
+        c.push_user(&id, "q", None);
+        let other = ChatId::from("c2");
+        assert!(!c.apply(
+            &other,
+            &ChatDeltaKind::Done {
+                message: "x".into()
+            }
+        ));
+        assert!(c.busy);
+        assert!(c.apply(
+            &id,
+            &ChatDeltaKind::Error {
+                message: "claude not found".into()
+            }
+        ));
+        assert_eq!(c.error.as_deref(), Some("claude not found"));
+        assert!(!c.busy);
+    }
+
+    #[test]
+    fn write_calls_wait_for_you() {
+        let id = ChatId::from("c1");
+        let mut c = Conversation {
+            chat: Some(chat("c1")),
+            ..Default::default()
+        };
+        c.push_user(&id, "split this row", None);
+        c.apply(
+            &id,
+            &ChatDeltaKind::ToolCall(ToolCallView {
+                call_id: "w1".into(),
+                method: "row.create".into(),
+                params: json!({}),
+                state: ToolCallState::AwaitingConfirm,
+            }),
+        );
+        assert_eq!(c.pending_confirms().len(), 1);
+        assert_eq!(c.pending_confirms()[0].method, "row.create");
+    }
+
+    /// Acceptance criterion 1, against a scripted engine on the real channel.
+    #[test]
+    fn a_sent_message_streams_an_answer_from_the_engine() {
+        let (handle, inbox) = EngineHandle::channel();
+        let events = handle.subscribe(Topics::of(&[Topic::Chat]));
+        let engine = std::thread::spawn(move || {
+            let mut sent = None;
+            while let Ok(env) = inbox.requests.recv() {
+                let reply = match env.command {
+                    Command::ChatCreate => Reply::Created { id: "c1".into() },
+                    Command::ChatSend {
+                        chat,
+                        text,
+                        context,
+                    } => {
+                        sent = Some((text, context));
+                        for piece in ["Nothing ", "is blocked."] {
+                            inbox.bus.publish(Event::ChatDelta {
+                                chat: chat.clone(),
+                                delta: ChatDeltaKind::Text {
+                                    message: "m1".into(),
+                                    text: piece.into(),
+                                },
+                            });
+                        }
+                        inbox.bus.publish(Event::ChatDelta {
+                            chat,
+                            delta: ChatDeltaKind::Done {
+                                message: "m1".into(),
+                            },
+                        });
+                        let _ = env.reply.send(Ok(Reply::Ok));
+                        break;
+                    }
+                    other => panic!("unexpected {other:?}"),
+                };
+                let _ = env.reply.send(Ok(reply));
+            }
+            sent
+        });
+
+        let Ok(Reply::Created { id }) = handle.call_blocking(Command::ChatCreate) else {
+            panic!("no chat")
+        };
+        let id = ChatId::from(id);
+        let mut c = Conversation {
+            chat: Some(chat("c1")),
+            ..Default::default()
+        };
+        let ctx = outgoing_context(Some(&pr_ctx()), true);
+        c.push_user(
+            &id,
+            "what is blocked on me?",
+            ctx.as_ref().map(context_label),
+        );
+        let text = "what is blocked on me?".to_owned();
+        handle
+            .call_blocking(Command::ChatSend {
+                chat: id.clone(),
+                text,
+                context: ctx.clone(),
+            })
+            .unwrap();
+        while let Ok(Event::ChatDelta { chat, delta }) = events.recv() {
+            if c.apply(&chat, &delta) {
+                break;
+            }
+        }
+        let (text, context) = engine.join().unwrap().unwrap();
+        assert_eq!(text, "what is blocked on me?");
+        assert_eq!(context, ctx);
+        assert_eq!(c.messages[0].context_label.as_deref(), Some("PR #482 o/r"));
+        assert_eq!(c.messages[1].text_md, "Nothing is blocked.");
+    }
+}
