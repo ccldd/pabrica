@@ -20,18 +20,43 @@ use crate::*;
 
 // ---- fakes ----
 
-struct TestConfig(Mutex<Arc<Config>>);
+/// A config the test can change; each change reaches the engine like a file edit.
+struct TestConfig {
+    cfg: Mutex<Arc<Config>>,
+    tx: flume::Sender<ConfigChange>,
+    rx: flume::Receiver<ConfigChange>,
+}
+
+impl TestConfig {
+    fn new(cfg: Config) -> Self {
+        let (tx, rx) = flume::unbounded();
+        Self {
+            cfg: Mutex::new(Arc::new(cfg)),
+            tx,
+            rx,
+        }
+    }
+
+    fn set(&self, cfg: Config) {
+        let cfg = Arc::new(cfg);
+        *self.cfg.lock().unwrap() = cfg.clone();
+        let _ = self.tx.send(ConfigChange {
+            config: cfg,
+            problems: vec![],
+        });
+    }
+}
 
 #[async_trait]
 impl ConfigApi for TestConfig {
     fn current(&self) -> Arc<Config> {
-        self.0.lock().unwrap().clone()
+        self.cfg.lock().unwrap().clone()
     }
     async fn patch(&self, _patch: serde_json::Value) -> Result<Arc<Config>, ConfigError> {
         Ok(self.current())
     }
     fn watch(&self) -> flume::Receiver<ConfigChange> {
-        flume::unbounded().1
+        self.rx.clone()
     }
     fn problems(&self) -> Vec<ConfigProblem> {
         vec![]
@@ -121,12 +146,16 @@ struct FakeProvider {
     fail_acts: Arc<Mutex<u32>>,
     /// Refuses every sign-in, like a bad token.
     refuse: bool,
+    /// Another id than the default `github:github.com`.
+    id: Option<ProviderId>,
 }
 
 #[async_trait]
 impl Provider for FakeProvider {
     fn id(&self) -> ProviderId {
-        "github:github.com".into()
+        self.id
+            .clone()
+            .unwrap_or_else(|| "github:github.com".into())
     }
     async fn identity(&self) -> Result<Identity, ProviderError> {
         if self.refuse {
@@ -256,6 +285,8 @@ struct H {
     clock: Arc<FakeClock>,
     secrets: Arc<MemorySecretStore>,
     connector: FakeConnector,
+    config: Arc<TestConfig>,
+    factory: FakeFactory,
 }
 
 /// Records the tokens it is given; "bad" is refused at sign-in.
@@ -272,6 +303,33 @@ impl Connector for FakeConnector {
         self.0.lock().unwrap().push((id, token.to_owned()));
         Ok(Arc::new(FakeProvider {
             refuse: token == "bad",
+            ..FakeProvider::default()
+        }))
+    }
+}
+
+/// Records each provider it builds for an account, with the token.
+#[derive(Clone, Default)]
+struct FakeFactory(Arc<Mutex<Vec<(ProviderId, String)>>>);
+
+impl FakeFactory {
+    fn built(&self, id: &str) -> Vec<String> {
+        let all = self.0.lock().unwrap();
+        all.iter()
+            .filter(|(p, _)| p.0 == id)
+            .map(|(_, t)| t.clone())
+            .collect()
+    }
+}
+
+impl ProviderFactory for FakeFactory {
+    fn build(&self, account: &Account, token: &str) -> Result<Arc<dyn Provider>, ProviderError> {
+        self.0
+            .lock()
+            .unwrap()
+            .push((account.id(), token.to_owned()));
+        Ok(Arc::new(FakeProvider {
+            id: Some(account.id()),
             ..FakeProvider::default()
         }))
     }
@@ -305,10 +363,13 @@ impl H {
         let ptys = FakePtys::default();
         let secrets = Arc::new(MemorySecretStore::new());
         let connector = FakeConnector::default();
+        let config = Arc::new(TestConfig::new(cfg));
+        let factory = FakeFactory::default();
         let running = Engine::spawn(EngineDeps {
             store: store.clone(),
-            config: Arc::new(TestConfig(Mutex::new(Arc::new(cfg)))),
+            config: config.clone(),
             providers: vec![Arc::new(provider.clone())],
+            accounts: Some(Arc::new(factory.clone())),
             driver: Arc::new(driver.clone()),
             workspaces: Arc::new(ws.clone()),
             clock: clock.clone(),
@@ -337,6 +398,8 @@ impl H {
             clock,
             secrets,
             connector,
+            config,
+            factory,
         }
     }
 
@@ -1229,6 +1292,72 @@ async fn integration_status_lists_accounts_that_are_not_connected() {
         }
         r => panic!("{r:?}"),
     }
+}
+
+impl H {
+    /// Each configured account's status line, by id.
+    async fn status(&self) -> HashMap<String, String> {
+        match self.call(Command::IntegrationStatus).await {
+            Reply::Integrations(list) => list
+                .into_iter()
+                .map(|h| (h.id.0, h.message.unwrap_or_default()))
+                .collect(),
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn set_token(&self, id: &str, token: &str) {
+        let key = SecretKey(id.into());
+        let r = self.call(Command::SecretSet {
+            key,
+            value: token.into(),
+        });
+        assert_eq!(r.await, Reply::Ok);
+    }
+}
+
+#[tokio::test]
+async fn tokens_and_accounts_apply_without_a_restart() {
+    let mut cfg = with_github_account();
+    cfg.integrations.gitlab.push(
+        serde_json::from_value(
+            serde_json::json!({"id": "gitlab:lab", "base_url": "https://gitlab.example"}),
+        )
+        .unwrap(),
+    );
+    let h = H::with(
+        Arc::new(MemoryStore::new()),
+        LiveDriver::default(),
+        cfg.clone(),
+    );
+    assert!(h.status().await["github:work"].contains("save a token"));
+
+    h.set_token("github:work", "t1").await;
+    h.set_token("gitlab:lab", "g1").await;
+    assert_eq!(h.factory.built("github:work"), ["t1"]);
+    assert_eq!(h.status().await["github:work"], "Not checked yet");
+
+    // The same token again changes nothing; a new one rebuilds only that account.
+    h.set_token("github:work", "t1").await;
+    h.set_token("github:work", "t2").await;
+    assert_eq!(h.factory.built("github:work"), ["t1", "t2"]);
+    assert_eq!(h.factory.built("gitlab:lab"), ["g1"]);
+
+    // An edited account is rebuilt; an untouched one keeps running.
+    cfg.integrations.github[0].claude_bot = "my-claude[bot]".into();
+    h.config.set(cfg.clone());
+    h.until(|| async { h.factory.built("github:work").len() == 3 })
+        .await;
+    assert_eq!(h.factory.built("gitlab:lab"), ["g1"]);
+
+    // A removed account stops; a removed token disconnects.
+    cfg.integrations.github.clear();
+    h.config.set(cfg.clone());
+    h.until(|| async { !h.status().await.contains_key("github:work") })
+        .await;
+    let key = SecretKey("gitlab:lab".into());
+    assert_eq!(h.call(Command::SecretDelete { key }).await, Reply::Ok);
+    assert!(h.status().await["gitlab:lab"].contains("save a token"));
 }
 
 #[tokio::test]

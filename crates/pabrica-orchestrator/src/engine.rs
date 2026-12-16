@@ -22,7 +22,11 @@ use pabrica_agents::{PtyInput, PtySpec};
 pub struct EngineDeps {
     pub store: Arc<dyn EngineStore>,
     pub config: Arc<dyn ConfigApi>,
+    /// Fixed providers, never rebuilt.
     pub providers: Vec<Arc<dyn Provider>>,
+    /// Builds a provider per configured account that has a token, and rebuilds it when the
+    /// account or token changes.
+    pub accounts: Option<Arc<dyn crate::ProviderFactory>>,
     pub driver: Arc<dyn AgentDriver>,
     pub workspaces: Arc<dyn Workspaces>,
     pub clock: Arc<dyn Clock>,
@@ -158,6 +162,14 @@ struct Core {
     chats: Chats,
     /// The live chat processes, by epoch.
     chat_controls: HashMap<ChatId, (u64, flume::Sender<AgentControl>)>,
+    providers: HashMap<ProviderId, LiveProvider>,
+}
+
+struct LiveProvider {
+    provider: Arc<dyn Provider>,
+    /// The account and token hash it was built from; `None` for a fixed provider.
+    built_from: Option<(crate::Account, u64)>,
+    poll: Option<tokio::task::AbortHandle>,
 }
 
 async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<IntegrationEvent>>) {
@@ -193,11 +205,15 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
         next_terminal: 0,
         chats,
         chat_controls: HashMap::new(),
+        providers: HashMap::new(),
     };
     for l in core.state.recover(now) {
         core.launch(l);
     }
-    core.start_providers();
+    for p in &deps.providers {
+        core.add_provider(p.clone(), None);
+    }
+    core.reconcile_providers();
     core.after().await;
 
     let cfg_rx = deps.config.watch();
@@ -219,6 +235,7 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
                 Ok(ch) => {
                     core.state.apply_config(&ch.config);
                     core.state.out.events.push(Event::ConfigChanged);
+                    core.reconcile_providers();
                 }
                 Err(_) => cfg_open = false,
             },
@@ -273,11 +290,95 @@ impl Core {
     }
 
     fn provider(&self, id: &ProviderId) -> Option<Arc<dyn Provider>> {
-        self.deps.providers.iter().find(|p| &p.id() == id).cloned()
+        self.providers.get(id).map(|l| l.provider.clone())
     }
 
-    fn start_providers(&self) {
-        for p in &self.deps.providers {
+    /// Starts a provider (identity, then polling), replacing one with the same id.
+    fn add_provider(&mut self, p: Arc<dyn Provider>, built_from: Option<(crate::Account, u64)>) {
+        let id = p.id();
+        self.remove_provider(&id);
+        let poll = self.start_provider(p.clone());
+        let live = LiveProvider {
+            provider: p,
+            built_from,
+            poll,
+        };
+        self.providers.insert(id, live);
+    }
+
+    /// Stops a provider's poller and forgets its health.
+    fn remove_provider(&mut self, id: &ProviderId) {
+        if let Some(poll) = self.providers.remove(id).and_then(|l| l.poll) {
+            poll.abort();
+        }
+        if self.state.health.remove(id).is_some() {
+            self.state
+                .out
+                .events
+                .push(Event::changed(Topic::Integrations, vec![]));
+        }
+    }
+
+    /// Brings the account-built providers in line with the config and the saved tokens.
+    /// Unchanged providers keep running; fixed ones are never touched.
+    fn reconcile_providers(&mut self) {
+        let Some(factory) = self.deps.accounts.clone() else {
+            return;
+        };
+        let accounts = crate::accounts(&self.deps.config.current());
+        let gone: Vec<ProviderId> = self
+            .providers
+            .iter()
+            .filter(|(id, l)| l.built_from.is_some() && !accounts.iter().any(|a| &a.id() == *id))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in gone {
+            self.remove_provider(&id);
+        }
+        for acct in accounts {
+            let id = acct.id();
+            let token = match self
+                .deps
+                .secrets
+                .as_ref()
+                .map(|s| s.get(&secret_key_for(&id)))
+            {
+                Some(Ok(Some(t))) => t,
+                // A keystore hiccup keeps what runs; only a missing token stops it.
+                Some(Err(e)) => {
+                    tracing::warn!("could not read the token for {id}: {e}");
+                    continue;
+                }
+                _ => {
+                    if self
+                        .providers
+                        .get(&id)
+                        .is_some_and(|l| l.built_from.is_some())
+                    {
+                        self.remove_provider(&id);
+                    }
+                    continue;
+                }
+            };
+            let from = (acct, crate::providers::token_hash(&token));
+            match self.providers.get(&id).map(|l| &l.built_from) {
+                Some(None) => continue,
+                Some(Some(have)) if have == &from => continue,
+                _ => {}
+            }
+            match factory.build(&from.0, &token) {
+                Ok(p) => self.add_provider(p, Some(from)),
+                Err(e) => {
+                    tracing::warn!("{id} is off: {e}");
+                    self.remove_provider(&id);
+                }
+            }
+        }
+    }
+
+    /// Fetches the identity, then polls on the built-in interval until aborted.
+    fn start_provider(&self, p: Arc<dyn Provider>) -> Option<tokio::task::AbortHandle> {
+        {
             let (p, tx) = (p.clone(), self.tx.clone());
             tokio::spawn(async move {
                 if let Ok(me) = p.identity().await {
@@ -285,13 +386,11 @@ impl Core {
                 }
             });
         }
-        let Some(every) = self.deps.options.poll_every else {
-            return;
-        };
-        for p in &self.deps.providers {
-            let (p, tx, clock) = (p.clone(), self.tx.clone(), self.deps.clock.clone());
+        let every = self.deps.options.poll_every?;
+        {
+            let (tx, clock) = (self.tx.clone(), self.deps.clock.clone());
             let mut rx = self.tracked.subscribe();
-            tokio::spawn(async move {
+            let task = tokio::spawn(async move {
                 let mut iv = tokio::time::interval(every);
                 loop {
                     iv.tick().await;
@@ -327,6 +426,7 @@ impl Core {
                     }
                 }
             });
+            Some(task.abort_handle())
         }
     }
 
@@ -365,6 +465,8 @@ impl Core {
                 self.state.session_gone(&session, None, now);
             }
             Internal::Integration(evs) => self.integration(evs),
+            // A poll that finished as its provider was stopped is stale.
+            Internal::Polled(h) if !self.providers.contains_key(&h.id) => {}
             Internal::Polled(mut h) => {
                 h.identity = self
                     .state
@@ -655,11 +757,10 @@ impl Core {
             },
             SearchRemote { text, providers } => {
                 let ps: Vec<Arc<dyn Provider>> = self
-                    .deps
                     .providers
                     .iter()
-                    .filter(|p| providers.is_empty() || providers.contains(&p.id()))
-                    .cloned()
+                    .filter(|(id, _)| providers.is_empty() || providers.contains(id))
+                    .map(|(_, l)| l.provider.clone())
                     .collect();
                 tokio::spawn(async move {
                     let all = futures::future::join_all(ps.iter().map(|p| p.search(&text))).await;
@@ -750,8 +851,16 @@ impl Core {
                 self.config_applied(r)
             }
             ConfigProblems => Ok(Reply::ConfigProblems(self.deps.config.problems())),
-            SecretSet { key, value } => self.secrets(|s| s.set(&key, &value).map(|_| Reply::Ok)),
-            SecretDelete { key } => self.secrets(|s| s.delete(&key).map(|_| Reply::Ok)),
+            SecretSet { key, value } => {
+                let r = self.secrets(|s| s.set(&key, &value).map(|_| Reply::Ok));
+                self.reconcile_providers();
+                r
+            }
+            SecretDelete { key } => {
+                let r = self.secrets(|s| s.delete(&key).map(|_| Reply::Ok));
+                self.reconcile_providers();
+                r
+            }
             SecretStatus { keys } => {
                 let keys = if keys.is_empty() {
                     let cfg = self.deps.config.current();
@@ -909,10 +1018,7 @@ impl Core {
             let (state, message) = if running {
                 (HealthState::Unreachable, "Not checked yet")
             } else {
-                (
-                    HealthState::AuthFailed,
-                    "Not connected: save a token, then restart pabrica",
-                )
+                (HealthState::AuthFailed, "Not connected: save a token")
             };
             let identity = self
                 .state
@@ -941,6 +1047,7 @@ impl Core {
             Ok(c) => {
                 self.state.apply_config(&c);
                 self.state.out.events.push(Event::ConfigChanged);
+                self.reconcile_providers();
                 Ok(Reply::Ok)
             }
             Err(e) => Err(EngineError::new(ErrorCode::InvalidParams, e.to_string())),

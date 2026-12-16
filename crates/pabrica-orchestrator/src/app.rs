@@ -5,14 +5,8 @@ use std::time::Duration;
 
 use anyhow::Context;
 use pabrica_agents::{AgentDriver, ClaudeDriver};
-use pabrica_config::{
-    ConfigApi, ConfigStore, Paths, SecretStore, ThemeStore, secret_key_for, system_secret_store,
-};
+use pabrica_config::{ConfigApi, ConfigStore, Paths, SecretStore, ThemeStore, system_secret_store};
 use pabrica_core::EngineHandle;
-use pabrica_integrations::Provider;
-use pabrica_integrations::ado::{AdoConfig, AdoProvider};
-use pabrica_integrations::github::{GithubConfig, GithubProvider};
-use pabrica_integrations::gitlab::{GitlabConfig, GitlabProvider};
 use pabrica_store::Store;
 
 use crate::*;
@@ -45,54 +39,6 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
     let cfg = config.current();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
-    let mut providers: Vec<Arc<dyn Provider>> = Vec::new();
-    for acct in &cfg.integrations.github {
-        let id = acct.id.clone().into();
-        let token = match secrets.get(&secret_key_for(&id)) {
-            Ok(Some(t)) => t,
-            // No token yet: the integration shows as unconfigured until one is set.
-            _ => continue,
-        };
-        let mut gc = GithubConfig::new(id, &acct.host);
-        gc.track_review_requests = acct.auto_track_review_requests;
-        gc.claude_bot = acct.claude_bot.clone();
-        if let Ok(re) = regex::Regex::new(&acct.test_check_pattern) {
-            gc.test_check_pattern = re;
-        }
-        let snapshots = Arc::new(StoreSnapshots(store.clone()));
-        match GithubProvider::connect(gc, &token, Arc::new(store.clone()), snapshots) {
-            Ok(p) => providers.push(Arc::new(p)),
-            Err(e) => tracing::warn!("GitHub {} is off: {e}", acct.id),
-        }
-    }
-
-    for acct in &cfg.integrations.gitlab {
-        let id = acct.id.clone().into();
-        let Ok(Some(token)) = secrets.get(&secret_key_for(&id)) else {
-            continue;
-        };
-        let mut gc = GitlabConfig::new(id, &acct.base_url);
-        gc.tls_ca_file = acct.tls_ca_file.clone();
-        gc.claude_bot = acct.claude_bot.clone();
-        let snapshots = Arc::new(StoreSnapshots(store.clone()));
-        match GitlabProvider::connect(gc, &token, Arc::new(store.clone()), snapshots) {
-            Ok(p) => providers.push(Arc::new(p)),
-            Err(e) => tracing::warn!("GitLab {} is off: {e}", acct.id),
-        }
-    }
-    for acct in &cfg.integrations.ado {
-        let id = acct.id.clone().into();
-        let Ok(Some(token)) = secrets.get(&secret_key_for(&id)) else {
-            continue;
-        };
-        let seen = Arc::new(StoreWorkItems(store.clone()));
-        let ac = AdoConfig::from_account(acct);
-        match AdoProvider::connect(ac, &token, Arc::new(store.clone()), seen) {
-            Ok(p) => providers.push(Arc::new(p)),
-            Err(e) => tracing::warn!("Azure DevOps {} is off: {e}", acct.id),
-        }
-    }
-
     let driver: Arc<dyn AgentDriver> = match ClaudeDriver::locate(cfg.agents.claude_path.clone()) {
         Ok(d) => Arc::new(d),
         // Without `claude` the board still works; agent tasks fail with a clear reason.
@@ -114,10 +60,12 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
         .thread_name("pabrica-engine")
         .build()
         .context("starting the engine runtime")?;
+    let accounts: Arc<dyn ProviderFactory> = Arc::new(StoreProviders(store.clone()));
     let deps = EngineDeps {
         store: Arc::new(SqliteEngineStore::new(store, clock.clone())),
         config: Arc::new(config),
-        providers,
+        providers: Vec::new(),
+        accounts: Some(accounts),
         driver,
         workspaces: Arc::new(GitWorkspaces::new(&paths.data_dir)),
         clock,
