@@ -1,0 +1,3 @@
+{"id": 9042, "iid": 42, "title": "Retry token refresh on 502", "state": "merged", "draft": false,
+ "sha": "c0ffee1", "source_branch": "fix/refresh-retry", "target_branch": "main",
+ "web_url": "https://gitlab.com/acme/platform/web/-/merge_requests/42", "updated_at": "2026-12-16T10:00:00Z"}

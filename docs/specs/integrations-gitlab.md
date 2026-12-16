@@ -84,4 +84,19 @@ This provider comes after GitHub. It reuses `provider.rs`, `http.rs` and `poller
 
 ## Status
 
-Not started.
+**Done (S5, 2026-12-16).** Tests: `cargo test -p pabrica-integrations gitlab` (recorded fixtures through `FakeTransport`, no network). All seven acceptance criteria have tests.
+
+- **`GitlabConfig::new(id, base_url)`** takes gitlab.com or a self-hosted root with a sub-path. `tls_ca_file` goes to the transport in `GitlabProvider::connect`.
+- **Polling** is REST v4 with conditional GETs. Per tracked MR: the MR, its approvals and its discussions. Failed jobs of the head pipeline are read only when a failure is new. Cold MRs poll every 5 min, to-dos every 2 min, discovery every 5 min.
+- **Snapshots** use the shared `PrSnapshot`, so `diff_pr` runs unchanged. The transition test matches the GitHub one event for event.
+- **Review decision**: approved only when `approved` is true and someone approved (GitLab says `approved: true` when no rules apply). `requested_changes` maps to changes requested.
+- **Merge status**: while GitLab rechecks (`checking`, `unchecked`), the last status holds for the same commit.
+- **Events**: unresolved resolvable threads not started by you (bots flagged), mentions and review requests from to-dos, review requests and untracked MRs of mine from discovery.
+- **`pr_detail`**: description, labels, all head-pipeline jobs, threads with file and line, and plain comments. Cached for instant opens.
+- **`act`**: `MarkReady` uses the GraphQL `mergeRequestSetDraft` mutation, because REST has no draft field. `Merge` calls `PUT .../merge` with `squash` and the last seen head SHA, so GitLab refuses if the branch moved. `Rebase` is refused: GitLab sets fast-forward per project.
+- **`GitlabProvider::parse_url`** turns an MR URL into a `PrRef`, nested groups and sub-paths included.
+
+**Left**
+
+- More than 100 discussions or jobs per MR are not paged.
+- The engine (S8) must build `GitlabProvider` from `GitlabAccount` and call `act` only from explicit commands.

@@ -1,0 +1,15 @@
+{
+  "id": 9042, "iid": 42, "project_id": 77,
+  "title": "Retry token refresh on 502",
+  "description": "Retries the **token refresh** once.\n\nCloses #12.",
+  "state": "opened", "draft": false, "work_in_progress": false,
+  "sha": "c0ffee1", "source_branch": "fix/refresh-retry", "target_branch": "main",
+  "web_url": "https://gitlab.com/acme/platform/web/-/merge_requests/42",
+  "updated_at": "2026-12-16T09:10:00Z",
+  "merge_status": "can_be_merged", "detailed_merge_status": "ci_must_pass", "has_conflicts": false,
+  "head_pipeline": {"id": 901, "project_id": 77, "sha": "c0ffee1", "status": "failed", "web_url": "https://gitlab.com/acme/platform/web/-/pipelines/901"},
+  "author": {"id": 501, "username": "riley", "name": "Riley Example"},
+  "reviewers": [{"id": 502, "username": "sam", "name": "Sam Doe"}],
+  "labels": ["bug", "auth"],
+  "references": {"short": "!42", "relative": "!42", "full": "acme/platform/web!42"}
+}

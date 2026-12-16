@@ -1,0 +1,21 @@
+[
+  {"id": "d1note", "individual_note": true, "notes": [
+    {"id": 3000, "type": null, "body": "Thanks, looking now.", "author": {"username": "sam"}, "created_at": "2026-12-16T08:00:00Z", "system": false, "resolvable": false, "resolved": false}
+  ]},
+  {"id": "d2bot", "individual_note": false, "notes": [
+    {"id": 3101, "type": "DiffNote", "body": "Possible null dereference\nwhen the token is missing.", "author": {"username": "project_77_bot_9a1f", "bot": true}, "created_at": "2026-12-16T08:05:00Z", "system": false, "resolvable": true, "resolved": false, "position": {"new_path": "src/refresh.ts", "new_line": 18, "old_path": "src/refresh.ts", "old_line": null}}
+  ]},
+  {"id": "d3sam", "individual_note": false, "notes": [
+    {"id": 3201, "type": "DiffNote", "body": "Why retry only once?", "author": {"username": "sam"}, "created_at": "2026-12-16T08:10:00Z", "system": false, "resolvable": true, "resolved": false, "position": {"new_path": "src/refresh.ts", "new_line": 30}},
+    {"id": 3202, "type": "DiffNote", "body": "Once is what the backend team asked for.", "author": {"username": "riley"}, "created_at": "2026-12-16T08:20:00Z", "system": false, "resolvable": true, "resolved": false}
+  ]},
+  {"id": "d4mine", "individual_note": false, "notes": [
+    {"id": 3301, "type": "DiscussionNote", "body": "Note to self: add a metric.", "author": {"username": "riley"}, "created_at": "2026-12-16T08:30:00Z", "system": false, "resolvable": true, "resolved": false}
+  ]},
+  {"id": "d5done", "individual_note": false, "notes": [
+    {"id": 3401, "type": "DiffNote", "body": "Typo here.", "author": {"username": "sam"}, "created_at": "2026-12-16T07:00:00Z", "system": false, "resolvable": true, "resolved": true}
+  ]},
+  {"id": "d6sys", "individual_note": true, "notes": [
+    {"id": 3501, "type": null, "body": "added 1 commit", "author": {"username": "riley"}, "created_at": "2026-12-16T07:30:00Z", "system": true, "resolvable": false, "resolved": false}
+  ]}
+]

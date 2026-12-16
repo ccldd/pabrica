@@ -1,0 +1,9 @@
+[
+  {"id": 9045, "iid": 45, "project_id": 77, "title": "Draft: Dark mode toggle", "state": "opened", "draft": true,
+   "sha": "d4rk", "source_branch": "dark-mode", "target_branch": "main",
+   "web_url": "https://gitlab.com/acme/platform/web/-/merge_requests/45", "updated_at": "2026-12-16T06:00:00Z",
+   "references": {"full": "acme/platform/web!45"}},
+  {"id": 9050, "iid": 50, "project_id": 77, "title": "Dark mode tokens", "state": "merged", "draft": false,
+   "sha": "d4rk0", "source_branch": "dark-tokens", "target_branch": "main",
+   "web_url": "https://gitlab.com/acme/platform/web/-/merge_requests/50", "updated_at": "2026-12-10T06:00:00Z"}
+]

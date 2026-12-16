@@ -1,0 +1,11 @@
+{
+  "id": 8007, "iid": 7, "project_id": 78,
+  "title": "Bump client to 2.4", "description": "", "state": "merged", "draft": false,
+  "sha": "abc7777", "source_branch": "bump-client", "target_branch": "main",
+  "web_url": "https://gitlab.com/acme/api/-/merge_requests/7",
+  "updated_at": "2026-12-15T17:00:00Z",
+  "detailed_merge_status": "not_open", "has_conflicts": false,
+  "head_pipeline": {"id": 880, "project_id": 78, "status": "success"},
+  "author": {"username": "riley"}, "reviewers": [], "labels": [],
+  "references": {"full": "acme/api!7"}
+}

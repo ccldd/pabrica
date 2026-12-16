@@ -1,0 +1,10 @@
+[
+  {"id": 9042, "iid": 42, "project_id": 77, "title": "Retry token refresh on 502", "state": "opened", "draft": false,
+   "sha": "c0ffee1", "source_branch": "fix/refresh-retry", "target_branch": "main",
+   "web_url": "https://gitlab.com/acme/platform/web/-/merge_requests/42", "updated_at": "2026-12-16T09:10:00Z",
+   "references": {"full": "acme/platform/web!42"}},
+  {"id": 9045, "iid": 45, "project_id": 77, "title": "Draft: Dark mode toggle", "state": "opened", "draft": true,
+   "sha": "d4rk", "source_branch": "dark-mode", "target_branch": "main",
+   "web_url": "https://gitlab.com/acme/platform/web/-/merge_requests/45", "updated_at": "2026-12-16T06:00:00Z",
+   "references": {"full": "acme/platform/web!45"}}
+]

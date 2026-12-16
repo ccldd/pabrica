@@ -1,0 +1,5 @@
+[
+  {"id": 7001, "name": "unit-tests", "stage": "test", "status": "failed", "allow_failure": false, "web_url": "https://gitlab.com/acme/platform/web/-/jobs/7001"},
+  {"id": 7002, "name": "lint", "stage": "check", "status": "failed", "allow_failure": false, "web_url": "https://gitlab.com/acme/platform/web/-/jobs/7002"},
+  {"id": 7003, "name": "e2e-nightly", "stage": "test", "status": "failed", "allow_failure": true, "web_url": "https://gitlab.com/acme/platform/web/-/jobs/7003"}
+]

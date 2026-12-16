@@ -1,1 +1,634 @@
 //! The GitLab merge request provider. Owned by stream S5. See `docs/specs/integrations-gitlab.md`.
+//!
+//! REST v4 throughout, with conditional GETs. Tracked MRs are read one by one (MR, approvals,
+//! discussions, and failed jobs when the head pipeline fails). To-dos drive @mentions and review
+//! requests; discovery finds MRs I review and MRs I opened. Mark-ready is the one GraphQL call,
+//! because REST has no draft field.
+
+mod rest;
+#[cfg(test)]
+mod tests;
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use pabrica_core::{
+    CheckRollup, EntityRef, EventKind, Identity, IntegrationEvent, MergeMethod, PrDetail, PrRef,
+    PrSnapshot, PrState, ProviderId, RateState, RemoteHit, RemoteState, WorkItemDetail,
+    WorkItemRef,
+};
+use regex::Regex;
+use tokio::time::Instant;
+
+use crate::diff::{default_test_pattern, diff_pr};
+use crate::http::{
+    Auth, CachedClient, CachedRequest, HttpCache, HttpError, HttpTransport, Method,
+    ReqwestTransport, TransportOptions,
+};
+use crate::provider::{Provider, ProviderAction, ProviderError, SnapshotStore, Tracked};
+
+pub use rest::{encode_path, pr_from_url};
+
+const MARK_READY: &str = r#"
+mutation($projectPath: ID!, $iid: String!) {
+  mergeRequestSetDraft(input: { projectPath: $projectPath, iid: $iid, draft: false }) {
+    errors mergeRequest { draft }
+  }
+}
+"#;
+
+#[derive(Clone, Debug)]
+pub struct GitlabConfig {
+    /// e.g. `gitlab:gitlab.com`.
+    pub id: ProviderId,
+    /// The instance root: `https://gitlab.com`, or `https://host/sub` when self-hosted.
+    pub base_url: String,
+    /// Extra PEM roots for a private certificate authority.
+    pub tls_ca_file: Option<PathBuf>,
+    /// A failed job whose name matches is a test failure.
+    pub test_check_pattern: Regex,
+    /// Emit `ReviewRequested` for MRs that ask for your review.
+    pub track_review_requests: bool,
+    /// How often MRs on rows not in flight are polled.
+    pub cold_interval: Duration,
+    pub todos_interval: Duration,
+    /// How often the reviewer and created-by-me lists run.
+    pub discovery_interval: Duration,
+}
+
+impl GitlabConfig {
+    pub fn new(id: impl Into<ProviderId>, base_url: &str) -> Self {
+        let base = base_url.trim_end_matches('/');
+        let base_url = if base.contains("://") {
+            base.to_owned()
+        } else {
+            format!("https://{base}")
+        };
+        Self {
+            id: id.into(),
+            base_url,
+            tls_ca_file: None,
+            test_check_pattern: default_test_pattern(),
+            track_review_requests: true,
+            cold_interval: Duration::from_secs(5 * 60),
+            todos_interval: Duration::from_secs(2 * 60),
+            discovery_interval: Duration::from_secs(5 * 60),
+        }
+    }
+
+    pub fn api_base(&self) -> String {
+        format!("{}/api/v4", self.base_url)
+    }
+
+    pub fn graphql_url(&self) -> String {
+        format!("{}/api/graphql", self.base_url)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    me: Option<Identity>,
+    /// Keys of thread, mention and discovery events already sent by this process.
+    seen: HashSet<String>,
+    /// Events built in a round that later failed; sent with the next good round.
+    pending: Vec<IntegrationEvent>,
+    last_cold: Option<Instant>,
+    last_todos: Option<Instant>,
+    last_discovery: Option<Instant>,
+}
+
+pub struct GitlabProvider {
+    cfg: GitlabConfig,
+    client: CachedClient,
+    snapshots: Arc<dyn SnapshotStore>,
+    state: Mutex<State>,
+}
+
+/// Holds the state lock for one short, await-free step.
+macro_rules! state {
+    ($self:ident) => {
+        $self
+            .state
+            .lock()
+            .map_err(|_| ProviderError::Other("state lock poisoned".into()))?
+    };
+}
+
+/// Everything one poll learns about one MR.
+struct Observed {
+    mr: rest::Mr,
+    snap: PrSnapshot,
+    discussions: Vec<rest::Discussion>,
+    failed: Vec<String>,
+}
+
+impl GitlabProvider {
+    pub fn new(cfg: GitlabConfig, client: CachedClient, snapshots: Arc<dyn SnapshotStore>) -> Self {
+        Self {
+            cfg,
+            client,
+            snapshots,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// The real thing: a reqwest transport (with the custom CA, if any) and `token`.
+    pub fn connect(
+        cfg: GitlabConfig,
+        token: &str,
+        cache: Arc<dyn HttpCache>,
+        snapshots: Arc<dyn SnapshotStore>,
+    ) -> Result<Self, ProviderError> {
+        let opts = TransportOptions {
+            ca_file: cfg.tls_ca_file.clone(),
+            ..TransportOptions::default()
+        };
+        let transport = ReqwestTransport::new(&opts)?;
+        let client = Self::client(&cfg, Arc::new(transport), token, cache);
+        Ok(Self::new(cfg, client, snapshots))
+    }
+
+    /// A client with `PRIVATE-TOKEN` auth over any transport.
+    pub fn client(
+        cfg: &GitlabConfig,
+        transport: Arc<dyn HttpTransport>,
+        token: &str,
+        cache: Arc<dyn HttpCache>,
+    ) -> CachedClient {
+        let auth = Auth::Header {
+            name: "PRIVATE-TOKEN".into(),
+            value: token.to_owned(),
+        };
+        CachedClient::new(transport, cache, auth, cfg.id.0.clone())
+            .with_header("Accept", "application/json")
+    }
+
+    /// `https://host/sub/group/project/-/merge_requests/42` as a `PrRef` on this instance.
+    pub fn parse_url(&self, url: &str) -> Option<PrRef> {
+        pr_from_url(&self.cfg.id, &self.cfg.base_url, url)
+    }
+
+    fn api(&self, path: &str) -> String {
+        format!("{}{path}", self.cfg.api_base())
+    }
+
+    fn mr_api(&self, pr: &PrRef, tail: &str) -> String {
+        self.api(&format!(
+            "/projects/{}/merge_requests/{}{tail}",
+            encode_path(&pr.repo),
+            pr.number
+        ))
+    }
+
+    async fn get<T: serde::de::DeserializeOwned>(&self, url: String) -> Result<T, ProviderError> {
+        Ok(self.client.get_json(CachedRequest::new(url)).await?.value)
+    }
+
+    /// Returns events not yet sent by this process, and marks them sent.
+    fn fresh(&self, evs: Vec<IntegrationEvent>) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut st = state!(self);
+        Ok(evs
+            .into_iter()
+            .filter(|e| st.seen.insert(e.key.clone()))
+            .collect())
+    }
+
+    /// Reads one MR with its approvals, discussions and, if the pipeline failed, failed jobs.
+    async fn observe(
+        &self,
+        pr: &PrRef,
+        prev: Option<&PrSnapshot>,
+    ) -> Result<Observed, ProviderError> {
+        let mr: rest::Mr = self.get(self.mr_api(pr, "")).await?;
+        let approvals: rest::Approvals = self.get(self.mr_api(pr, "/approvals")).await?;
+        let discussions: Vec<rest::Discussion> = self
+            .get(self.mr_api(pr, "/discussions?per_page=100"))
+            .await?;
+        let open = discussions.iter().filter(|d| d.is_open()).count() as u32;
+        let snap = mr.snapshot(pr, &approvals, open, prev);
+        // Failed job names only matter when a failure is new; diff_pr ignores them otherwise.
+        let new_failure = snap.state == PrState::Open
+            && snap.checks == CheckRollup::Failure
+            && prev.is_none_or(|p| p.checks != CheckRollup::Failure || p.head_sha != snap.head_sha);
+        let failed = if new_failure {
+            self.jobs(&mr, pr, true)
+                .await?
+                .iter()
+                .filter(|j| j.is_blocking_failure())
+                .map(|j| j.name.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Ok(Observed {
+            mr,
+            snap,
+            discussions,
+            failed,
+        })
+    }
+
+    /// Jobs of the head pipeline; it may live in a fork, so its own project id wins.
+    async fn jobs(
+        &self,
+        mr: &rest::Mr,
+        pr: &PrRef,
+        failed_only: bool,
+    ) -> Result<Vec<rest::Job>, ProviderError> {
+        let Some(p) = &mr.head_pipeline else {
+            return Ok(Vec::new());
+        };
+        let project = p
+            .project_id
+            .map_or_else(|| encode_path(&pr.repo), |id| id.to_string());
+        let scope = if failed_only {
+            "scope%5B%5D=failed&"
+        } else {
+            ""
+        };
+        let url = self.api(&format!(
+            "/projects/{project}/pipelines/{}/jobs?{scope}per_page=100",
+            p.id
+        ));
+        self.get(url).await
+    }
+
+    async fn poll_mr(
+        &self,
+        pr: &PrRef,
+        me: &Identity,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let prev = self.snapshots.get(pr);
+        let o = match self.observe(pr, prev.as_ref()).await {
+            Err(ProviderError::NotFound(_)) => {
+                tracing::warn!(%pr, "MR not found or not visible");
+                return Ok(Vec::new());
+            }
+            other => other?,
+        };
+        let mut evs = diff_pr(
+            prev.as_ref(),
+            &o.snap,
+            &o.failed,
+            &self.cfg.test_check_pattern,
+        );
+        self.snapshots.put(&o.snap);
+        if o.snap.state == PrState::Open {
+            let target = EntityRef::Pr(pr.clone());
+            let threads = o
+                .discussions
+                .iter()
+                .filter(|d| d.is_open())
+                .filter_map(|d| Some((d, d.notes.first()?)))
+                .filter(|(_, n)| !me.is(&n.author.username))
+                .map(|(d, n)| {
+                    let kind = EventKind::ReviewThread {
+                        thread_id: d.id.clone(),
+                        author: n.author.username.clone(),
+                        is_bot: n.author.is_bot(),
+                        excerpt: excerpt(&n.body),
+                        url: n.url(&o.mr.web_url),
+                    };
+                    IntegrationEvent::new(target.clone(), kind, n.created_at)
+                })
+                .collect();
+            evs.extend(self.fresh(threads)?);
+        }
+        Ok(evs)
+    }
+
+    /// Mentions and review requests from pending to-dos.
+    async fn poll_todos(&self, me: &Identity) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let got = self
+            .client
+            .get_json::<Vec<rest::Todo>>(CachedRequest::new(
+                self.api("/todos?state=pending&per_page=100"),
+            ))
+            .await?;
+        if got.from_cache {
+            return Ok(Vec::new());
+        }
+        let mut evs = Vec::new();
+        for t in &got.value {
+            let pr = match (&t.project, &t.target) {
+                (Some(p), Some(target)) if t.target_type == "MergeRequest" => {
+                    target.iid.map(|number| PrRef {
+                        provider: self.cfg.id.clone(),
+                        repo: p.path_with_namespace.clone(),
+                        number,
+                    })
+                }
+                _ => None,
+            };
+            let author = t
+                .author
+                .as_ref()
+                .map(|a| a.username.clone())
+                .unwrap_or_default();
+            match t.action_name.as_str() {
+                "mentioned" | "directly_addressed" if !me.is(&author) => {
+                    let target =
+                        pr.map_or_else(|| EntityRef::Url(t.target_url.clone()), EntityRef::Pr);
+                    let kind = EventKind::Mention {
+                        author,
+                        excerpt: excerpt(t.body.as_deref().unwrap_or_default()),
+                        url: t.target_url.clone(),
+                    };
+                    evs.push(IntegrationEvent::new(target, kind, t.created_at));
+                }
+                "review_requested" if self.cfg.track_review_requests => {
+                    if let Some(pr) = pr {
+                        let kind = EventKind::ReviewRequested;
+                        evs.push(IntegrationEvent::new(EntityRef::Pr(pr), kind, t.created_at));
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.fresh(evs)
+    }
+
+    async fn list_mrs(&self, query: &str) -> Result<Vec<rest::Mr>, ProviderError> {
+        self.get(self.api(&format!("/merge_requests?{query}")))
+            .await
+    }
+
+    /// MRs asking for my review become `ReviewRequested`; my untracked MRs become `PrOpened`.
+    async fn discover(
+        &self,
+        tracked: &Tracked,
+        me: &Identity,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut evs = Vec::new();
+        if self.cfg.track_review_requests {
+            let user = encode_path(&me.login);
+            let q = format!("scope=all&state=opened&reviewer_username={user}&per_page=50");
+            for mr in self.list_mrs(&q).await? {
+                if let Some(pr) = mr.pr(&self.cfg.id) {
+                    let kind = EventKind::ReviewRequested;
+                    evs.push(IntegrationEvent::new(
+                        EntityRef::Pr(pr),
+                        kind,
+                        mr.updated_at,
+                    ));
+                }
+            }
+        }
+        let known: HashSet<&PrRef> = tracked.hot_prs.iter().chain(&tracked.cold_prs).collect();
+        for mr in self
+            .list_mrs("scope=created_by_me&state=opened&per_page=50")
+            .await?
+        {
+            if let Some(pr) = mr.pr(&self.cfg.id).filter(|p| !known.contains(p)) {
+                let kind = EventKind::PrOpened {
+                    draft: mr.draft || mr.work_in_progress,
+                };
+                evs.push(IntegrationEvent::new(
+                    EntityRef::Pr(pr),
+                    kind,
+                    mr.updated_at,
+                ));
+            }
+        }
+        self.fresh(evs)
+    }
+
+    async fn round(&self, tracked: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let me = self.identity().await?;
+        let now = Instant::now();
+        let (cold_due, todos_due, discovery_due) = {
+            let st = state!(self);
+            let due = |last: Option<Instant>, every| last.is_none_or(|t| now >= t + every);
+            (
+                due(st.last_cold, self.cfg.cold_interval),
+                due(st.last_todos, self.cfg.todos_interval),
+                due(st.last_discovery, self.cfg.discovery_interval),
+            )
+        };
+        let cold = tracked.cold_prs.iter().filter(|_| cold_due);
+        let mut once = HashSet::new();
+        let prs: Vec<&PrRef> = tracked
+            .hot_prs
+            .iter()
+            .chain(cold)
+            .filter(|p| p.provider == self.cfg.id && once.insert(*p))
+            .collect();
+
+        let mut evs = Vec::new();
+        let result = async {
+            for pr in prs {
+                evs.extend(self.poll_mr(pr, &me).await?);
+            }
+            if cold_due {
+                state!(self).last_cold = Some(now);
+            }
+            if todos_due {
+                evs.extend(self.poll_todos(&me).await?);
+                state!(self).last_todos = Some(now);
+            }
+            if discovery_due {
+                evs.extend(self.discover(tracked, &me).await?);
+                state!(self).last_discovery = Some(now);
+            }
+            Ok::<(), ProviderError>(())
+        }
+        .await;
+        if let Err(e) = result {
+            state!(self).pending.append(&mut evs);
+            return Err(e);
+        }
+        Ok(evs)
+    }
+
+    async fn graphql(&self, body: &serde_json::Value) -> Result<serde_json::Value, ProviderError> {
+        let resp: rest::GqlResponse = self
+            .client
+            .send_json(Method::Post, &self.cfg.graphql_url(), Some(body))
+            .await?;
+        if let Some(e) = resp.errors.first() {
+            return Err(ProviderError::Other(format!("GraphQL: {}", e.message)));
+        }
+        resp.data
+            .ok_or_else(|| ProviderError::Other("GraphQL: empty response".into()))
+    }
+}
+
+#[async_trait]
+impl Provider for GitlabProvider {
+    fn id(&self) -> ProviderId {
+        self.cfg.id.clone()
+    }
+
+    async fn identity(&self) -> Result<Identity, ProviderError> {
+        if let Some(me) = state!(self).me.clone() {
+            return Ok(me);
+        }
+        let user: rest::User = self.get(self.api("/user")).await?;
+        let me = Identity {
+            provider: self.cfg.id.clone(),
+            login: user.username,
+            display_name: user.name,
+        };
+        state!(self).me = Some(me.clone());
+        Ok(me)
+    }
+
+    async fn poll(&self, tracked: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut evs = std::mem::take(&mut state!(self).pending);
+        match self.round(tracked).await {
+            Ok(more) => {
+                evs.extend(more);
+                Ok(evs)
+            }
+            Err(e) => {
+                let mut st = state!(self);
+                evs.append(&mut st.pending);
+                st.pending = evs;
+                Err(e)
+            }
+        }
+    }
+
+    async fn pr_detail(&self, pr: &PrRef, fresh: bool) -> Result<PrDetail, ProviderError> {
+        let key = format!("detail {pr}");
+        if !fresh && let Some(c) = self.client.cached_json::<PrDetail>(&key) {
+            return Ok(PrDetail {
+                from_cache: true,
+                ..c.value
+            });
+        }
+        let prev = self.snapshots.get(pr);
+        let o = self.observe(pr, prev.as_ref()).await?;
+        let url = &o.mr.web_url;
+        let (threads, notes): (Vec<_>, Vec<_>) = o.discussions.iter().partition(|d| d.is_thread());
+        let detail = PrDetail {
+            author: o
+                .mr
+                .author
+                .as_ref()
+                .map(|a| a.username.clone())
+                .unwrap_or_default(),
+            body_md: o.mr.description.clone().unwrap_or_default(),
+            checks: self
+                .jobs(&o.mr, pr, false)
+                .await?
+                .iter()
+                .map(rest::Job::check)
+                .collect(),
+            threads: threads.iter().map(|d| d.view(url)).collect(),
+            comments: notes
+                .iter()
+                .flat_map(|d| &d.notes)
+                .filter(|n| !n.system)
+                .map(|n| n.comment(url))
+                .collect(),
+            labels: o.mr.labels.clone(),
+            snapshot: o.snap,
+            from_cache: false,
+        };
+        self.client.remember(&key, &detail);
+        Ok(detail)
+    }
+
+    async fn work_item_detail(
+        &self,
+        _wi: &WorkItemRef,
+        _fresh: bool,
+    ) -> Result<WorkItemDetail, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    async fn search(&self, query: &str) -> Result<Vec<RemoteHit>, ProviderError> {
+        let q = encode_path(query);
+        let mrs = self
+            .list_mrs(&format!(
+                "scope=all&search={q}&order_by=updated_at&per_page=20"
+            ))
+            .await?;
+        Ok(mrs
+            .into_iter()
+            .filter_map(|mr| {
+                let pr = mr.pr(&self.cfg.id)?;
+                let state = match mr.state.as_str() {
+                    "merged" => RemoteState::Merged,
+                    "closed" => RemoteState::Closed,
+                    _ if mr.draft || mr.work_in_progress => RemoteState::Draft,
+                    _ => RemoteState::Open,
+                };
+                Some(RemoteHit {
+                    provider: self.cfg.id.clone(),
+                    subtitle: Some(format!("{}!{}", pr.repo, pr.number)),
+                    target: EntityRef::Pr(pr),
+                    title: mr.title,
+                    state: Some(state),
+                    url: mr.web_url,
+                })
+            })
+            .collect())
+    }
+
+    /// Only the engine calls this, and only after an explicit human `Command`.
+    async fn act(&self, action: ProviderAction) -> Result<(), ProviderError> {
+        match action {
+            ProviderAction::MarkReady(pr) => {
+                let mr: rest::Mr = self.get(self.mr_api(&pr, "")).await?;
+                if !(mr.draft || mr.work_in_progress) {
+                    return Ok(());
+                }
+                let body = serde_json::json!({
+                    "query": MARK_READY,
+                    "variables": { "projectPath": pr.repo, "iid": pr.number.to_string() },
+                });
+                let data = self.graphql(&body).await?;
+                match data["mergeRequestSetDraft"]["errors"]
+                    .as_array()
+                    .and_then(|e| e.first())
+                {
+                    Some(e) => Err(ProviderError::Other(e.as_str().unwrap_or("").to_owned())),
+                    None => Ok(()),
+                }
+            }
+            ProviderAction::Merge { pr, method } => {
+                let squash = match method {
+                    MergeMethod::Merge => false,
+                    MergeMethod::Squash => true,
+                    MergeMethod::Rebase => {
+                        return Err(ProviderError::Other(
+                            "GitLab sets fast-forward merges per project; choose merge or squash"
+                                .into(),
+                        ));
+                    }
+                };
+                let mut body = serde_json::json!({ "squash": squash });
+                // Refuse to merge a commit we have not seen: GitLab answers 409 if the head moved.
+                if let Some(s) = self.snapshots.get(&pr).filter(|s| !s.head_sha.is_empty()) {
+                    body["sha"] = s.head_sha.into();
+                }
+                let url = self.mr_api(&pr, "/merge");
+                match self.client.send(Method::Put, &url, Some(&body)).await {
+                    Ok(_) => Ok(()),
+                    Err(HttpError::Status { status, body }) => Err(ProviderError::Other(format!(
+                        "merge refused ({status}): {body}"
+                    ))),
+                    Err(e) => Err(e.into()),
+                }
+            }
+        }
+    }
+
+    fn rate(&self) -> RateState {
+        self.client.rate()
+    }
+}
+
+/// The first 200 characters of a comment, on one line.
+fn excerpt(body: &str) -> String {
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(200) {
+        Some((i, _)) => format!("{}...", &flat[..i]),
+        None => flat,
+    }
+}

@@ -1,0 +1,6 @@
+[
+  {"id": 8077, "iid": 77, "project_id": 78, "title": "Paginate users", "state": "opened", "draft": false,
+   "sha": "77aa", "source_branch": "paginate", "target_branch": "main",
+   "web_url": "https://gitlab.com/acme/api/-/merge_requests/77", "updated_at": "2026-12-16T08:30:00Z",
+   "detailed_merge_status": "unchecked", "references": {"full": "acme/api!77"}}
+]

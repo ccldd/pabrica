@@ -1,0 +1,22 @@
+[
+  {"id": 61, "project": {"id": 77, "path_with_namespace": "acme/platform/web"}, "author": {"username": "sam", "name": "Sam Doe"},
+   "action_name": "mentioned", "target_type": "MergeRequest", "target": {"id": 9042, "iid": 42, "title": "Retry token refresh on 502", "state": "opened"},
+   "target_url": "https://gitlab.com/acme/platform/web/-/merge_requests/42#note_3600",
+   "body": "@riley can you check the backoff before we ship?", "state": "pending", "created_at": "2026-12-16T09:00:00Z", "updated_at": "2026-12-16T09:00:00Z"},
+  {"id": 62, "project": {"id": 90, "path_with_namespace": "acme/ops"}, "author": {"username": "kim"},
+   "action_name": "directly_addressed", "target_type": "Issue", "target": {"id": 4005, "iid": 5, "title": "Outage review"},
+   "target_url": "https://gitlab.com/acme/ops/-/issues/5#note_4100",
+   "body": "@riley please add the timeline", "state": "pending", "created_at": "2026-12-16T08:40:00Z"},
+  {"id": 63, "project": {"id": 78, "path_with_namespace": "acme/api"}, "author": {"username": "kim"},
+   "action_name": "review_requested", "target_type": "MergeRequest", "target": {"id": 8077, "iid": 77, "title": "Paginate users"},
+   "target_url": "https://gitlab.com/acme/api/-/merge_requests/77",
+   "body": "Paginate users", "state": "pending", "created_at": "2026-12-16T08:30:00Z"},
+  {"id": 64, "project": {"id": 77, "path_with_namespace": "acme/platform/web"}, "author": {"username": "riley"},
+   "action_name": "mentioned", "target_type": "MergeRequest", "target": {"id": 9042, "iid": 42},
+   "target_url": "https://gitlab.com/acme/platform/web/-/merge_requests/42#note_3700",
+   "body": "cc @riley (myself)", "state": "pending", "created_at": "2026-12-16T08:50:00Z"},
+  {"id": 65, "project": {"id": 77, "path_with_namespace": "acme/platform/web"}, "author": {"username": "sam"},
+   "action_name": "assigned", "target_type": "MergeRequest", "target": {"id": 9042, "iid": 42},
+   "target_url": "https://gitlab.com/acme/platform/web/-/merge_requests/42",
+   "body": "Retry token refresh on 502", "state": "pending", "created_at": "2026-12-16T07:50:00Z"}
+]
