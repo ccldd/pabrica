@@ -19,7 +19,7 @@ use pabrica_core::{
     SearchQuery,
 };
 
-use crate::keymap::{SHORTCUTS, display_keys};
+use crate::keymap::{ActiveKeys, SHORTCUTS, display_keys};
 
 /// Result groups, in display order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -141,18 +141,18 @@ pub enum Run {
 #[derive(Clone)]
 pub struct PaletteCommand {
     pub label: String,
-    pub keys: Option<&'static str>,
+    pub keys: Option<String>,
     pub run: Run,
 }
 
 /// The palette's commands: every keyboard action, then one per theme.
-pub fn commands(themes: &[String]) -> Vec<PaletteCommand> {
+pub fn commands(themes: &[String], keys: &ActiveKeys) -> Vec<PaletteCommand> {
     SHORTCUTS
         .iter()
         .filter(|s| s.command)
         .map(|s| PaletteCommand {
             label: s.help.to_owned(),
-            keys: Some(s.keys),
+            keys: Some(keys.keys(s).to_owned()),
             run: Run::Action(s.action),
         })
         .chain(themes.iter().map(|t| PaletteCommand {
@@ -274,7 +274,7 @@ pub fn rank(
             Some(Entry {
                 group: Group::Commands,
                 title: c.label.clone(),
-                subtitle: c.keys.map(display_keys).unwrap_or_default(),
+                subtitle: c.keys.as_deref().map(display_keys).unwrap_or_default(),
                 target: Target::Command(i),
                 score: fuzzy(&c.label, &q.text)?,
             })
@@ -345,7 +345,7 @@ impl Palette {
             query: parse_query(""),
             hits: Vec::new(),
             agents: Vec::new(),
-            commands: commands(&[]),
+            commands: commands(&[], &ActiveKeys::get(cx)),
             recent: Vec::new(),
             entries: Vec::new(),
             _search: None,
@@ -390,7 +390,7 @@ impl Palette {
                     // No theme service (e.g. the fake engine): offer the built-ins.
                     _ => vec!["pabrica-dark".into(), "pabrica-light".into()],
                 };
-                p.commands = commands(&names);
+                p.commands = commands(&names, &ActiveKeys::get(cx));
                 if let Ok(Reply::Recent(r)) = recent {
                     p.recent = r;
                 }
@@ -579,7 +579,7 @@ mod tests {
             last_visited: chrono::Utc::now(),
             pinned: false,
         }];
-        let cmds = commands(&[]);
+        let cmds = commands(&[], &ActiveKeys::default());
         let out = rank(&parse_query("login"), &hits, &[], &cmds, &recent);
         let titles: Vec<&str> = out.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, ["login api", "login page", "login todo"]);
@@ -589,7 +589,10 @@ mod tests {
     #[test]
     fn command_scope_lists_only_commands() {
         let hits = vec![hit(SearchKind::Row, row("r1"), "theme row", 1.0)];
-        let cmds = commands(&["pabrica-dark".into(), "pabrica-light".into()]);
+        let cmds = commands(
+            &["pabrica-dark".into(), "pabrica-light".into()],
+            &ActiveKeys::default(),
+        );
         let out = rank(&parse_query(">theme"), &hits, &[], &cmds, &[]);
         assert!(out.iter().all(|e| e.group == Group::Commands));
         assert_eq!(out.len(), 2);
@@ -606,7 +609,13 @@ mod tests {
             last_visited: chrono::Utc::now(),
             pinned: true,
         }];
-        let out = rank(&parse_query(""), &[], &[], &commands(&[]), &recent);
+        let out = rank(
+            &parse_query(""),
+            &[],
+            &[],
+            &commands(&[], &ActiveKeys::default()),
+            &recent,
+        );
         assert_eq!(out[0].group, Group::Recent);
         assert_eq!(out[0].target, Target::Go(Route::Entity(row("r1"))));
         assert!(out[1..].iter().all(|e| e.group == Group::Commands));
@@ -621,10 +630,22 @@ mod tests {
             model: ModelPolicy::Dynamic,
             enabled: true,
         }];
-        let out = rank(&parse_query("@dev"), &[], &agents, &commands(&[]), &[]);
+        let out = rank(
+            &parse_query("@dev"),
+            &[],
+            &agents,
+            &commands(&[], &ActiveKeys::default()),
+            &[],
+        );
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].group, Group::Agents);
-        let all = rank(&parse_query("@"), &[], &agents, &commands(&[]), &[]);
+        let all = rank(
+            &parse_query("@"),
+            &[],
+            &agents,
+            &commands(&[], &ActiveKeys::default()),
+            &[],
+        );
         assert_eq!(all.len(), 1);
     }
 
@@ -639,7 +660,13 @@ mod tests {
                 1.0,
             ),
         ];
-        let out = rank(&parse_query("login"), &hits, &[], &commands(&[]), &[]);
+        let out = rank(
+            &parse_query("login"),
+            &hits,
+            &[],
+            &commands(&[], &ActiveKeys::default()),
+            &[],
+        );
         let at = |section, row| IndexPath {
             section,
             row,

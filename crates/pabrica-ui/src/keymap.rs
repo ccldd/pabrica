@@ -1,12 +1,16 @@
 //! Actions and the one table of default shortcuts. Owned by stream S10.
 //!
 //! Every binding lives in [`SHORTCUTS`], so the key-hint overlay, the sidebar hints and the
-//! palette's command list all read the same table. A `keymap` section in config can override
-//! it later by action name.
+//! palette's command list all read the same table. [`apply`] puts `config.keymap` overrides,
+//! keyed by action name such as `pabrica::ShowBoard`, on top.
 
+use std::collections::BTreeMap;
 use std::rc::Rc;
 
-use gpui::{Action, App, KeyBinding, KeyBindingContextPredicate};
+use gpui::{
+    Action, App, Global, KeyBinding, KeyBindingContextPredicate, KeyBindingMetaIndex, Keystroke,
+    OperatingSystem, Unbind,
+};
 
 gpui::actions!(
     pabrica,
@@ -20,6 +24,7 @@ gpui::actions!(
         ToggleSidebar,
         FocusSidebar,
         AskClaude,
+        NewChat,
         GoBack,
         GoForward,
         OpenFeed,
@@ -160,6 +165,14 @@ pub static SHORTCUTS: &[Shortcut] = &[
         true,
     ),
     s(
+        "ctrl-shift-j",
+        None,
+        || Box::new(NewChat),
+        TOOLS,
+        "New chat with Claude",
+        true,
+    ),
+    s(
         "ctrl-shift-n",
         None,
         || Box::new(OpenFeed),
@@ -281,6 +294,110 @@ pub fn bind(cx: &mut App) {
     cx.on_action(|_: &Quit, cx| cx.quit());
 }
 
+/// Tags the bindings [`apply`] adds, so a later call can take them out again.
+const OVERRIDE: KeyBindingMetaIndex = KeyBindingMetaIndex(0x5ab1);
+
+/// The keys in force: the defaults in [`SHORTCUTS`] with `config.keymap` overrides on top.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ActiveKeys {
+    /// Action name to keystroke, only for overrides that name a known action and parse.
+    overrides: BTreeMap<String, String>,
+}
+
+impl Global for ActiveKeys {}
+
+impl ActiveKeys {
+    /// Keeps the overrides that name a known action and parse; the rest come back as problems.
+    /// A blank value resets that action to its default.
+    pub fn resolve(raw: &BTreeMap<String, String>) -> (Self, Vec<String>) {
+        let mut overrides = BTreeMap::new();
+        let mut problems = Vec::new();
+        for (name, keys) in raw {
+            let keys = normalize(keys);
+            if keys.is_empty() {
+                continue;
+            }
+            if !SHORTCUTS.iter().any(|s| (s.action)().name() == name) {
+                problems.push(format!("keymap: no action named {name}"));
+            } else if keys
+                .split(' ')
+                .any(|k| Keystroke::parse_with_os(k, OperatingSystem::Windows).is_err())
+            {
+                problems.push(format!("keymap: {name}: cannot read the keys \"{keys}\""));
+            } else {
+                overrides.insert(name.clone(), keys);
+            }
+        }
+        (Self { overrides }, problems)
+    }
+
+    /// The keys that run `s` now.
+    pub fn keys<'a>(&'a self, s: &'a Shortcut) -> &'a str {
+        self.overrides
+            .get((s.action)().name())
+            .map_or(s.keys, String::as_str)
+    }
+
+    /// The keys of the first shortcut bound to `action`, as people write them.
+    pub fn label(&self, action: &dyn Action) -> Option<String> {
+        shortcut_for(action).map(|s| display_keys(self.keys(s)))
+    }
+
+    /// The keys in force in this app; the defaults before [`apply`] runs.
+    pub fn get(cx: &App) -> Self {
+        cx.try_global::<Self>().cloned().unwrap_or_default()
+    }
+}
+
+/// `Ctrl+Shift+K` and ` ctrl-shift-k ` both become `ctrl-shift-k`.
+fn normalize(keys: &str) -> String {
+    let k = keys.trim().to_lowercase();
+    if k.len() > 1 { k.replace('+', "-") } else { k }
+}
+
+/// Puts `config.keymap` over the defaults, replacing what an earlier call applied. Returns the
+/// overrides it skipped, with why.
+pub fn apply(raw: &BTreeMap<String, String>, cx: &mut App) -> Vec<String> {
+    let (active, problems) = ActiveKeys::resolve(raw);
+    let kept: Vec<KeyBinding> = cx
+        .key_bindings()
+        .borrow()
+        .bindings()
+        .filter(|b| b.meta() != Some(OVERRIDE))
+        .cloned()
+        .collect();
+    let mut added = Vec::new();
+    for s in SHORTCUTS {
+        let name = (s.action)().name();
+        let Some(keys) = active.overrides.get(name) else {
+            continue;
+        };
+        let predicate = predicate(s);
+        // Unbind drops the default keys for this action only, in the same context.
+        let unbind = Box::new(Unbind(name.into()));
+        let bindings = [
+            KeyBinding::load(s.keys, unbind, predicate.clone(), false, None, cx),
+            KeyBinding::load(keys, (s.action)(), predicate, false, None, cx),
+        ];
+        added.extend(
+            bindings
+                .into_iter()
+                .flatten()
+                .map(|b| b.with_meta(OVERRIDE)),
+        );
+    }
+    cx.clear_key_bindings();
+    cx.bind_keys(kept.into_iter().chain(added));
+    cx.set_global(active);
+    problems
+}
+
+fn predicate(s: &Shortcut) -> Option<Rc<KeyBindingContextPredicate>> {
+    s.context
+        .and_then(|c| KeyBindingContextPredicate::parse(c).ok())
+        .map(Rc::new)
+}
+
 /// The first shortcut bound to `action`.
 pub fn shortcut_for(action: &dyn Action) -> Option<&'static Shortcut> {
     SHORTCUTS.iter().find(|s| (s.action)().partial_eq(action))
@@ -357,6 +474,35 @@ mod tests {
             assert!(shortcut_for(a.as_ref()).is_some(), "{}", a.name());
         }
         assert_eq!(shortcut_for(&ShowTodo).map(|s| s.keys), Some("ctrl-2"));
+    }
+
+    #[test]
+    fn overrides_replace_defaults_by_action_name() {
+        let raw: BTreeMap<String, String> = [
+            ("pabrica::ShowBoard", "Ctrl+Shift+B"),
+            ("pabrica::ShowTodo", "  "),
+            ("pabrica::Nope", "ctrl-n"),
+            ("pabrica::ShowHistory", "ctrl-a-b"),
+        ]
+        .into_iter()
+        .map(|(a, k)| (a.to_owned(), k.to_owned()))
+        .collect();
+        let (active, problems) = ActiveKeys::resolve(&raw);
+        assert_eq!(active.label(&ShowBoard).as_deref(), Some("Ctrl+Shift+B"));
+        // Blank resets; unknown actions and bad keys are reported and leave the default.
+        assert_eq!(active.label(&ShowTodo).as_deref(), Some("Ctrl+2"));
+        assert_eq!(active.label(&ShowHistory).as_deref(), Some("Ctrl+3"));
+        assert_eq!(problems.len(), 2, "{problems:?}");
+        assert!(problems[0].contains("pabrica::Nope"), "{problems:?}");
+        assert_eq!(
+            ActiveKeys::default().label(&ShowBoard).as_deref(),
+            Some("Ctrl+1")
+        );
+    }
+
+    #[test]
+    fn new_chat_is_ctrl_shift_j() {
+        assert_eq!(shortcut_for(&NewChat).map(|s| s.keys), Some("ctrl-shift-j"));
     }
 
     #[test]

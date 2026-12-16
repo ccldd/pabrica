@@ -25,9 +25,9 @@ use crate::chat::{ChatPanel, ChatPanelEvent};
 use crate::detail::{DetailEvent, DetailPane, DetailTarget};
 use crate::history::{HistoryPage, OpenEntity};
 use crate::keymap::{
-    self, AskClaude, Dismiss, FocusSidebar, GoBack, GoForward, OpenFeed, OpenPalette, Quit,
-    SHORTCUTS, ShowBoard, ShowHistory, ShowSettings, ShowTodo, ToggleKeyHints, ToggleQueue,
-    ToggleSidebar, display_keys,
+    self, ActiveKeys, AskClaude, Dismiss, FocusSidebar, GoBack, GoForward, NewChat, OpenFeed,
+    OpenPalette, Quit, SHORTCUTS, ShowBoard, ShowHistory, ShowSettings, ShowTodo, ToggleKeyHints,
+    ToggleQueue, ToggleSidebar, display_keys,
 };
 use crate::palette::{Palette, PaletteEvent, Run, kind_label};
 use crate::settings::SettingsPage;
@@ -331,14 +331,11 @@ impl Workspace {
             if self.chat_open {
                 self.close_chat(window, cx);
             } else {
-                self.chat_open = true;
-                let ctx = self.screen(cx);
-                self.chat_panel.update(cx, |c, cx| {
-                    c.set_context(ctx, cx);
-                    c.focus_input(window, cx);
-                });
-                cx.notify();
+                self.open_chat(window, cx);
             }
+        } else if is(&NewChat) {
+            self.open_chat(window, cx);
+            self.chat_panel.update(cx, |c, cx| c.new_chat(cx));
         } else if is(&OpenFeed) {
             self.feed_open = !self.feed_open;
             if self.feed_open {
@@ -423,6 +420,7 @@ impl Workspace {
         }
         window.open_dialog(cx, |dialog, _, cx| {
             let muted = cx.theme().muted_foreground;
+            let keys = ActiveKeys::get(cx);
             let mut groups: Vec<&str> = SHORTCUTS.iter().map(|s| s.group).collect();
             groups.dedup();
             let mut cols = h_flex().gap_8().items_start();
@@ -438,7 +436,7 @@ impl Workspace {
                             .gap_4()
                             .text_sm()
                             .child(s.help)
-                            .child(Kbd::label(display_keys(s.keys))),
+                            .child(Kbd::label(display_keys(keys.keys(s)))),
                     );
                 }
                 cols = cols.child(col);
@@ -542,6 +540,16 @@ impl Workspace {
         self.call(Command::AppScreenSet { context: ctx }, cx);
     }
 
+    fn open_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_open = true;
+        let ctx = self.screen(cx);
+        self.chat_panel.update(cx, |c, cx| {
+            c.set_context(ctx, cx);
+            c.focus_input(window, cx);
+        });
+        cx.notify();
+    }
+
     fn close_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_open = false;
         window.focus(&self.focus, cx);
@@ -552,7 +560,7 @@ impl Workspace {
         send(&self.engine, cmd, cx);
     }
 
-    /// Reads config; at start-up also opens `app.default_page` unless you have moved already.
+    /// Reads config and applies its key overrides; at start-up also opens `app.default_page` unless you have moved already.
     fn load_config(&self, starting: bool, window: &mut Window, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -561,6 +569,15 @@ impl Workspace {
                 return;
             };
             let _ = this.update_in(cx, |ws, window, cx| {
+                let overrides = config
+                    .get("keymap")
+                    .and_then(|v| serde_json::from_value(v.clone()).ok())
+                    .unwrap_or_default();
+                for problem in keymap::apply(&overrides, cx) {
+                    eprintln!("pabrica: {problem}");
+                }
+                ws.sidebar.update(cx, |_, cx| cx.notify());
+                cx.notify();
                 let page = start_page(&config);
                 if starting && ws.nav == NavStack::start() && page != ws.page {
                     let route = sidebar::page_route(page);
@@ -612,12 +629,9 @@ impl Workspace {
             Some(e) => format!("{}  /  {} {}", self.page.label(), kind_label(e), e.key()).into(),
             None => self.page.label().into(),
         };
-        let search_keys = keymap::shortcut_for(&OpenPalette)
-            .map(|s| display_keys(s.keys))
-            .unwrap_or_default();
-        let ask_keys = keymap::shortcut_for(&AskClaude)
-            .map(|s| display_keys(s.keys))
-            .unwrap_or_default();
+        let keys = ActiveKeys::get(cx);
+        let search_keys = keys.label(&OpenPalette).unwrap_or_default();
+        let ask_keys = keys.label(&AskClaude).unwrap_or_default();
         h_flex()
             .h(px(44.0))
             .flex_none()

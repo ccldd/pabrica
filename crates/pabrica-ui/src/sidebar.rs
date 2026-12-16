@@ -19,8 +19,8 @@ use pabrica_core::{
 };
 
 use crate::keymap::{
-    self, AskClaude, OpenFeed, OpenPalette, OpenSelected, SelectNext, SelectPrev, ShowBoard,
-    ShowHistory, ShowSettings, ShowTodo, TogglePin, display_keys,
+    self, ActiveKeys, AskClaude, OpenFeed, OpenPalette, OpenSelected, SelectNext, SelectPrev,
+    ShowBoard, ShowHistory, ShowSettings, ShowTodo, TogglePin,
 };
 use crate::theme::{remote_state_color, status_color};
 use crate::todo::logic::badge_count;
@@ -249,8 +249,8 @@ fn page_action(p: Page) -> Box<dyn Action> {
     }
 }
 
-fn keys_of(action: &dyn Action) -> Option<String> {
-    keymap::shortcut_for(action).map(|s| display_keys(s.keys))
+fn keys_of(action: &dyn Action, cx: &App) -> Option<String> {
+    ActiveKeys::get(cx).label(action)
 }
 
 fn entity_icon(t: &EntityRef) -> IconName {
@@ -343,7 +343,7 @@ impl Render for Sidebar {
             if count.0 > 0 {
                 right = right.child(badge(count.0, count.1, count.2));
             }
-            if let Some(keys) = keys_of(page_action(page).as_ref()) {
+            if let Some(keys) = keys_of(page_action(page).as_ref(), cx) {
                 right = right.child(div().text_xs().text_color(muted).child(keys));
             }
             let mut icon = Icon::new(page_icon(page));
@@ -474,9 +474,9 @@ impl Sidebar {
         let theme = cx.theme();
         let muted = theme.muted_foreground;
         let paused = self.queue.as_ref().is_some_and(|q| q.paused);
-        let ask_keys = keys_of(&AskClaude).unwrap_or_default();
-        let search_keys = keys_of(&OpenPalette).unwrap_or_default();
-        let feed_keys = keys_of(&OpenFeed).unwrap_or_default();
+        let ask_keys = keys_of(&AskClaude, cx).unwrap_or_default();
+        let search_keys = keys_of(&OpenPalette, cx).unwrap_or_default();
+        let feed_keys = keys_of(&OpenFeed, cx).unwrap_or_default();
 
         let queue_button = Button::new("queue-toggle")
             .icon(if paused {
@@ -610,7 +610,11 @@ mod tests {
     #[test]
     fn every_page_has_a_route_and_keys() {
         for p in Page::ALL {
-            assert!(keys_of(page_action(p).as_ref()).is_some());
+            assert!(
+                ActiveKeys::default()
+                    .label(page_action(p).as_ref())
+                    .is_some()
+            );
             let r = page_route(p);
             assert!(!matches!(r, Route::Entity(_)));
         }
