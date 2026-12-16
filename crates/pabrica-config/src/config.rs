@@ -105,10 +105,12 @@ impl Config {
             }
         }
         let mut names = BTreeSet::new();
+        let mut ids = BTreeSet::new();
         for (i, a) in self.agents.roster.iter().enumerate() {
+            let same_name = !names.insert(a.name.to_lowercase());
             if a.name.trim().is_empty() {
                 bad(format!("agents.roster.{i}.name"), "name is empty".into());
-            } else if !names.insert(a.name.to_lowercase()) {
+            } else if same_name {
                 bad(
                     format!("agents.roster.{i}.name"),
                     format!("agent name `{}` is used twice", a.name),
@@ -127,6 +129,28 @@ impl Config {
                     format!("agents.roster.{i}.count"),
                     "must be at least 1; set `enabled: false` to turn it off".into(),
                 );
+            }
+            if a.count > MAX_AGENT_COUNT {
+                bad(
+                    format!("agents.roster.{i}.count"),
+                    format!("must be at most {MAX_AGENT_COUNT}"),
+                );
+            }
+            // `count: 2` on "Developer" adds "Developer 2"; its id must not clash with another entry.
+            for n in 1..=a.count.min(MAX_AGENT_COUNT) {
+                let name = if n == 1 {
+                    a.name.clone()
+                } else {
+                    format!("{} {n}", a.name)
+                };
+                let id = name.to_lowercase().replace(' ', "-");
+                // A plain repeated name is reported above.
+                if !ids.insert(id) && !(n == 1 && same_name) {
+                    bad(
+                        format!("agents.roster.{i}.count"),
+                        format!("makes an agent `{name}` that clashes with another agent"),
+                    );
+                }
             }
             if a.role == AgentRole::Human {
                 bad(
@@ -323,6 +347,9 @@ impl AgentsConfig {
             .unwrap_or_else(|| default_model(kind).to_owned())
     }
 }
+
+/// The most agents one roster entry may make with `count`.
+pub const MAX_AGENT_COUNT: u32 = 10;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct RosterEntry {
@@ -606,6 +633,22 @@ mod tests {
                 .iter()
                 .any(|p| p.key.as_deref() == Some("agents.roster.1.count"))
         );
+    }
+
+    #[test]
+    fn roster_count_is_capped_and_its_names_may_not_clash() {
+        let mut c = Config::default();
+        assert!(c.validate().is_empty());
+        c.agents.roster[1].count = MAX_AGENT_COUNT + 1;
+        let p = c.validate();
+        assert!(p.iter().any(|p| p.message.contains("at most")), "{p:?}");
+        c.agents.roster[1].count = 2;
+        let mut extra = c.agents.roster[1].clone();
+        extra.name = format!("{} 2", extra.name);
+        extra.count = 1;
+        c.agents.roster.push(extra);
+        let p = c.validate();
+        assert!(p.iter().any(|p| p.message.contains("clashes")), "{p:?}");
     }
 
     #[test]

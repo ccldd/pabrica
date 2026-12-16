@@ -102,6 +102,23 @@ impl GitWorkspaces {
     }
 }
 
+/// The repo's default branch: config, then `origin/HEAD`, then what origin says. Never a guess.
+async fn default_branch(repo: &RepoConfig, path: &Path) -> Option<String> {
+    if let Some(b) = &repo.default_branch {
+        return Some(b.clone());
+    }
+    if let Ok(b) = git(path, &["rev-parse", "--abbrev-ref", "origin/HEAD"]).await {
+        return Some(b.trim_start_matches("origin/").to_owned());
+    }
+    let out = git(path, &["ls-remote", "--symref", "origin", "HEAD"])
+        .await
+        .ok()?;
+    out.lines()
+        .find_map(|l| l.strip_prefix("ref: refs/heads/"))
+        .and_then(|l| l.split_whitespace().next())
+        .map(str::to_owned)
+}
+
 /// Someone else's PR never runs in my own checkout: an `in_place` repo gives a review row a worktree.
 fn sandboxed(row: &Row, repo: Option<&RepoConfig>) -> Option<RepoConfig> {
     let mut r = repo?.clone();
@@ -367,12 +384,8 @@ impl Workspaces for GitWorkspaces {
             .branch
             .clone()
             .unwrap_or_else(|| format!("pabrica/{}", row_slug(row)));
-        let default = match &repo.default_branch {
-            Some(b) => b.clone(),
-            None => git(&path, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
-                .await
-                .map(|b| b.trim_start_matches("origin/").to_owned())
-                .unwrap_or_else(|_| "main".into()),
+        let Some(default) = default_branch(repo, &path).await else {
+            return skip("the default branch is unknown");
         };
         if branch == default {
             return skip("it is the default branch");
@@ -789,6 +802,50 @@ mod tests {
         assert!(w.path.join(".git").exists());
         ws.remove(&r, Some(&repo), false).await.unwrap();
         assert!(!w.path.exists());
+    }
+
+    #[tokio::test]
+    async fn a_master_default_is_found_on_origin_and_never_pushed() {
+        if !have_git() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (repo_path, origin) = (dir.path().join("repo"), dir.path().join("origin.git"));
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let o = origin.to_string_lossy().to_string();
+        git(dir.path(), &["init", "-q", "--bare", "-b", "master", &o])
+            .await
+            .unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "master"],
+            vec![
+                "-c",
+                "user.email=a@b",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+            vec!["remote", "add", "origin", &o],
+            vec!["push", "-q", "origin", "master"],
+        ] {
+            git(&repo_path, &args).await.unwrap();
+        }
+        let repo = RepoConfig {
+            id: "app".into(),
+            path: repo_path.clone(),
+            default_branch: None,
+            isolation: Isolation::InPlace,
+            allowed_tools: Vec::new(),
+        };
+        let ws = GitWorkspaces::new(&dir.path().join("data"));
+        let mut r = row("On master");
+        r.branch = Some("master".into());
+        let p = ws.push(&r, Some(&repo)).await.unwrap();
+        assert_eq!(p, PushOutcome::Skipped("it is the default branch".into()));
     }
     #[tokio::test]
     async fn push_refuses_a_diverged_remote_branch() {
