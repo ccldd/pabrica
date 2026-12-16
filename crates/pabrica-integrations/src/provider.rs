@@ -2,8 +2,8 @@
 
 use async_trait::async_trait;
 use pabrica_core::{
-    Identity, IntegrationEvent, MergeMethod, PrDetail, PrRef, ProviderId, RateState, RemoteHit,
-    WorkItemDetail, WorkItemRef,
+    Identity, IntegrationEvent, MergeMethod, PrDetail, PrRef, PrSnapshot, ProviderId, RateState,
+    RemoteHit, WorkItemDetail, WorkItemRef,
 };
 
 /// What the poller should watch.
@@ -52,4 +52,40 @@ pub trait Provider: Send + Sync {
     async fn search(&self, query: &str) -> Result<Vec<RemoteHit>, ProviderError>;
     async fn act(&self, action: ProviderAction) -> Result<(), ProviderError>;
     fn rate(&self) -> RateState;
+}
+
+impl From<crate::http::HttpError> for ProviderError {
+    fn from(e: crate::http::HttpError) -> Self {
+        use crate::http::HttpError as H;
+        match e {
+            H::Auth => ProviderError::Auth,
+            H::RateLimited { .. } => ProviderError::RateLimited,
+            H::Status { status: 404, body } => ProviderError::NotFound(body),
+            H::Status { .. } | H::Transport(_) => ProviderError::Http(e.to_string()),
+            H::Decode(_) | H::Setup(_) => ProviderError::Other(e.to_string()),
+        }
+    }
+}
+
+/// The last snapshot per PR, kept so a poll can be diffed. The store (S1) can back it.
+pub trait SnapshotStore: Send + Sync {
+    fn get(&self, pr: &PrRef) -> Option<PrSnapshot>;
+    fn put(&self, snap: &PrSnapshot);
+}
+
+#[derive(Default)]
+pub struct MemorySnapshots {
+    map: std::sync::Mutex<std::collections::HashMap<PrRef, PrSnapshot>>,
+}
+
+impl SnapshotStore for MemorySnapshots {
+    fn get(&self, pr: &PrRef) -> Option<PrSnapshot> {
+        self.map.lock().ok()?.get(pr).cloned()
+    }
+
+    fn put(&self, snap: &PrSnapshot) {
+        if let Ok(mut m) = self.map.lock() {
+            m.insert(snap.pr.clone(), snap.clone());
+        }
+    }
 }

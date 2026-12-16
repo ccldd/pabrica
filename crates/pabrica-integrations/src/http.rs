@@ -1,19 +1,897 @@
-//! A reqwest client that reads through the store's HTTP cache. Owned by stream S3.
+//! A caching HTTP client shared by every provider. Owned by stream S3.
+//!
+//! `CachedClient` sends conditional GETs (`If-None-Match`, `If-Modified-Since`) from an
+//! [`HttpCache`], tracks rate-limit headers and refuses to send while paused. The wire is
+//! behind [`HttpTransport`] so tests swap in a fake and never touch the network.
 
-use pabrica_core::Timestamp;
+use std::collections::HashMap;
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-pub struct Cached<T> {
-    pub value: T,
-    pub from_cache: bool,
-    pub fetched_at: Timestamp,
+use async_trait::async_trait;
+use chrono::Utc;
+use pabrica_core::{RateState, Timestamp};
+use serde::de::DeserializeOwned;
+use tokio::sync::Semaphore;
+
+pub use pabrica_store::{CacheEntry, HttpCache};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Method {
+    Get,
+    Post,
+    Put,
+    Patch,
+    Delete,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpRequest {
+    pub method: Method,
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+}
+
+impl HttpRequest {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(&self.headers, name)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub headers: Vec<(String, String)>,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    /// Case-insensitive header lookup.
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(&self.headers, name)
+    }
+
+    pub fn is_success(&self) -> bool {
+        (200..300).contains(&self.status)
+    }
+}
+
+fn find_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    headers
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(name))
+        .map(|(_, v)| v.as_str())
 }
 
 #[derive(Debug, thiserror::Error)]
 pub enum HttpError {
     #[error("status {status}: {body}")]
     Status { status: u16, body: String },
+    /// 401: the token is missing, wrong or expired.
+    #[error("sign-in failed")]
+    Auth,
+    /// The server asked us to wait, or we are still inside a pause it asked for.
+    #[error("rate limited until {until:?}")]
+    RateLimited { until: Option<Timestamp> },
     #[error("request failed: {0}")]
-    Request(#[from] reqwest::Error),
+    Transport(String),
     #[error("bad response: {0}")]
     Decode(String),
+    #[error("bad client setup: {0}")]
+    Setup(String),
+}
+
+/// Sends one request. The real one is [`ReqwestTransport`]; tests use a fake.
+#[async_trait]
+pub trait HttpTransport: Send + Sync {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
+}
+
+#[derive(Clone, Debug)]
+pub struct TransportOptions {
+    pub user_agent: String,
+    pub timeout: Duration,
+    /// Extra PEM roots for a private certificate authority (on-prem ADO, self-hosted GitLab).
+    pub ca_file: Option<PathBuf>,
+}
+
+impl Default for TransportOptions {
+    fn default() -> Self {
+        Self {
+            user_agent: concat!("pabrica/", env!("CARGO_PKG_VERSION")).into(),
+            timeout: Duration::from_secs(30),
+            ca_file: None,
+        }
+    }
+}
+
+pub struct ReqwestTransport {
+    client: reqwest::Client,
+}
+
+impl ReqwestTransport {
+    pub fn new(opts: &TransportOptions) -> Result<Self, HttpError> {
+        let mut builder = reqwest::Client::builder()
+            .user_agent(opts.user_agent.clone())
+            .timeout(opts.timeout);
+        if let Some(path) = &opts.ca_file {
+            let pem = std::fs::read(path)
+                .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?;
+            let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?;
+            builder = builder.tls_certs_merge(certs);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| HttpError::Setup(e.to_string()))?;
+        Ok(Self { client })
+    }
+}
+
+#[async_trait]
+impl HttpTransport for ReqwestTransport {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        let method = match req.method {
+            Method::Get => reqwest::Method::GET,
+            Method::Post => reqwest::Method::POST,
+            Method::Put => reqwest::Method::PUT,
+            Method::Patch => reqwest::Method::PATCH,
+            Method::Delete => reqwest::Method::DELETE,
+        };
+        let mut rb = self.client.request(method, &req.url);
+        for (k, v) in &req.headers {
+            rb = rb.header(k.as_str(), v.as_str());
+        }
+        if let Some(body) = req.body {
+            rb = rb.body(body);
+        }
+        let resp = rb
+            .send()
+            .await
+            .map_err(|e| HttpError::Transport(e.to_string()))?;
+        let status = resp.status().as_u16();
+        let headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
+            .collect();
+        let body = resp
+            .bytes()
+            .await
+            .map_err(|e| HttpError::Transport(e.to_string()))?
+            .to_vec();
+        Ok(HttpResponse {
+            status,
+            headers,
+            body,
+        })
+    }
+}
+
+/// How requests prove who we are. The secret never appears in `Debug` output.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Auth {
+    None,
+    /// `Authorization: Bearer <token>` (GitHub).
+    Bearer(String),
+    /// HTTP Basic (ADO sends a PAT with an empty user name).
+    Basic {
+        user: String,
+        password: String,
+    },
+    /// A custom header, e.g. GitLab's `PRIVATE-TOKEN`.
+    Header {
+        name: String,
+        value: String,
+    },
+}
+
+impl fmt::Debug for Auth {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let kind = match self {
+            Auth::None => "None",
+            Auth::Bearer(_) => "Bearer(***)",
+            Auth::Basic { .. } => "Basic(***)",
+            Auth::Header { .. } => "Header(***)",
+        };
+        f.write_str(kind)
+    }
+}
+
+impl Auth {
+    fn header(&self) -> Option<(String, String)> {
+        match self {
+            Auth::None => None,
+            Auth::Bearer(t) => Some(("Authorization".into(), format!("Bearer {t}"))),
+            Auth::Basic { user, password } => Some((
+                "Authorization".into(),
+                format!("Basic {}", base64(format!("{user}:{password}").as_bytes())),
+            )),
+            Auth::Header { name, value } => Some((name.clone(), value.clone())),
+        }
+    }
+}
+
+/// A GET that may be answered from cache.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CachedRequest {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+}
+
+impl CachedRequest {
+    pub fn new(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            headers: Vec::new(),
+        }
+    }
+
+    pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Cached<T> {
+    pub value: T,
+    /// True when the server said 304 (or we never asked), so the body is the stored one.
+    pub from_cache: bool,
+    pub fetched_at: Timestamp,
+    /// Headers of the response that produced this value; empty when served without a request.
+    pub headers: Vec<(String, String)>,
+}
+
+impl<T> Cached<T> {
+    pub fn header(&self, name: &str) -> Option<&str> {
+        find_header(&self.headers, name)
+    }
+}
+
+/// The rate-limit view: one bucket per `x-ratelimit-resource` (GitHub has core, graphql,
+/// search), and one pause that holds every request.
+#[derive(Default)]
+struct RateBook {
+    buckets: HashMap<String, RateState>,
+    paused_until: Option<Timestamp>,
+}
+
+impl RateBook {
+    /// The tightest bucket, with the pause folded in.
+    fn view(&self) -> RateState {
+        let mut out = self
+            .buckets
+            .values()
+            .min_by(|a, b| fraction(a).total_cmp(&fraction(b)))
+            .cloned()
+            .unwrap_or_default();
+        out.paused_until = self.paused_until;
+        out
+    }
+}
+
+/// Remaining quota as 0.0..=1.0; unknown counts as full.
+pub fn fraction(r: &RateState) -> f64 {
+    match (r.remaining, r.limit) {
+        (Some(rem), Some(lim)) if lim > 0 => f64::from(rem) / f64::from(lim),
+        _ => 1.0,
+    }
+}
+
+pub struct CachedClient {
+    transport: Arc<dyn HttpTransport>,
+    cache: Arc<dyn HttpCache>,
+    auth: Auth,
+    /// Prefix for cache keys, so two accounts on one host never share entries.
+    namespace: String,
+    default_headers: Vec<(String, String)>,
+    rate: Mutex<RateBook>,
+    limit: Option<Semaphore>,
+}
+
+impl CachedClient {
+    pub fn new(
+        transport: Arc<dyn HttpTransport>,
+        cache: Arc<dyn HttpCache>,
+        auth: Auth,
+        namespace: impl Into<String>,
+    ) -> Self {
+        Self {
+            transport,
+            cache,
+            auth,
+            namespace: namespace.into(),
+            default_headers: Vec::new(),
+            rate: Mutex::new(RateBook::default()),
+            limit: None,
+        }
+    }
+
+    /// A header sent on every request, e.g. `Accept`.
+    pub fn with_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.default_headers.push((name.into(), value.into()));
+        self
+    }
+
+    /// Caps requests in flight at once (ADO asks for two).
+    pub fn with_max_concurrent(mut self, n: usize) -> Self {
+        self.limit = Some(Semaphore::new(n.max(1)));
+        self
+    }
+
+    pub fn rate(&self) -> RateState {
+        self.rate.lock().map(|r| r.view()).unwrap_or_default()
+    }
+
+    fn cache_key(&self, url: &str) -> String {
+        format!("{} {url}", self.namespace)
+    }
+
+    /// GET with `If-None-Match` / `If-Modified-Since` from the cache. On 304 returns the cached body.
+    pub async fn get_json<T: DeserializeOwned>(
+        &self,
+        req: CachedRequest,
+    ) -> Result<Cached<T>, HttpError> {
+        let key = self.cache_key(&req.url);
+        let stored = self.cache.get(&key);
+        let mut headers = req.headers;
+        if let Some(entry) = &stored {
+            if let Some(etag) = &entry.etag {
+                headers.push(("If-None-Match".into(), etag.clone()));
+            }
+            if let Some(lm) = &entry.last_modified {
+                headers.push(("If-Modified-Since".into(), lm.clone()));
+            }
+        }
+        let resp = self.exchange(Method::Get, &req.url, headers, None).await?;
+        let now = Utc::now();
+        if resp.status == 304 {
+            let Some(mut entry) = stored else {
+                return Err(HttpError::Status {
+                    status: 304,
+                    body: "not modified, but nothing cached".into(),
+                });
+            };
+            entry.fetched_at = now;
+            let value = decode(&entry.body)?;
+            self.cache.put(&key, entry);
+            return Ok(Cached {
+                value,
+                from_cache: true,
+                fetched_at: now,
+                headers: resp.headers,
+            });
+        }
+        let resp = check(resp)?;
+        let value = decode(&resp.body)?;
+        let etag = resp.header("etag").map(str::to_owned);
+        let last_modified = resp.header("last-modified").map(str::to_owned);
+        if etag.is_some() || last_modified.is_some() {
+            self.cache.put(
+                &key,
+                CacheEntry {
+                    etag,
+                    last_modified,
+                    body: resp.body,
+                    fetched_at: now,
+                },
+            );
+        }
+        Ok(Cached {
+            value,
+            from_cache: false,
+            fetched_at: now,
+            headers: resp.headers,
+        })
+    }
+
+    /// The stored body for `url`, without any request.
+    pub fn cached_json<T: DeserializeOwned>(&self, url: &str) -> Option<Cached<T>> {
+        let entry = self.cache.get(&self.cache_key(url))?;
+        Some(Cached {
+            value: decode(&entry.body).ok()?,
+            from_cache: true,
+            fetched_at: entry.fetched_at,
+            headers: Vec::new(),
+        })
+    }
+
+    /// Stores a value the provider built itself (e.g. a GraphQL detail) under `key`.
+    pub fn remember<T: serde::Serialize>(&self, key: &str, value: &T) {
+        if let Ok(body) = serde_json::to_vec(value) {
+            self.cache.put(
+                &self.cache_key(key),
+                CacheEntry {
+                    etag: None,
+                    last_modified: None,
+                    body,
+                    fetched_at: Utc::now(),
+                },
+            );
+        }
+    }
+
+    /// A non-cached request with an optional JSON body, decoded as JSON.
+    pub async fn send_json<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<T, HttpError> {
+        let resp = self.send(method, url, body).await?;
+        decode(&resp.body)
+    }
+
+    /// A non-cached request; any non-2xx status is an error.
+    pub async fn send(
+        &self,
+        method: Method,
+        url: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<HttpResponse, HttpError> {
+        let mut headers = Vec::new();
+        let bytes = match body {
+            Some(b) => {
+                headers.push(("Content-Type".into(), "application/json".into()));
+                Some(serde_json::to_vec(b).map_err(|e| HttpError::Decode(e.to_string()))?)
+            }
+            None => None,
+        };
+        check(self.exchange(method, url, headers, bytes).await?)
+    }
+
+    /// Sends one request: honours a pause, adds auth, records rate headers.
+    async fn exchange(
+        &self,
+        method: Method,
+        url: &str,
+        extra: Vec<(String, String)>,
+        body: Option<Vec<u8>>,
+    ) -> Result<HttpResponse, HttpError> {
+        if let Some(until) = self.paused() {
+            return Err(HttpError::RateLimited { until: Some(until) });
+        }
+        let _permit = match &self.limit {
+            Some(s) => Some(
+                s.acquire()
+                    .await
+                    .map_err(|e| HttpError::Transport(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let mut headers = self.default_headers.clone();
+        headers.extend(self.auth.header());
+        headers.extend(extra);
+        let resp = self
+            .transport
+            .send(HttpRequest {
+                method,
+                url: url.to_owned(),
+                headers,
+                body,
+            })
+            .await?;
+        self.observe(&resp)
+    }
+
+    fn paused(&self) -> Option<Timestamp> {
+        let mut book = self.rate.lock().ok()?;
+        match book.paused_until {
+            Some(t) if t > Utc::now() => Some(t),
+            Some(_) => {
+                book.paused_until = None;
+                None
+            }
+            None => None,
+        }
+    }
+
+    /// Records rate headers; turns a throttling response into `RateLimited` and a pause.
+    fn observe(&self, resp: &HttpResponse) -> Result<HttpResponse, HttpError> {
+        let now = Utc::now();
+        let seen = parse_rate(resp);
+        let throttled = resp.status == 429
+            || (resp.status == 403
+                && (resp.header("retry-after").is_some()
+                    || seen.as_ref().and_then(|r| r.remaining) == Some(0)));
+        let mut until = None;
+        if let Ok(mut book) = self.rate.lock() {
+            if let Some(state) = seen.clone() {
+                let resource = resp
+                    .header("x-ratelimit-resource")
+                    .unwrap_or("default")
+                    .to_owned();
+                book.buckets.insert(resource, state);
+            }
+            if throttled {
+                let t = retry_after(resp, now)
+                    .or_else(|| seen.as_ref().and_then(|r| r.reset_at))
+                    .filter(|t| *t > now)
+                    .unwrap_or(now + chrono::Duration::seconds(60));
+                book.paused_until = Some(t);
+                until = Some(t);
+            }
+        }
+        if throttled {
+            tracing::warn!(status = resp.status, ?until, "rate limited; pausing");
+            return Err(HttpError::RateLimited { until });
+        }
+        Ok(resp.clone())
+    }
+}
+
+fn check(resp: HttpResponse) -> Result<HttpResponse, HttpError> {
+    match resp.status {
+        s if (200..300).contains(&s) => Ok(resp),
+        401 => Err(HttpError::Auth),
+        status => Err(HttpError::Status {
+            status,
+            body: String::from_utf8_lossy(&resp.body)
+                .chars()
+                .take(500)
+                .collect(),
+        }),
+    }
+}
+
+fn decode<T: DeserializeOwned>(body: &[u8]) -> Result<T, HttpError> {
+    // An empty 2xx body (e.g. 204) decodes as JSON null.
+    let body: &[u8] = if body.is_empty() { b"null" } else { body };
+    serde_json::from_slice(body).map_err(|e| HttpError::Decode(e.to_string()))
+}
+
+/// Reads `x-ratelimit-*` (GitHub) or `ratelimit-*` (GitLab) headers.
+pub fn parse_rate(resp: &HttpResponse) -> Option<RateState> {
+    let get = |name: &str| {
+        resp.header(&format!("x-ratelimit-{name}"))
+            .or_else(|| resp.header(&format!("ratelimit-{name}")))
+    };
+    let remaining = get("remaining").and_then(|v| v.trim().parse().ok());
+    let limit = get("limit").and_then(|v| v.trim().parse().ok());
+    let reset_at = get("reset")
+        .and_then(|v| v.trim().parse::<i64>().ok())
+        .and_then(|s| chrono::DateTime::from_timestamp(s, 0));
+    (remaining.is_some() || limit.is_some()).then_some(RateState {
+        remaining,
+        limit,
+        reset_at,
+        paused_until: None,
+    })
+}
+
+/// `Retry-After` as seconds or an HTTP date.
+fn retry_after(resp: &HttpResponse, now: Timestamp) -> Option<Timestamp> {
+    let v = resp.header("retry-after")?.trim();
+    if let Ok(secs) = v.parse::<i64>() {
+        return Some(now + chrono::Duration::seconds(secs));
+    }
+    chrono::DateTime::parse_from_rfc2822(v)
+        .ok()
+        .map(|t| t.with_timezone(&Utc))
+}
+
+fn base64(input: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b = [
+            chunk[0],
+            chunk.get(1).copied().unwrap_or(0),
+            chunk.get(2).copied().unwrap_or(0),
+        ];
+        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+/// An `HttpCache` in memory, for tests and until the store backs it.
+#[derive(Default)]
+pub struct MemoryCache {
+    entries: Mutex<HashMap<String, CacheEntry>>,
+}
+
+impl MemoryCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+impl HttpCache for MemoryCache {
+    fn get(&self, key: &str) -> Option<CacheEntry> {
+        self.entries.lock().ok()?.get(key).cloned()
+    }
+
+    fn put(&self, key: &str, entry: CacheEntry) {
+        if let Ok(mut m) = self.entries.lock() {
+            m.insert(key.to_owned(), entry);
+        }
+    }
+}
+
+/// A scripted transport for tests in this crate (GitHub, ADO, GitLab).
+#[cfg(test)]
+pub(crate) mod testing {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct Route {
+        method: Method,
+        url: String,
+        replies: VecDeque<HttpResponse>,
+    }
+
+    /// Answers by exact method and URL. Replies queue up; the last one repeats.
+    #[derive(Default)]
+    pub struct FakeTransport {
+        routes: Mutex<Vec<Route>>,
+        log: Mutex<Vec<HttpRequest>>,
+    }
+
+    impl FakeTransport {
+        pub fn new() -> Arc<Self> {
+            Arc::new(Self::default())
+        }
+
+        pub fn on(&self, method: Method, url: &str, reply: HttpResponse) -> &Self {
+            let mut routes = self.routes.lock().unwrap();
+            match routes
+                .iter_mut()
+                .find(|r| r.method == method && r.url == url)
+            {
+                Some(r) => r.replies.push_back(reply),
+                None => routes.push(Route {
+                    method,
+                    url: url.to_owned(),
+                    replies: VecDeque::from([reply]),
+                }),
+            }
+            self
+        }
+
+        pub fn requests(&self) -> Vec<HttpRequest> {
+            self.log.lock().unwrap().clone()
+        }
+
+        pub fn count(&self, method: Method, url: &str) -> usize {
+            self.requests()
+                .iter()
+                .filter(|r| r.method == method && r.url == url)
+                .count()
+        }
+    }
+
+    #[async_trait]
+    impl HttpTransport for FakeTransport {
+        async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+            self.log.lock().unwrap().push(req.clone());
+            let mut routes = self.routes.lock().unwrap();
+            let route = routes
+                .iter_mut()
+                .find(|r| r.method == req.method && r.url == req.url)
+                .ok_or_else(|| {
+                    HttpError::Transport(format!("no fake route for {:?} {}", req.method, req.url))
+                })?;
+            Ok(if route.replies.len() > 1 {
+                route.replies.pop_front().unwrap()
+            } else {
+                route.replies[0].clone()
+            })
+        }
+    }
+
+    pub fn json(status: u16, body: &str) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: vec![("content-type".into(), "application/json".into())],
+            body: body.as_bytes().to_vec(),
+        }
+    }
+
+    pub fn with(mut resp: HttpResponse, name: &str, value: &str) -> HttpResponse {
+        resp.headers.push((name.into(), value.into()));
+        resp
+    }
+
+    pub fn not_modified() -> HttpResponse {
+        HttpResponse {
+            status: 304,
+            headers: Vec::new(),
+            body: Vec::new(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::testing::*;
+    use super::*;
+
+    const URL: &str = "https://api.example.com/thing";
+
+    fn client(fake: Arc<FakeTransport>) -> CachedClient {
+        CachedClient::new(
+            fake,
+            Arc::new(MemoryCache::new()),
+            Auth::Bearer("t0k".into()),
+            "test",
+        )
+    }
+
+    #[tokio::test]
+    async fn not_modified_returns_cached_body() {
+        let fake = FakeTransport::new();
+        fake.on(
+            Method::Get,
+            URL,
+            with(json(200, r#"{"n":1}"#), "ETag", "\"v1\""),
+        )
+        .on(Method::Get, URL, not_modified());
+        let c = client(fake.clone());
+
+        let first: Cached<serde_json::Value> = c.get_json(CachedRequest::new(URL)).await.unwrap();
+        assert!(!first.from_cache);
+        let second: Cached<serde_json::Value> = c.get_json(CachedRequest::new(URL)).await.unwrap();
+        assert!(second.from_cache);
+        assert_eq!(second.value, serde_json::json!({"n": 1}));
+
+        let reqs = fake.requests();
+        assert_eq!(reqs[0].header("if-none-match"), None);
+        assert_eq!(reqs[1].header("if-none-match"), Some("\"v1\""));
+        assert_eq!(reqs[1].header("authorization"), Some("Bearer t0k"));
+    }
+
+    #[tokio::test]
+    async fn last_modified_becomes_if_modified_since() {
+        let fake = FakeTransport::new();
+        let lm = "Wed, 16 Dec 2026 10:00:00 GMT";
+        fake.on(Method::Get, URL, with(json(200, "[]"), "Last-Modified", lm))
+            .on(Method::Get, URL, not_modified());
+        let c = client(fake.clone());
+        let _: Cached<Vec<u8>> = c.get_json(CachedRequest::new(URL)).await.unwrap();
+        let again: Cached<Vec<u8>> = c.get_json(CachedRequest::new(URL)).await.unwrap();
+        assert!(again.from_cache);
+        assert_eq!(fake.requests()[1].header("if-modified-since"), Some(lm));
+        assert!(c.cached_json::<Vec<u8>>(URL).is_some());
+    }
+
+    #[tokio::test]
+    async fn rate_headers_are_tracked_per_resource() {
+        let fake = FakeTransport::new();
+        let r = with(json(200, "{}"), "x-ratelimit-remaining", "100");
+        let r = with(r, "x-ratelimit-limit", "5000");
+        let r = with(r, "x-ratelimit-reset", "1800000000");
+        let r = with(r, "x-ratelimit-resource", "core");
+        fake.on(Method::Get, URL, r);
+        let c = client(fake);
+        let _: Cached<serde_json::Value> = c.get_json(CachedRequest::new(URL)).await.unwrap();
+        let rate = c.rate();
+        assert_eq!(rate.remaining, Some(100));
+        assert_eq!(rate.limit, Some(5000));
+        assert_eq!(rate.reset_at.map(|t| t.timestamp()), Some(1_800_000_000));
+        assert!((fraction(&rate) - 0.02).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn retry_after_pauses_and_stops_sending() {
+        let fake = FakeTransport::new();
+        fake.on(
+            Method::Get,
+            URL,
+            with(json(429, "{}"), "Retry-After", "120"),
+        );
+        let c = client(fake.clone());
+        let err = c
+            .get_json::<serde_json::Value>(CachedRequest::new(URL))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, HttpError::RateLimited { until: Some(_) }));
+        let paused = c.rate().paused_until.unwrap();
+        assert!(paused > Utc::now() + chrono::Duration::seconds(100));
+
+        let again = c
+            .get_json::<serde_json::Value>(CachedRequest::new(URL))
+            .await;
+        assert!(matches!(again, Err(HttpError::RateLimited { .. })));
+        assert_eq!(fake.requests().len(), 1, "no request while paused");
+    }
+
+    #[tokio::test]
+    async fn forbidden_with_zero_remaining_pauses_until_reset() {
+        let fake = FakeTransport::new();
+        let reset = (Utc::now() + chrono::Duration::seconds(600)).timestamp();
+        let r = with(json(403, "{}"), "x-ratelimit-remaining", "0");
+        let r = with(r, "x-ratelimit-reset", &reset.to_string());
+        fake.on(Method::Get, URL, r);
+        let c = client(fake);
+        let err = c
+            .get_json::<serde_json::Value>(CachedRequest::new(URL))
+            .await;
+        assert!(matches!(err, Err(HttpError::RateLimited { .. })));
+        assert_eq!(c.rate().paused_until.map(|t| t.timestamp()), Some(reset));
+    }
+
+    #[tokio::test]
+    async fn unauthorized_is_auth_error() {
+        let fake = FakeTransport::new();
+        fake.on(
+            Method::Get,
+            URL,
+            json(401, r#"{"message":"Bad credentials"}"#),
+        );
+        let c = client(fake);
+        let err = c
+            .get_json::<serde_json::Value>(CachedRequest::new(URL))
+            .await;
+        assert!(matches!(err, Err(HttpError::Auth)));
+    }
+
+    #[tokio::test]
+    async fn basic_and_header_auth() {
+        let fake = FakeTransport::new();
+        fake.on(Method::Post, URL, json(204, ""));
+        let basic = CachedClient::new(
+            fake.clone(),
+            Arc::new(MemoryCache::new()),
+            Auth::Basic {
+                user: String::new(),
+                password: "pat".into(),
+            },
+            "ado",
+        );
+        let v: serde_json::Value = basic
+            .send_json(Method::Post, URL, Some(&serde_json::json!({"a": 1})))
+            .await
+            .unwrap();
+        assert_eq!(v, serde_json::Value::Null);
+        let req = &fake.requests()[0];
+        assert_eq!(req.header("authorization"), Some("Basic OnBhdA=="));
+        assert_eq!(req.header("content-type"), Some("application/json"));
+
+        let gl = CachedClient::new(
+            fake.clone(),
+            Arc::new(MemoryCache::new()),
+            Auth::Header {
+                name: "PRIVATE-TOKEN".into(),
+                value: "glpat".into(),
+            },
+            "gl",
+        );
+        gl.send(Method::Post, URL, None).await.unwrap();
+        assert_eq!(fake.requests()[1].header("private-token"), Some("glpat"));
+        assert!(!format!("{:?}", Auth::Bearer("secret".into())).contains("secret"));
+    }
+
+    #[test]
+    fn base64_matches_known_values() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn gitlab_rate_headers_parse() {
+        let r = HttpResponse {
+            status: 200,
+            headers: vec![
+                ("RateLimit-Remaining".into(), "5".into()),
+                ("RateLimit-Limit".into(), "600".into()),
+            ],
+            body: Vec::new(),
+        };
+        let s = parse_rate(&r).unwrap();
+        assert_eq!((s.remaining, s.limit), (Some(5), Some(600)));
+    }
 }
