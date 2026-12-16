@@ -4826,7 +4826,6 @@ dependencies = [
  "async-trait",
  "chrono",
  "flume",
- "futures",
  "htmd",
  "pabrica-config",
  "pabrica-core",
