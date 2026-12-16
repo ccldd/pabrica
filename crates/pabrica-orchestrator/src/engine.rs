@@ -10,6 +10,7 @@ use pabrica_agents::{
 };
 use pabrica_config::{ConfigApi, SecretStore, ThemeApi, secret_key_for};
 use pabrica_core::*;
+use pabrica_integrations::poller::{self, PollUpdate, PollerConfig, PollerHandle};
 use pabrica_integrations::{Provider, ProviderAction, ProviderError, Tracked};
 use tokio::sync::watch;
 
@@ -153,8 +154,8 @@ struct Core {
     tx: flume::Sender<Internal>,
     controls: HashMap<SessionId, flume::Sender<AgentControl>>,
     tracked: watch::Sender<Tracked>,
-    /// Merges waiting for the human to confirm.
-    confirms: HashMap<String, (PrRef, MergeMethod, ReplyTx)>,
+    /// Merges waiting for the human to confirm, with when each was asked.
+    confirms: HashMap<String, (PrRef, MergeMethod, ReplyTx, Timestamp)>,
     last_orch: Option<OrchestratorState>,
     setup_lock: Arc<tokio::sync::Mutex<()>>,
     terminals: HashMap<TerminalId, Term>,
@@ -163,13 +164,16 @@ struct Core {
     /// The live chat processes, by epoch.
     chat_controls: HashMap<ChatId, (u64, flume::Sender<AgentControl>)>,
     providers: HashMap<ProviderId, LiveProvider>,
+    /// Events waiting for my identity on their provider.
+    held: Vec<IntegrationEvent>,
 }
 
 struct LiveProvider {
     provider: Arc<dyn Provider>,
     /// The account and token hash it was built from; `None` for a fixed provider.
     built_from: Option<(crate::Account, u64)>,
-    poll: Option<tokio::task::AbortHandle>,
+    /// Dropping it stops the poller.
+    _poll: Option<PollerHandle>,
 }
 
 async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<IntegrationEvent>>) {
@@ -206,6 +210,7 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
         chats,
         chat_controls: HashMap::new(),
         providers: HashMap::new(),
+        held: Vec::new(),
     };
     for l in core.state.recover(now) {
         core.launch(l);
@@ -262,25 +267,29 @@ fn remote(e: ProviderError) -> EngineError {
     EngineError::new(ErrorCode::Remote, e.to_string())
 }
 
-fn health_of(
-    id: ProviderId,
-    r: &Result<(), ProviderError>,
-    p: &dyn Provider,
-    now: Timestamp,
-) -> IntegrationHealth {
-    let (state, message) = match r {
-        Ok(()) => (HealthState::Connected, None),
-        Err(ProviderError::Auth) => (HealthState::AuthFailed, Some("sign-in failed".into())),
-        Err(ProviderError::RateLimited) => (HealthState::RateLimited, None),
-        Err(e) => (HealthState::Unreachable, Some(e.to_string())),
-    };
-    IntegrationHealth {
-        id,
-        state,
-        identity: None,
-        last_poll: Some(now),
-        rate: Some(p.rate()),
-        message,
+/// One provider's share of what is tracked. Issue URLs name no account; each provider keeps
+/// its own host.
+fn tracked_for(all: &Tracked, id: &ProviderId) -> Tracked {
+    Tracked {
+        hot_prs: all
+            .hot_prs
+            .iter()
+            .filter(|r| &r.provider == id)
+            .cloned()
+            .collect(),
+        cold_prs: all
+            .cold_prs
+            .iter()
+            .filter(|r| &r.provider == id)
+            .cloned()
+            .collect(),
+        work_items: all
+            .work_items
+            .iter()
+            .filter(|r| &r.provider == id)
+            .cloned()
+            .collect(),
+        issues: all.issues.clone(),
     }
 }
 
@@ -301,16 +310,15 @@ impl Core {
         let live = LiveProvider {
             provider: p,
             built_from,
-            poll,
+            _poll: poll,
         };
         self.providers.insert(id, live);
     }
 
     /// Stops a provider's poller and forgets its health.
     fn remove_provider(&mut self, id: &ProviderId) {
-        if let Some(poll) = self.providers.remove(id).and_then(|l| l.poll) {
-            poll.abort();
-        }
+        // Dropping the entry drops its poller handle, which stops the loop.
+        self.providers.remove(id);
         if self.state.health.remove(id).is_some() {
             self.state
                 .out
@@ -376,66 +384,113 @@ impl Core {
         }
     }
 
-    /// Fetches the identity, then polls on the built-in interval until aborted.
-    fn start_provider(&self, p: Arc<dyn Provider>) -> Option<tokio::task::AbortHandle> {
-        {
-            let (p, tx) = (p.clone(), self.tx.clone());
-            tokio::spawn(async move {
-                if let Ok(me) = p.identity().await {
-                    let _ = tx.send(Internal::Identity(me));
-                }
-            });
-        }
+    /// Fetches the identity, then polls through S3's poller (backoff, quota, jitter) until
+    /// the handle is dropped.
+    fn start_provider(&self, p: Arc<dyn Provider>) -> Option<PollerHandle> {
+        self.fetch_identity(p.clone());
         let every = self.deps.options.poll_every?;
-        {
-            let (tx, clock) = (self.tx.clone(), self.deps.clock.clone());
-            let mut rx = self.tracked.subscribe();
-            let task = tokio::spawn(async move {
-                let mut iv = tokio::time::interval(every);
-                loop {
-                    iv.tick().await;
-                    let id = p.id();
-                    let all = rx.borrow_and_update().clone();
-                    let t = Tracked {
-                        hot_prs: all
-                            .hot_prs
-                            .into_iter()
-                            .filter(|r| r.provider == id)
-                            .collect(),
-                        cold_prs: all
-                            .cold_prs
-                            .into_iter()
-                            .filter(|r| r.provider == id)
-                            .collect(),
-                        work_items: all
-                            .work_items
-                            .into_iter()
-                            .filter(|r| r.provider == id)
-                            .collect(),
-                        // Issue URLs name no account; each provider keeps its own host.
-                        issues: all.issues,
-                    };
-                    let (r, evs) = match p.poll(&t).await {
-                        Ok(evs) => (Ok(()), evs),
-                        Err(e) => (Err(e), Vec::new()),
-                    };
-                    let h = health_of(id, &r, p.as_ref(), clock.now());
-                    if tx.send(Internal::Polled(h)).is_err() {
-                        break;
+        let id = p.id();
+        let mut all = self.tracked.subscribe();
+        let (mine_tx, mine_rx) = watch::channel(tracked_for(&all.borrow_and_update(), &id));
+        let (out_tx, out_rx) = flume::unbounded::<PollUpdate>();
+        let cfg = PollerConfig {
+            interval: every,
+            ..PollerConfig::default()
+        };
+        let handle = poller::spawn(p, cfg, mine_rx, out_tx);
+        // Hands this provider its share of what is tracked, until the poller stops.
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    changed = all.changed() => {
+                        if changed.is_err() {
+                            break;
+                        }
+                        let t = tracked_for(&all.borrow_and_update(), &id);
+                        mine_tx.send_if_modified(|m| std::mem::replace(m, t.clone()) != t);
                     }
-                    if !evs.is_empty() && tx.send(Internal::Integration(evs)).is_err() {
-                        break;
-                    }
+                    _ = mine_tx.closed() => break,
                 }
-            });
-            Some(task.abort_handle())
+            }
+        });
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            while let Ok(u) = out_rx.recv_async().await {
+                if tx.send(Internal::Polled(u.health)).is_err() {
+                    break;
+                }
+                if !u.events.is_empty() && tx.send(Internal::Integration(u.events)).is_err() {
+                    break;
+                }
+            }
+        });
+        Some(handle)
+    }
+
+    /// A merge nobody confirms within ten minutes is refused, so its caller gets an answer.
+    fn expire_confirms(&mut self, now: Timestamp) {
+        let cutoff = now - chrono::Duration::minutes(10);
+        let old: Vec<String> = self
+            .confirms
+            .iter()
+            .filter(|(_, c)| c.3 < cutoff)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in old {
+            if let Some((_, _, reply, _)) = self.confirms.remove(&id) {
+                let msg = "The merge was not confirmed in time";
+                let _ = reply.send(Err(EngineError::new(ErrorCode::Denied, msg)));
+            }
         }
     }
 
+    fn fetch_identity(&self, p: Arc<dyn Provider>) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            if let Ok(me) = p.identity().await {
+                let _ = tx.send(Internal::Identity(me));
+            }
+        });
+    }
+
+    fn knows_me_on(&self, id: &ProviderId) -> bool {
+        self.state.identities.iter().any(|i| &i.provider == id)
+    }
+
+    /// Places events. Without my identity, "is it mine?" has no answer, so an event of a
+    /// running provider that has none waits while the identity is fetched again.
     fn integration(&mut self, evs: Vec<IntegrationEvent>) {
         let now = self.now();
+        let mut missing: Vec<ProviderId> = Vec::new();
         for e in evs {
-            self.state.on_integration(e, now);
+            let provider = match &e.target {
+                EntityRef::Pr(pr) => Some(pr.provider.clone()),
+                EntityRef::WorkItem(wi) => Some(wi.provider.clone()),
+                _ => None,
+            };
+            let unknown = match &provider {
+                Some(p) => self.providers.contains_key(p) && !self.knows_me_on(p),
+                None => self.state.identities.is_empty() && !self.providers.is_empty(),
+            };
+            if unknown {
+                let ids = match provider {
+                    Some(p) => vec![p],
+                    None => self.providers.keys().cloned().collect(),
+                };
+                for p in ids {
+                    if !missing.contains(&p) {
+                        missing.push(p);
+                    }
+                }
+                self.held.push(e);
+            } else {
+                self.state.on_integration(e, now);
+            }
+        }
+        for id in missing {
+            if let Some(p) = self.provider(&id) {
+                self.fetch_identity(p);
+            }
         }
     }
 
@@ -476,6 +531,12 @@ impl Core {
                     .iter()
                     .find(|i| i.provider == h.id)
                     .map(|i| i.login.clone());
+                if h.identity.is_none()
+                    && let Some(p) = self.provider(&h.id)
+                {
+                    // The start-up fetch may have failed while polls now work.
+                    self.fetch_identity(p);
+                }
                 self.state.on_polled(h, now);
             }
             Internal::Identity(me) => {
@@ -484,6 +545,8 @@ impl Core {
                     h.identity = Some(me.login.clone());
                 }
                 self.state.identities.push(me);
+                let held = std::mem::take(&mut self.held);
+                self.integration(held);
             }
             Internal::PrDetail(d) => self.state.on_pr_detail(*d, now),
             Internal::WorkItemDetail(d) => self.state.on_work_item_detail(*d),
@@ -617,6 +680,7 @@ impl Core {
     async fn after(&mut self) {
         let now = self.now();
         self.state.fire_reminders(now);
+        self.expire_confirms(now);
         for a in self.state.plan() {
             if let Some(l) = self.state.begin(&a, now) {
                 self.launch(l);
@@ -805,11 +869,11 @@ impl Core {
                         method,
                     }),
                 });
-                self.confirms.insert(id, (pr, method, reply));
+                self.confirms.insert(id, (pr, method, reply, now));
                 return;
             }
             AppConfirm { id, allow } => match self.confirms.remove(&id) {
-                Some((pr, method, waiting)) => {
+                Some((pr, method, waiting, _)) => {
                     if allow {
                         let merged = IntegrationEvent::new(
                             EntityRef::Pr(pr.clone()),
@@ -1234,7 +1298,7 @@ impl Core {
         let (bus, tx, output, exited) = (self.bus.clone(), self.tx.clone(), pty.output, pty.exited);
         tokio::spawn(async move {
             let out = |bytes| Event::TerminalOutput { id, bytes };
-            let (mut buf, mut waiting) = (Vec::new(), true);
+            let (mut buf, mut held, mut waiting) = (std::collections::VecDeque::new(), 0, true);
             loop {
                 tokio::select! {
                     _ = &mut ready_rx, if waiting => {
@@ -1242,7 +1306,7 @@ impl Core {
                         buf.drain(..).for_each(|b| bus.publish(out(b)));
                     }
                     chunk = output.recv_async() => match chunk {
-                        Ok(b) if waiting => buf.push(b),
+                        Ok(b) if waiting => hold_output(&mut buf, &mut held, b, TERMINAL_HOLD_BYTES),
                         Ok(b) => bus.publish(out(b)),
                         Err(_) => break,
                     },
@@ -1340,5 +1404,37 @@ impl Core {
             }
             let _ = tx.send(Internal::ChatGone { chat, epoch });
         });
+    }
+}
+
+/// Output kept for a terminal nobody has sized yet.
+const TERMINAL_HOLD_BYTES: usize = 1 << 20;
+
+/// Keeps the newest output, up to `cap` bytes, until the view listens.
+fn hold_output(
+    buf: &mut std::collections::VecDeque<Vec<u8>>,
+    held: &mut usize,
+    bytes: Vec<u8>,
+    cap: usize,
+) {
+    *held += bytes.len();
+    buf.push_back(bytes);
+    while *held > cap && buf.len() > 1 {
+        if let Some(old) = buf.pop_front() {
+            *held -= old.len();
+        }
+    }
+}
+
+#[cfg(test)]
+mod hold_tests {
+    #[test]
+    fn held_terminal_output_keeps_the_newest_bytes_under_the_cap() {
+        let (mut buf, mut held) = (std::collections::VecDeque::new(), 0);
+        for chunk in [b"aaaa".to_vec(), b"bbbb".to_vec(), b"cccc".to_vec()] {
+            super::hold_output(&mut buf, &mut held, chunk, 8);
+        }
+        assert_eq!(buf, [b"bbbb".to_vec(), b"cccc".to_vec()]);
+        assert_eq!(held, 8);
     }
 }

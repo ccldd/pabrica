@@ -50,6 +50,8 @@ pub struct IntegrationPrefs {
     pub auto_track: HashMap<ProviderId, bool>,
     /// ADO accounts: id, base URL, project.
     pub ado: Vec<(ProviderId, String, String)>,
+    /// Per configured repo, the names a PR repo (`o/name`) may have: its id and folder name.
+    pub repo_names: HashMap<RepoId, Vec<String>>,
 }
 
 pub struct State {
@@ -208,6 +210,18 @@ impl State {
                         a.base_url.clone(),
                         a.project.clone(),
                     )
+                })
+                .collect(),
+            repo_names: c
+                .repos
+                .iter()
+                .map(|r| {
+                    let folder = r
+                        .path
+                        .file_name()
+                        .map(|f| f.to_string_lossy().to_lowercase());
+                    let names = std::iter::once(r.id.to_string().to_lowercase()).chain(folder);
+                    (r.id.clone(), names.collect())
                 })
                 .collect(),
         };

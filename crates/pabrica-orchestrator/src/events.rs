@@ -255,8 +255,26 @@ impl State {
 
     fn link_or_track(&mut self, d: &PrDetail, waiting: &[IntegrationEvent], now: Timestamp) {
         let pr = d.snapshot.pr.clone();
+        let name = pr
+            .repo
+            .rsplit('/')
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        // The same branch name in another repo is someone else's PR.
+        let same_repo = |r: &Row| match r
+            .repo
+            .as_ref()
+            .and_then(|id| self.integrations.repo_names.get(id))
+        {
+            Some(names) => names.contains(&name),
+            None => true,
+        };
         let on_branch = self.rows.iter().position(|r| {
-            r.is_open() && r.pr.is_none() && r.branch.as_deref() == Some(&d.snapshot.head_branch)
+            r.is_open()
+                && r.pr.is_none()
+                && r.branch.as_deref() == Some(&d.snapshot.head_branch)
+                && same_repo(r)
         });
         if let Some(i) = on_branch {
             self.rows[i].pr = Some(pr);

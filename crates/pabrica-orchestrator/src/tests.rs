@@ -148,6 +148,9 @@ struct FakeProvider {
     refuse: bool,
     /// Another id than the default `github:github.com`.
     id: Option<ProviderId>,
+    /// How many of the next identity calls fail, like a network that is not up yet.
+    identity_failures: Arc<Mutex<u32>>,
+    polls: Arc<Mutex<u32>>,
 }
 
 #[async_trait]
@@ -158,6 +161,12 @@ impl Provider for FakeProvider {
             .unwrap_or_else(|| "github:github.com".into())
     }
     async fn identity(&self) -> Result<Identity, ProviderError> {
+        let mut fails = self.identity_failures.lock().unwrap();
+        if *fails > 0 {
+            *fails -= 1;
+            return Err(ProviderError::Http("offline".into()));
+        }
+        drop(fails);
         if self.refuse {
             return Err(ProviderError::Auth);
         }
@@ -168,6 +177,10 @@ impl Provider for FakeProvider {
         })
     }
     async fn poll(&self, _t: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        *self.polls.lock().unwrap() += 1;
+        if self.refuse {
+            return Err(ProviderError::Auth);
+        }
         Ok(vec![])
     }
     async fn pr_detail(&self, pr: &PrRef, _fresh: bool) -> Result<PrDetail, ProviderError> {
@@ -356,8 +369,17 @@ impl H {
     }
 
     fn with(store: Arc<MemoryStore>, driver: LiveDriver, cfg: Config) -> Self {
+        Self::build(store, driver, cfg, FakeProvider::default(), None)
+    }
+
+    fn build(
+        store: Arc<MemoryStore>,
+        driver: LiveDriver,
+        cfg: Config,
+        provider: FakeProvider,
+        poll_every: Option<Duration>,
+    ) -> Self {
         let ws = Arc::new(FakeWorkspaces::default());
-        let provider = FakeProvider::default();
         let notifier = Arc::new(RecordingNotifier::default());
         let clock = Arc::new(FakeClock::new(t0()));
         let ptys = FakePtys::default();
@@ -381,7 +403,7 @@ impl H {
             connector: Arc::new(connector.clone()),
             options: EngineOptions {
                 tick: Duration::from_secs(3600),
-                poll_every: None,
+                poll_every,
                 data_dir: std::env::temp_dir(),
             },
         });
@@ -900,6 +922,82 @@ async fn my_claude_mention_on_an_issue_opens_a_row_that_closes_when_read() {
 }
 
 #[tokio::test]
+async fn my_mention_waits_for_an_identity_that_failed_at_start() {
+    let provider = FakeProvider::default();
+    *provider.identity_failures.lock().unwrap() = 1;
+    let h = H::build(
+        Arc::new(MemoryStore::new()),
+        LiveDriver::default(),
+        config(),
+        provider,
+        None,
+    );
+    let row = h.feature("mention").await;
+    h.call(Command::RowUpdate {
+        id: row,
+        patch: RowPatch {
+            pr: Some(Some(pr_ref())),
+            ..Default::default()
+        },
+    })
+    .await;
+    // Sent once: the start-up identity call failed, so the event waits for a second one.
+    h.integrate(claude_mention("2", "ccldd"));
+    h.until(|| async {
+        h.tasks()
+            .await
+            .iter()
+            .any(|t| t.kind == TaskKind::ClaudeMention)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_refused_token_is_not_polled_every_interval() {
+    let provider = FakeProvider {
+        refuse: true,
+        ..FakeProvider::default()
+    };
+    let polls = provider.polls.clone();
+    let _h = H::build(
+        Arc::new(MemoryStore::new()),
+        LiveDriver::default(),
+        config(),
+        provider,
+        Some(Duration::from_millis(10)),
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        *polls.lock().unwrap(),
+        1,
+        "the poller backs off after a sign-in failure"
+    );
+}
+
+#[tokio::test]
+async fn an_unanswered_merge_confirm_expires() {
+    let h = H::new();
+    let engine = h.engine.clone();
+    let merge = tokio::spawn(async move {
+        engine
+            .call(Command::PrMerge {
+                pr: pr_ref(),
+                method: MergeMethod::Squash,
+            })
+            .await
+    });
+    while !matches!(
+        h.events.recv_async().await.unwrap(),
+        Event::ConfirmRequest { .. }
+    ) {}
+    h.clock.advance(chrono::Duration::minutes(11));
+    h.feature("tick").await;
+    let err = merge.await.unwrap().unwrap_err();
+    assert_eq!(err.code, ErrorCode::Denied);
+    assert!(h.provider.actions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn merge_waits_for_confirm_then_cleanup_closes_the_row() {
     let h = H::new();
     let row = h.feature("merge me").await;
@@ -1066,6 +1164,29 @@ async fn a_pr_on_a_rows_branch_is_linked() {
     h.integrate(EventKind::PrOpened { draft: true });
     h.until(|| async { h.board().await.rows[0].row.pr == Some(pr_ref()) })
         .await;
+}
+
+#[tokio::test]
+async fn a_pr_on_the_same_branch_in_another_repo_is_not_linked() {
+    let h = H::new();
+    h.feature("Branchy").await;
+    h.sessions(1).await;
+    let branch = h.board().await.rows[0].row.branch.clone().unwrap();
+    let other = PrRef {
+        repo: "someone/else".into(),
+        ..pr_ref()
+    };
+    let mut d = detail(PrState::Open, &branch, "");
+    d.snapshot.pr = other.clone();
+    h.provider.details.lock().unwrap().insert(other.clone(), d);
+    let ev = IntegrationEvent::new(
+        EntityRef::Pr(other),
+        EventKind::PrOpened { draft: true },
+        t0(),
+    );
+    h.events_in.send(vec![ev]).unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(h.board().await.rows[0].row.pr, None);
 }
 
 #[tokio::test]
