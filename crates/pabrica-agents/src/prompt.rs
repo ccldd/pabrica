@@ -17,7 +17,7 @@ pub fn system_rules(task: &Task) -> String {
          3. Record choices that could have gone another way with `pabrica api decision.add '{{\"row_id\":\"{row}\",\"question\":\"...\",\"choice\":\"...\",\"why\":\"...\"}}'`. \
          Run `pabrica api docs` to learn the rest of the API.\n\
          4. Stay inside your working folder and on your branch.\n\
-         For long JSON, run `pabrica api <method> - <<'EOF'`, then the JSON, then `EOF` alone on the last line, with nothing else in the command.",
+         When the JSON is long or holds a backslash, `$`, `?`, `*`, brackets or quotes, run `pabrica api <method> - <<'EOF'`, then the JSON, then `EOF` alone on the last line, with nothing else in the command. That form never needs the human's permission.",
         row = task.row_id,
     )
 }
@@ -192,6 +192,7 @@ mod tests {
         assert!(r.contains(r#"task.block '{"id":"task_1""#));
         assert!(r.contains(r#""row_id":"row_1""#));
         assert!(r.contains("pabrica api docs"));
+        assert!(r.contains("pabrica api <method> - <<'EOF'"));
     }
 
     #[test]

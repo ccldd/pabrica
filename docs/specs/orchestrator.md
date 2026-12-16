@@ -135,4 +135,7 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 
 - **Review fixes (2026-12-17):** each provider polls through S3's `poller::spawn` (backoff, quota slow-down, jitter, long wait after a sign-in failure) with its own share of `Tracked`. Events of a provider whose identity is unknown wait while it is fetched again (also retried on each poll). A PR links to a row by branch only in the same repo (repo id or folder name matches the PR repo name). An unanswered merge confirm is refused after ten minutes. Terminal output held before the first resize is capped at 1 MiB.
 
-**Left:** `refresh_now` is not wired to `pr.refresh` yet.
+- **E2E (2026-12-17):** real opus run, see `docs/E2E.md`. Task agents run `pabrica api` reporting calls without asking, including the heredoc form (`heredoc_api_call`). Completing a task sends `Finish`, not `Stop`. Debug builds with `PABRICA_E2E_SOCKET_AS_UI` let the socket answer window-only prompts.
+- **pr.refresh** calls `Provider::refresh_pr` and feeds its events in like a poll, then fetches fresh detail. GitLab issue rows get a short title (`Issue group/project#N`).
+
+**Left:** a per-repo allowed-tools list in config (see `docs/E2E.md`, still rough).

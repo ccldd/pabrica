@@ -154,3 +154,4 @@ S6 driver done (2026-12-16). In `pabrica-agents`:
 - **Left:** `real_claude_turn` has not been run.
 - **U3 wired (2026-12-17):** the app passes a usage sink to `ClaudeDriver`; the engine records each `TurnUsage` per model with its task, row, agent and operation (or the chat), and answers `usage.summary`.
 - **Review finding 2 (2026-12-17):** sessions on untrusted rows (PR review rows and PRs by others) run read-only with the flags above; auto-tracked review rows start on hold.
+- **E2E (2026-12-17):** first real run with opus (see `docs/E2E.md`). Child processes get pabrica's folder first on PATH. Each phase gets a brief (`kind_brief`); Research, Plan and Investigate must not change files. Task sessions pass `--allowedTools` for `TASK_AGENT_METHODS`. `AgentControl::Finish` lets the last turn end (120 s) so its usage is kept.

@@ -124,7 +124,12 @@ async fn unsaved_work(path: &Path, pushed: Option<&str>) -> Result<Option<String
         )
         .await?;
         if ahead != "0" {
-            return Ok(Some(format!("it has {ahead} commits that are not pushed")));
+            let s = if ahead == "1" {
+                "commit that is"
+            } else {
+                "commits that are"
+            };
+            return Ok(Some(format!("it has {ahead} {s} not pushed")));
         }
     }
     Ok(None)
@@ -462,7 +467,10 @@ mod tests {
         args.extend(["-m", "wip"]);
         git(&w.path, &args).await.unwrap();
         let kept = ws.remove(&a, Some(&repo), false).await.unwrap_err();
-        assert!(kept.to_string().contains("not pushed"), "{kept}");
+        assert!(
+            kept.to_string().contains("1 commit that is not pushed"),
+            "{kept}"
+        );
         assert!(w.path.exists());
         // A merged PR's squashed commits are safe on the host.
         ws.remove(&a, Some(&repo), true).await.unwrap();
