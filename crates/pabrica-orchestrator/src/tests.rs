@@ -7,7 +7,8 @@ use std::time::Duration;
 use async_trait::async_trait;
 use chrono::TimeZone;
 use pabrica_agents::{
-    AgentControl, AgentDriver, AgentError, AgentEvent, SessionHandle, SessionSpec,
+    AgentControl, AgentDriver, AgentError, AgentEvent, PtyHandle, PtyInput, PtySpec, SessionHandle,
+    SessionSpec,
 };
 use pabrica_config::{Config, ConfigApi, ConfigChange, ConfigError, RepoConfig};
 use pabrica_core::*;
@@ -197,9 +198,40 @@ fn detail(state: PrState, branch: &str, body: &str) -> PrDetail {
     }
 }
 
+struct FakePty {
+    spec: PtySpec,
+    output: flume::Sender<Vec<u8>>,
+    exited: flume::Sender<Option<i32>>,
+    input: flume::Receiver<PtyInput>,
+}
+
+#[derive(Clone, Default)]
+struct FakePtys(Arc<Mutex<Vec<FakePty>>>);
+
+impl Ptys for FakePtys {
+    fn spawn(&self, spec: PtySpec) -> Result<PtyHandle, String> {
+        let (otx, orx) = flume::unbounded();
+        let (etx, erx) = flume::unbounded();
+        let (itx, irx) = flume::unbounded();
+        self.0.lock().unwrap().push(FakePty {
+            spec,
+            output: otx,
+            exited: etx,
+            input: irx,
+        });
+        Ok(PtyHandle {
+            output: orx,
+            input: itx,
+            exited: erx,
+            pid: None,
+        })
+    }
+}
+
 // ---- harness ----
 
 struct H {
+    ptys: FakePtys,
     engine: EngineHandle,
     events_in: flume::Sender<Vec<IntegrationEvent>>,
     events: flume::Receiver<Event>,
@@ -235,6 +267,7 @@ impl H {
         let provider = FakeProvider::default();
         let notifier = Arc::new(RecordingNotifier::default());
         let clock = Arc::new(FakeClock::new(t0()));
+        let ptys = FakePtys::default();
         let running = Engine::spawn(EngineDeps {
             store: store.clone(),
             config: Arc::new(TestConfig(Mutex::new(Arc::new(cfg)))),
@@ -246,6 +279,7 @@ impl H {
             autostart: Arc::new(MemoryAutostart::default()),
             secrets: None,
             themes: None,
+            ptys: Arc::new(ptys.clone()),
             options: EngineOptions {
                 tick: Duration::from_secs(3600),
                 poll_every: None,
@@ -255,6 +289,7 @@ impl H {
         let events = running.handle.subscribe(Topics::all());
         Self {
             engine: running.handle,
+            ptys,
             events_in: running.integration_events,
             events,
             driver,
@@ -262,6 +297,13 @@ impl H {
             provider,
             notifier,
             clock,
+        }
+    }
+
+    async fn store_has_claude_id(&self) -> bool {
+        match self.call(Command::SessionList { task: None }).await {
+            Reply::Sessions(s) => s.iter().any(|s| s.claude_session_id.is_some()),
+            _ => false,
         }
     }
 
@@ -922,4 +964,83 @@ async fn send_back_reopens_with_my_note() {
         .find(|&n| h.driver.task_of(n) == research)
         .unwrap();
     assert!(h.driver.spec(n).prompt.contains("cover the edge cases"));
+}
+
+#[tokio::test]
+async fn take_over_pauses_the_agent_and_hands_back_on_exit() {
+    let h = H::new();
+    h.feature("by hand").await;
+    h.sessions(1).await;
+    let task = h.driver.task_of(0);
+    h.driver.emit(
+        0,
+        AgentEvent::Started {
+            claude_session_id: "claude-1".into(),
+        },
+    );
+    let session = loop {
+        let t = h.task(&task).await;
+        if let Some(s) = t.session
+            && h.store_has_claude_id().await
+        {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    let size = PtySize { rows: 24, cols: 80 };
+    let id = match h
+        .call(Command::TerminalOpen {
+            target: TerminalTarget::Session {
+                id: session.clone(),
+            },
+            size,
+        })
+        .await
+    {
+        Reply::Terminal { id } => id,
+        r => panic!("{r:?}"),
+    };
+    // The headless process was told to stop, and its exit is not a crash.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(h.driver.controls(0).contains(&AgentControl::Stop));
+    h.driver.emit(0, AgentEvent::Exited { code: Some(0) });
+    let pty = h.ptys.0.lock().unwrap()[0].spec.clone();
+    assert_eq!(pty.args, ["--resume", "claude-1"]);
+    assert!(
+        pty.env
+            .iter()
+            .any(|(k, v)| k == "PABRICA_TASK_ID" && v == &task.0)
+    );
+
+    // Output before the first resize waits for the view.
+    let term = h.engine.subscribe(Topics::terminal(id));
+    let out = h.ptys.0.lock().unwrap()[0].output.clone();
+    out.send(b"hello".to_vec()).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(term.is_empty());
+    h.call(Command::TerminalResize { id, size }).await;
+    let first = match tokio::time::timeout(Duration::from_secs(2), term.recv_async()).await {
+        Ok(Ok(Event::TerminalOutput { bytes, .. })) => bytes,
+        e => panic!("{e:?}"),
+    };
+    assert_eq!(first, b"hello");
+    h.call(Command::TerminalInput {
+        id,
+        bytes: b"y".to_vec(),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let inputs: Vec<PtyInput> = h.ptys.0.lock().unwrap()[0].input.drain().collect();
+    assert!(inputs.contains(&PtyInput::Bytes(b"y".to_vec())));
+    assert_eq!(h.task(&task).await.status, TaskStatus::InProgress);
+    assert_eq!(h.driver.count(), 1, "no agent restarts while I hold it");
+
+    // I close the terminal without finishing: the agent resumes the same session.
+    let pty = h.ptys.0.lock().unwrap().remove(0);
+    drop(pty.output);
+    pty.exited.send(Some(0)).unwrap();
+    drop(out);
+    h.sessions(2).await;
+    assert_eq!(h.driver.spec(1).resume.as_deref(), Some("claude-1"));
+    assert_eq!(h.driver.task_of(1), task);
 }

@@ -13,6 +13,7 @@ mod persist;
 mod scheduler;
 mod sqlite;
 mod state;
+mod terminal;
 mod workspace;
 
 pub use app::{App, start as start_app};
@@ -23,6 +24,7 @@ pub use notifier::*;
 pub use persist::*;
 pub use scheduler::*;
 pub use sqlite::*;
+pub use terminal::{OsPtys, Ptys};
 pub use workspace::*;
 
 #[cfg(test)]

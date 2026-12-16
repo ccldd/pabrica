@@ -15,7 +15,8 @@ use tokio::sync::watch;
 
 use crate::persist::EngineStore;
 use crate::state::{Effect, Launch, State};
-use crate::{Autostart, Clock, OsNotifier, Workspace, Workspaces};
+use crate::{Autostart, Clock, OsNotifier, Ptys, Workspace, Workspaces};
+use pabrica_agents::{PtyInput, PtySpec};
 
 pub struct EngineDeps {
     pub store: Arc<dyn EngineStore>,
@@ -28,6 +29,7 @@ pub struct EngineDeps {
     pub autostart: Arc<dyn Autostart>,
     pub secrets: Option<Arc<dyn SecretStore>>,
     pub themes: Option<Arc<dyn ThemeApi>>,
+    pub ptys: Arc<dyn Ptys>,
     pub options: EngineOptions,
 }
 
@@ -99,6 +101,14 @@ enum Internal {
     Identity(Identity),
     PrDetail(Box<PrDetail>),
     WorkItemDetail(Box<WorkItemDetail>),
+    TerminalGone(TerminalId),
+}
+
+/// An open PTY. `ready` fires on the first resize, once the view listens.
+struct Term {
+    input: flume::Sender<PtyInput>,
+    ready: Option<tokio::sync::oneshot::Sender<()>>,
+    session: Option<SessionId>,
 }
 
 type ReplyTx = flume::Sender<Result<Reply, EngineError>>;
@@ -114,6 +124,8 @@ struct Core {
     confirms: HashMap<String, (PrRef, MergeMethod, ReplyTx)>,
     last_orch: Option<OrchestratorState>,
     setup_lock: Arc<tokio::sync::Mutex<()>>,
+    terminals: HashMap<TerminalId, Term>,
+    next_terminal: u64,
 }
 
 async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<IntegrationEvent>>) {
@@ -144,6 +156,8 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
         confirms: HashMap::new(),
         last_orch: None,
         setup_lock: Arc::new(tokio::sync::Mutex::new(())),
+        terminals: HashMap::new(),
+        next_terminal: 0,
     };
     for l in core.state.recover(now) {
         core.launch(l);
@@ -176,6 +190,10 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
             _ = tick.tick() => {}
         }
         core.after().await;
+    }
+    // No orphaned shells or claude processes after the app quits.
+    for t in core.terminals.values() {
+        let _ = t.input.send(PtyInput::Kill);
     }
 }
 
@@ -295,6 +313,12 @@ impl Core {
             Internal::LaunchFailed { session, error } => {
                 self.state.session_failed(&session, error, now);
             }
+            // The stopped headless process of a session the human took over.
+            Internal::Agent { session, .. } | Internal::Gone { session }
+                if self.state.is_interactive(&session) =>
+            {
+                self.controls.remove(&session);
+            }
             Internal::Agent { session, event } => {
                 if matches!(event, AgentEvent::Exited { .. }) {
                     self.controls.remove(&session);
@@ -324,6 +348,11 @@ impl Core {
             }
             Internal::PrDetail(d) => self.state.on_pr_detail(*d, now),
             Internal::WorkItemDetail(d) => self.state.on_work_item_detail(*d),
+            Internal::TerminalGone(id) => {
+                if let Some(s) = self.terminals.remove(&id).and_then(|t| t.session) {
+                    self.state.hand_back(&s, now);
+                }
+            }
         }
     }
 
@@ -717,11 +746,18 @@ impl Core {
             | ChatStop { .. }
             | ChatDelete { .. }
             | ChatSetAllowWrites { .. }
-            | TerminalOpen { .. }
-            | TerminalInput { .. }
-            | TerminalResize { .. }
-            | TerminalClose { .. }
             | EventsSubscribe { .. } => Err(EngineError::unsupported(command.method())),
+            TerminalOpen { target, size } => self.open_terminal(target, size, now).await,
+            TerminalInput { id, bytes } => self.to_terminal(id, PtyInput::Bytes(bytes)),
+            TerminalResize { id, size } => {
+                let r = self.to_terminal(id, PtyInput::Resize(size));
+                // The view has subscribed by its first resize; release what was buffered.
+                if let Some(ready) = self.terminals.get_mut(&id).and_then(|t| t.ready.take()) {
+                    let _ = ready.send(());
+                }
+                r
+            }
+            TerminalClose { id } => self.to_terminal(id, PtyInput::Kill),
             other => self.state.handle(other, now),
         };
         let _ = reply.send(result);
@@ -865,4 +901,98 @@ fn coalesce(events: Vec<Event>) -> Vec<Event> {
         out.push(ev);
     }
     out
+}
+
+impl Core {
+    fn to_terminal(&self, id: TerminalId, input: PtyInput) -> Result<Reply, EngineError> {
+        let t = self
+            .terminals
+            .get(&id)
+            .ok_or_else(|| EngineError::not_found(id.to_string()))?;
+        // A send after the child exited is harmless; `TerminalExited` follows.
+        let _ = t.input.send(input);
+        Ok(Reply::Ok)
+    }
+
+    async fn open_terminal(
+        &mut self,
+        target: TerminalTarget,
+        size: PtySize,
+        now: Timestamp,
+    ) -> Result<Reply, EngineError> {
+        let internal = |e: String| EngineError::new(ErrorCode::Internal, e);
+        let (spec, session) = match target {
+            TerminalTarget::Session { id } => {
+                let t = self.state.take_over(&id, now)?;
+                let claude = self
+                    .deps
+                    .config
+                    .current()
+                    .agents
+                    .claude_path
+                    .as_ref()
+                    .map_or_else(|| "claude".to_owned(), |p| p.to_string_lossy().into_owned());
+                let mut spec = PtySpec::claude_resume(claude, &t.claude_id, t.cwd, size);
+                spec.env = t.env;
+                (spec, Some(id))
+            }
+            TerminalTarget::Shell { row } => {
+                let r = self.state.row(&row)?.clone();
+                let cfg = self.deps.config.current();
+                let repo = r.repo.as_ref().and_then(|id| cfg.repo(id));
+                let ws = self
+                    .deps
+                    .workspaces
+                    .ensure(&r, repo)
+                    .await
+                    .map_err(|e| internal(e.to_string()))?;
+                let mut spec = PtySpec::shell(ws.path, size);
+                spec.env = vec![("PABRICA_ROW_ID".into(), row.to_string())];
+                (spec, None)
+            }
+        };
+        let pty = match self.deps.ptys.spawn(spec) {
+            Ok(p) => p,
+            Err(e) => {
+                if let Some(s) = &session {
+                    self.state.hand_back(s, now);
+                }
+                return Err(internal(e));
+            }
+        };
+        let id = TerminalId(self.next_terminal);
+        self.next_terminal += 1;
+        let (ready_tx, mut ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let (bus, tx, output, exited) = (self.bus.clone(), self.tx.clone(), pty.output, pty.exited);
+        tokio::spawn(async move {
+            let out = |bytes| Event::TerminalOutput { id, bytes };
+            let (mut buf, mut waiting) = (Vec::new(), true);
+            loop {
+                tokio::select! {
+                    _ = &mut ready_rx, if waiting => {
+                        waiting = false;
+                        buf.drain(..).for_each(|b| bus.publish(out(b)));
+                    }
+                    chunk = output.recv_async() => match chunk {
+                        Ok(b) if waiting => buf.push(b),
+                        Ok(b) => bus.publish(out(b)),
+                        Err(_) => break,
+                    },
+                }
+            }
+            buf.into_iter().for_each(|b| bus.publish(out(b)));
+            let code = exited.recv_async().await.ok().flatten();
+            bus.publish(Event::TerminalExited { id, code });
+            let _ = tx.send(Internal::TerminalGone(id));
+        });
+        self.terminals.insert(
+            id,
+            Term {
+                input: pty.input,
+                ready: Some(ready_tx),
+                session,
+            },
+        );
+        Ok(Reply::Terminal { id })
+    }
 }

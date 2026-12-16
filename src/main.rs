@@ -3,6 +3,9 @@ use clap::{Parser, Subcommand};
 #[derive(Parser)]
 #[command(name = "pabrica", version, about)]
 struct Cli {
+    /// Run on the in-memory demo engine instead of your real board.
+    #[arg(long, global = true)]
+    fake: bool,
     #[command(subcommand)]
     command: Option<Command>,
 }
@@ -27,11 +30,21 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
-    match Cli::parse().command.unwrap_or(Command::Gui) {
+    let cli = Cli::parse();
+    match cli.command.unwrap_or(Command::Gui) {
         Command::Gui => {
-            // TODO(S8): start the real engine (store, config, providers, driver) on a tokio
-            // runtime, serve the API socket, and pass its handle here instead.
+            let socket = pabrica_api::default_socket();
+            // One app per user: a second launch brings the first one forward.
+            if !cli.fake && pabrica_api::focus_running_app(&socket) {
+                return Ok(());
+            }
+            // TODO(S0): once the root Cargo.toml depends on pabrica-orchestrator, use
+            // `let app = pabrica_orchestrator::start_from_system()?; let engine = app.handle.clone();`
+            // when `--fake` is off, and keep `app` alive until `run` returns.
             let engine = pabrica_core::fixtures::FakeEngine::start();
+            if !cli.fake {
+                pabrica_api::spawn_server(engine.clone(), &socket)?;
+            }
             pabrica_ui::run(engine);
         }
         Command::Api {

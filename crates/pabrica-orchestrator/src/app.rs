@@ -23,6 +23,11 @@ pub struct App {
     _runtime: tokio::runtime::Runtime,
 }
 
+/// The real engine with the folders from the environment, for `main`.
+pub fn start_from_system() -> anyhow::Result<App> {
+    start(&Paths::from_system())
+}
+
 /// Opens everything under `paths` and starts the engine on its own worker threads.
 pub fn start(paths: &Paths) -> anyhow::Result<App> {
     std::fs::create_dir_all(&paths.data_dir).context("creating the data folder")?;
@@ -118,6 +123,7 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
         autostart,
         secrets: Some(secrets),
         themes: Some(Arc::new(themes)),
+        ptys: Arc::new(OsPtys),
         options: EngineOptions {
             tick: Duration::from_secs(5),
             poll_every: Some(Duration::from_secs(60)),
