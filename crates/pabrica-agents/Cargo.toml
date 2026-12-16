@@ -6,3 +6,16 @@ license.workspace = true
 
 [dependencies]
 pabrica-core.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+flume.workspace = true
+portable-pty.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+which.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

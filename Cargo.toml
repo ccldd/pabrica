@@ -14,16 +14,50 @@ gpui = "=0.3.0"
 gpui_platform = "=0.3.0"
 gpui-component = "=1.0.0"
 
-anyhow = "1"
-thiserror = "2"
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-chrono = { version = "0.4", features = ["serde"] }
-uuid = { version = "1", features = ["v4", "serde"] }
-tokio = { version = "1", features = ["full"] }
+# Shared basics
+anyhow = "1.0"
+thiserror = "2.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+chrono = { version = "0.4.46", features = ["serde"] }
+uuid = { version = "1.29", features = ["v7", "serde"] }
+flume = "0.12"
+async-trait = "0.1.92"
+tokio = { version = "1.54", features = ["full"] }
 tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4.6", features = ["derive"] }
+regex = "1.13"
+url = { version = "2.5", features = ["serde"] }
+futures = "0.3.34"
+
+# Store
+rusqlite = { version = "0.44", features = ["bundled", "chrono", "serde_json"] }
+
+# Config. serde_yaml is archived; serde-saphyr is the maintained, panic-free successor.
+serde-saphyr = "3.1"
+keyring = "4.2"
+notify = "9.0"
+dirs = "7.0"
+
+# Integrations
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "charset", "system-proxy", "json", "query"] }
+htmd = "0.8"
+
+# Agents and terminal
+portable-pty = "0.9"
+vt100 = "0.18"
+which = "8.0"
+
+# API
+interprocess = { version = "2.4", features = ["tokio"] }
+
+# Orchestrator
+notify-rust = "4.19"
+auto-launch = "0.6"
+
+# Tests
+tempfile = "3.27"
+wiremock = "0.6.5"
 
 pabrica-core = { path = "crates/pabrica-core" }
 pabrica-store = { path = "crates/pabrica-store" }
@@ -49,8 +83,9 @@ path = "src/main.rs"
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+pabrica-core = { workspace = true, features = ["fixtures"] }
+pabrica-api.workspace = true
 pabrica-ui.workspace = true
-pabrica-core.workspace = true
 
 [profile.release]
 lto = "thin"

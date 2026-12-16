@@ -1,1 +1,14 @@
-//! pabrica-integrations: see docs/PLAN.md. Not built yet.
+//! pabrica-integrations: GitHub, Azure DevOps and GitLab providers.
+//!
+//! `provider.rs`, `http.rs`, `poller.rs` and `github/` belong to stream S3, `ado/` to S4,
+//! `gitlab/` to S5. See `docs/specs/integrations-*.md`.
+
+pub mod ado;
+pub mod github;
+pub mod gitlab;
+mod http;
+pub mod poller;
+mod provider;
+
+pub use http::*;
+pub use provider::*;

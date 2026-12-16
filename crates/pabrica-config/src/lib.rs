@@ -1,1 +1,14 @@
-//! pabrica-config: see docs/PLAN.md. Not built yet.
+//! pabrica-config: YAML config, theme files, folders and the OS keystore.
+//!
+//! Owned by stream S2. See `docs/specs/config-and-secrets.md` and `docs/specs/theming.md`.
+
+mod config;
+mod paths;
+mod secrets;
+mod theme;
+mod watch;
+
+pub use config::*;
+pub use paths::*;
+pub use secrets::*;
+pub use theme::*;

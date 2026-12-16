@@ -1,1 +1,15 @@
-//! pabrica-api: see docs/PLAN.md. Not built yet.
+//! pabrica-api: the local-socket control API and the `pabrica api` CLI client.
+//!
+//! Owned by stream S9. See `docs/specs/api-cli.md`.
+
+mod cli;
+mod client;
+mod methods;
+mod server;
+mod wire;
+
+pub use cli::*;
+pub use client::*;
+pub use methods::*;
+pub use server::*;
+pub use wire::*;

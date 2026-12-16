@@ -6,3 +6,22 @@ license.workspace = true
 
 [dependencies]
 pabrica-core.workspace = true
+pabrica-store.workspace = true
+pabrica-config.workspace = true
+pabrica-integrations.workspace = true
+pabrica-agents.workspace = true
+async-trait.workspace = true
+auto-launch.workspace = true
+chrono.workspace = true
+flume.workspace = true
+futures.workspace = true
+notify-rust.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pabrica-core = { workspace = true, features = ["fixtures"] }
+tempfile.workspace = true

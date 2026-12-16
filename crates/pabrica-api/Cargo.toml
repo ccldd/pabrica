@@ -6,3 +6,14 @@ license.workspace = true
 
 [dependencies]
 pabrica-core.workspace = true
+flume.workspace = true
+futures.workspace = true
+interprocess.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+pabrica-core = { workspace = true, features = ["fixtures"] }
