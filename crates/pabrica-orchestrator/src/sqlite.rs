@@ -221,6 +221,27 @@ impl SnapshotStore for StoreSnapshots {
             tracing::warn!("could not save the snapshot of {}: {e}", snap.pr);
         }
     }
+
+    fn history(&self, pr: &PrRef) -> Vec<String> {
+        self.0
+            .kv_get(&format!("claude.history:{pr}"))
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+    }
+
+    fn add_history(&self, pr: &PrRef, keys: &[String]) {
+        let mut all = self.history(pr);
+        all.extend(
+            keys.iter()
+                .filter(|k| !all.contains(k))
+                .cloned()
+                .collect::<Vec<_>>(),
+        );
+        if let Err(e) = self.0.kv_set(&format!("claude.history:{pr}"), &all) {
+            tracing::warn!("could not save the answered mentions of {pr}: {e}");
+        }
+    }
 }
 
 /// What ADO last showed of each work item, kept across restarts so polls diff correctly.
@@ -335,6 +356,19 @@ mod tests {
         for k in [kv::PAUSED, kv::FOREIGN_PRS, kv::PENDING_PROMPTS] {
             assert!(l.kv.contains_key(k), "{k}");
         }
+    }
+
+    #[test]
+    fn answered_mention_history_survives_in_the_database() {
+        let store = Store::open_in_memory().unwrap();
+        let pr = PrRef {
+            provider: "github:github.com".into(),
+            repo: "o/r".into(),
+            number: 7,
+        };
+        StoreSnapshots(store.clone()).add_history(&pr, &["a".into(), "b".into()]);
+        StoreSnapshots(store.clone()).add_history(&pr, &["b".into(), "c".into()]);
+        assert_eq!(StoreSnapshots(store).history(&pr), ["a", "b", "c"]);
     }
 
     #[tokio::test]

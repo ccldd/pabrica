@@ -196,6 +196,43 @@ pub fn claude_events(
     out
 }
 
+/// [`claude_events`] for one poll, plus the keys that are history. On a PR's first sight the
+/// mentions already answered are history: kept in `snaps`, so no later poll or restart raises
+/// them either.
+pub fn claude_events_once(
+    snaps: &dyn crate::SnapshotStore,
+    target: &EntityRef,
+    remarks: &[Remark],
+    me: &Identity,
+    bot: &str,
+    first_sight: bool,
+) -> (Vec<IntegrationEvent>, Vec<String>) {
+    let all = claude_events(target, remarks, me, bot, false);
+    if first_sight {
+        let kept = claude_events(target, remarks, me, bot, true);
+        let history: Vec<String> = all
+            .iter()
+            .filter(|e| !kept.iter().any(|k| k.key == e.key))
+            .map(|e| e.key.clone())
+            .collect();
+        if let EntityRef::Pr(pr) = target
+            && !history.is_empty()
+        {
+            snaps.add_history(pr, &history);
+        }
+        return (kept, history);
+    }
+    let history = match target {
+        EntityRef::Pr(pr) => snaps.history(pr),
+        _ => Vec::new(),
+    };
+    let events = all
+        .into_iter()
+        .filter(|e| !history.contains(&e.key))
+        .collect();
+    (events, Vec::new())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -535,5 +572,41 @@ mod pairing_tests {
             })
             .collect();
         assert_eq!(answered, ["1"], "the second mention is still open");
+    }
+
+    #[test]
+    fn a_mention_answered_before_tracking_stays_history_after_a_restart() {
+        let pr = PrRef {
+            provider: "github:github.com".into(),
+            repo: "o/r".into(),
+            number: 7,
+        };
+        let target = EntityRef::Pr(pr);
+        let me = Identity {
+            provider: "github:github.com".into(),
+            login: "octo-me".into(),
+            display_name: None,
+        };
+        let mut remarks = vec![
+            r("1", "octo-me", "@claude old?", 0),
+            r("2", "claude[bot]", "Old answer.", 1),
+        ];
+        let snaps = crate::MemorySnapshots::default();
+        let (first, history) =
+            claude_events_once(&snaps, &target, &remarks, &me, "claude[bot]", true);
+        assert!(first.is_empty());
+        assert_eq!(history.len(), 2);
+        // A new process: nothing in memory, the snapshot store remembers.
+        remarks.push(r("3", "octo-me", "@claude new?", 2));
+        let (later, _) = claude_events_once(&snaps, &target, &remarks, &me, "claude[bot]", false);
+        let ids: Vec<&str> = later
+            .iter()
+            .filter_map(|e| match &e.kind {
+                EventKind::ClaudeMention { comment_id, .. } => Some(comment_id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["3"]);
+        assert_eq!(later.len(), 1);
     }
 }

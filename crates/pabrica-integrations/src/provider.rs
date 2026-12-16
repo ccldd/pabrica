@@ -78,11 +78,17 @@ impl From<crate::http::HttpError> for ProviderError {
 pub trait SnapshotStore: Send + Sync {
     fn get(&self, pr: &PrRef) -> Option<PrSnapshot>;
     fn put(&self, snap: &PrSnapshot);
+    /// Event keys never to raise for `pr`: `@claude` mentions answered before it was tracked.
+    fn history(&self, _pr: &PrRef) -> Vec<String> {
+        Vec::new()
+    }
+    fn add_history(&self, _pr: &PrRef, _keys: &[String]) {}
 }
 
 #[derive(Default)]
 pub struct MemorySnapshots {
     map: std::sync::Mutex<std::collections::HashMap<PrRef, PrSnapshot>>,
+    history: std::sync::Mutex<std::collections::HashMap<PrRef, Vec<String>>>,
 }
 
 impl SnapshotStore for MemorySnapshots {
@@ -93,6 +99,17 @@ impl SnapshotStore for MemorySnapshots {
     fn put(&self, snap: &PrSnapshot) {
         if let Ok(mut m) = self.map.lock() {
             m.insert(snap.pr.clone(), snap.clone());
+        }
+    }
+
+    fn history(&self, pr: &PrRef) -> Vec<String> {
+        let h = self.history.lock();
+        h.ok().and_then(|h| h.get(pr).cloned()).unwrap_or_default()
+    }
+
+    fn add_history(&self, pr: &PrRef, keys: &[String]) {
+        if let Ok(mut h) = self.history.lock() {
+            h.entry(pr.clone()).or_default().extend_from_slice(keys);
         }
     }
 }

@@ -23,7 +23,7 @@ use pabrica_core::{
 use regex::Regex;
 use tokio::time::Instant;
 
-use crate::diff::{Remark, claude_events, default_test_pattern, diff_pr, excerpt};
+use crate::diff::{Remark, claude_events_once, default_test_pattern, diff_pr, excerpt};
 use crate::http::{
     Auth, CachedClient, CachedRequest, HttpCache, HttpError, HttpTransport, Method,
     ReqwestTransport, TransportOptions,
@@ -312,7 +312,9 @@ impl GitlabProvider {
                     at: n.created_at,
                 })
                 .collect();
-            let claude = claude_events(&target, &remarks, me, &self.cfg.claude_bot, prev.is_none());
+            let snaps = self.snapshots.as_ref();
+            let bot = &self.cfg.claude_bot;
+            let (claude, _) = claude_events_once(snaps, &target, &remarks, me, bot, prev.is_none());
             evs.extend(self.fresh(claude)?);
         }
         Ok(evs)

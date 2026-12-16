@@ -20,7 +20,7 @@ use pabrica_core::{
 use regex::Regex;
 use tokio::time::Instant;
 
-use crate::diff::{Remark, claude_events, default_test_pattern, diff_pr, excerpt};
+use crate::diff::{Remark, claude_events_once, default_test_pattern, diff_pr, excerpt};
 use crate::http::{
     Auth, CachedClient, CachedRequest, HttpCache, Method, ReqwestTransport, TransportOptions,
 };
@@ -283,21 +283,15 @@ impl GithubProvider {
         me: &Identity,
         first_sight: bool,
     ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let snaps = self.snapshots.as_ref();
         let bot = &self.cfg.claude_bot;
-        if first_sight {
-            let history = claude_events(target, remarks, me, bot, false);
-            let kept = claude_events(target, remarks, me, bot, true);
-            let mut st = state!(self);
-            for e in history
-                .iter()
-                .filter(|e| !kept.iter().any(|k| k.key == e.key))
-            {
-                st.seen.insert(e.key.clone());
-            }
-            drop(st);
-            return self.fresh(kept);
+        let (events, history) = claude_events_once(snaps, target, remarks, me, bot, first_sight);
+        let mut st = state!(self);
+        for k in history {
+            st.seen.insert(k);
         }
-        self.fresh(claude_events(target, remarks, me, bot, false))
+        drop(st);
+        self.fresh(events)
     }
 
     /// `https://github.com/o/r/issues/5` as `(o/r, 5)`, if it is an issue on this host.
