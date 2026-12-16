@@ -11,7 +11,6 @@ pabrica-store.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 flume.workspace = true
-futures.workspace = true
 htmd.workspace = true
 regex.workspace = true
 reqwest.workspace = true

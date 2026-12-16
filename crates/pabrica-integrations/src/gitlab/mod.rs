@@ -23,7 +23,7 @@ use pabrica_core::{
 use regex::Regex;
 use tokio::time::Instant;
 
-use crate::diff::{default_test_pattern, diff_pr};
+use crate::diff::{Remark, claude_events, default_test_pattern, diff_pr, excerpt};
 use crate::http::{
     Auth, CachedClient, CachedRequest, HttpCache, HttpError, HttpTransport, Method,
     ReqwestTransport, TransportOptions,
@@ -57,6 +57,8 @@ pub struct GitlabConfig {
     pub todos_interval: Duration,
     /// How often the reviewer and created-by-me lists run.
     pub discovery_interval: Duration,
+    /// The Claude bot's username; its reply after my `@claude` comment answers it.
+    pub claude_bot: String,
 }
 
 impl GitlabConfig {
@@ -76,6 +78,7 @@ impl GitlabConfig {
             cold_interval: Duration::from_secs(5 * 60),
             todos_interval: Duration::from_secs(2 * 60),
             discovery_interval: Duration::from_secs(5 * 60),
+            claude_bot: "claude".into(),
         }
     }
 
@@ -296,6 +299,21 @@ impl GitlabProvider {
                 })
                 .collect();
             evs.extend(self.fresh(threads)?);
+            let remarks: Vec<Remark> = o
+                .discussions
+                .iter()
+                .flat_map(|d| &d.notes)
+                .filter(|n| !n.system)
+                .map(|n| Remark {
+                    id: n.id.to_string(),
+                    author: n.author.username.clone(),
+                    body: n.body.clone(),
+                    url: n.url(&o.mr.web_url),
+                    at: n.created_at,
+                })
+                .collect();
+            let claude = claude_events(&target, &remarks, me, &self.cfg.claude_bot, prev.is_none());
+            evs.extend(self.fresh(claude)?);
         }
         Ok(evs)
     }
@@ -621,14 +639,5 @@ impl Provider for GitlabProvider {
 
     fn rate(&self) -> RateState {
         self.client.rate()
-    }
-}
-
-/// The first 200 characters of a comment, on one line.
-fn excerpt(body: &str) -> String {
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(200) {
-        Some((i, _)) => format!("{}...", &flat[..i]),
-        None => flat,
     }
 }

@@ -1,8 +1,8 @@
 //! Snapshot diffing shared by the GitHub and GitLab providers. Owned by stream S3.
 
 use pabrica_core::{
-    CheckRollup, EntityRef, EventKind, IntegrationEvent, Mergeable, PrSnapshot, PrState,
-    ReviewDecision,
+    CheckRollup, EntityRef, EventKind, Identity, IntegrationEvent, Mergeable, PrSnapshot, PrState,
+    ReviewDecision, Timestamp,
 };
 use regex::Regex;
 
@@ -112,6 +112,84 @@ pub fn diff_pr(
 
 fn ev(target: &EntityRef, kind: EventKind, at: pabrica_core::Timestamp) -> IntegrationEvent {
     IntegrationEvent::new(target.clone(), kind, at)
+}
+
+/// The first 200 characters of a comment, on one line.
+pub fn excerpt(body: &str) -> String {
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(200) {
+        Some((i, _)) => format!("{}...", &flat[..i]),
+        None => flat,
+    }
+}
+
+/// One comment on a PR or MR, in any thread, as the `@claude` scan needs it.
+#[derive(Clone, Debug)]
+pub struct Remark {
+    pub id: String,
+    /// A GitHub app shows as `name[bot]`, so it never matches a person called `name`.
+    pub author: String,
+    pub body: String,
+    pub url: String,
+    pub at: Timestamp,
+}
+
+/// True when the text says `@claude` as a whole word, in any case. Code and quotes count too.
+pub fn mentions_claude(body: &str) -> bool {
+    static RE: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)(?:^|[^\w@./-])@claude(?:$|[^\w-])").expect("constant regex")
+    });
+    RE.is_match(body)
+}
+
+/// The Claude app first posts a "working" comment, then edits it into the answer.
+fn is_progress(body: &str) -> bool {
+    let b = body.to_lowercase();
+    b.contains("claude code is working") || b.contains("claude is working")
+}
+
+/// `ClaudeMention` for each of my comments that says `@claude`, and `ClaudeAnswered` once a
+/// later comment by `bot` replies. On first sight of a PR, mentions already answered are
+/// history and make nothing.
+pub fn claude_events(
+    target: &EntityRef,
+    remarks: &[Remark],
+    me: &Identity,
+    bot: &str,
+    first_sight: bool,
+) -> Vec<IntegrationEvent> {
+    let mut sorted: Vec<&Remark> = remarks.iter().collect();
+    sorted.sort_by_key(|r| r.at);
+    let is_bot = |r: &Remark| r.author.eq_ignore_ascii_case(bot);
+    let mut out = Vec::new();
+    for (i, m) in sorted.iter().enumerate() {
+        if is_bot(m) || !me.is(&m.author) || !mentions_claude(&m.body) {
+            continue;
+        }
+        let answer = sorted[i + 1..]
+            .iter()
+            .find(|r| is_bot(r) && !is_progress(&r.body));
+        if first_sight && answer.is_some() {
+            continue;
+        }
+        let kind = EventKind::ClaudeMention {
+            comment_id: m.id.clone(),
+            author: m.author.clone(),
+            excerpt: excerpt(&m.body),
+            url: m.url.clone(),
+        };
+        out.push(ev(target, kind, m.at));
+        if let Some(a) = answer {
+            let kind = EventKind::ClaudeAnswered {
+                comment_id: m.id.clone(),
+                author: a.author.clone(),
+                excerpt: excerpt(&a.body),
+                url: a.url.clone(),
+            };
+            out.push(ev(target, kind, a.at));
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -295,5 +373,120 @@ mod tests {
         );
         assert_eq!(evs[0].key, "github:github.com/o/r#7:ci_failed@aaa");
         assert!(diff_pr(None, &base(), &[], &default_test_pattern()).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod claude_tests {
+    use super::*;
+    use pabrica_core::PrRef;
+
+    fn target() -> EntityRef {
+        EntityRef::Pr(PrRef {
+            provider: "github:github.com".into(),
+            repo: "o/r".into(),
+            number: 7,
+        })
+    }
+
+    fn me() -> Identity {
+        Identity {
+            provider: "github:github.com".into(),
+            login: "ccldd".into(),
+            display_name: None,
+        }
+    }
+
+    fn remark(id: &str, author: &str, body: &str, minute: i64) -> Remark {
+        Remark {
+            id: id.into(),
+            author: author.into(),
+            body: body.into(),
+            url: format!("https://example.test/c/{id}"),
+            at: chrono::DateTime::from_timestamp(1_800_000_000 + minute * 60, 0).unwrap(),
+        }
+    }
+
+    fn kinds(remarks: &[Remark], first_sight: bool) -> Vec<EventKind> {
+        claude_events(&target(), remarks, &me(), "claude[bot]", first_sight)
+            .into_iter()
+            .map(|e| e.kind)
+            .collect()
+    }
+
+    #[test]
+    fn claude_is_a_whole_word_in_any_case() {
+        for yes in [
+            "@claude please look",
+            "Hey @Claude, why?",
+            "ping @CLAUDE.",
+            "(@claude)",
+            "`@claude` in code still counts",
+            "> @claude quoted counts too",
+            "line one\n@claude on line two",
+        ] {
+            assert!(mentions_claude(yes), "{yes}");
+        }
+        for no in [
+            "claude without the at",
+            "@claudette",
+            "@claude-bot",
+            "@claude_code",
+            "mail me at x@claude.ai",
+            "@someone/claude",
+        ] {
+            assert!(!mentions_claude(no), "{no}");
+        }
+    }
+
+    #[test]
+    fn only_my_mentions_count_and_a_later_bot_reply_answers_them() {
+        let remarks = [
+            remark("1", "sam", "@claude what about me?", 0),
+            remark("2", "ccldd", "@claude why is the list slow?", 1),
+            remark("3", "claude[bot]", "Claude Code is working…", 2),
+            remark("4", "claude[bot]", "It re-sorts on every poll.", 3),
+        ];
+        let got = kinds(&remarks, false);
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert!(
+            matches!(&got[0], EventKind::ClaudeMention { comment_id, .. } if comment_id == "2")
+        );
+        assert!(matches!(
+            &got[1],
+            EventKind::ClaudeAnswered { comment_id, excerpt, url, .. }
+                if comment_id == "2" && excerpt == "It re-sorts on every poll."
+                    && url.ends_with("/c/4")
+        ));
+    }
+
+    #[test]
+    fn a_working_comment_or_an_earlier_reply_is_not_an_answer() {
+        let remarks = [
+            remark("0", "claude[bot]", "Earlier answer to something else", 0),
+            remark("1", "ccldd", "@claude fix the flaky test", 1),
+            remark("2", "claude[bot]", "Claude Code is working… ⏳", 2),
+            remark("3", "claude", "A person named claude is not the bot", 3),
+        ];
+        let got = kinds(&remarks, false);
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert!(matches!(&got[0], EventKind::ClaudeMention { .. }));
+    }
+
+    #[test]
+    fn first_sight_skips_mentions_already_answered() {
+        let remarks = [
+            remark("1", "ccldd", "@claude old question", 0),
+            remark("2", "claude[bot]", "Old answer", 1),
+            remark("3", "ccldd", "@claude new question", 2),
+        ];
+        let got = kinds(&remarks, true);
+        assert_eq!(got.len(), 1);
+        assert!(
+            matches!(&got[0], EventKind::ClaudeMention { comment_id, .. } if comment_id == "3")
+        );
+        // Keys follow the comment id, so a repeat poll dedupes.
+        let evs = claude_events(&target(), &remarks, &me(), "claude[bot]", true);
+        assert_eq!(evs[0].key, "github:github.com/o/r#7:claude_mention:3");
     }
 }

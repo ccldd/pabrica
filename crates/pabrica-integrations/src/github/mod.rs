@@ -20,7 +20,7 @@ use pabrica_core::{
 use regex::Regex;
 use tokio::time::Instant;
 
-use crate::diff::{default_test_pattern, diff_pr};
+use crate::diff::{claude_events, default_test_pattern, diff_pr, excerpt};
 use crate::http::{
     Auth, CachedClient, CachedRequest, HttpCache, Method, ReqwestTransport, TransportOptions,
 };
@@ -45,6 +45,8 @@ pub struct GithubConfig {
     pub discovery_interval: Duration,
     /// PRs per GraphQL query.
     pub batch_size: usize,
+    /// The Claude app's login; its reply after my `@claude` comment answers it.
+    pub claude_bot: String,
 }
 
 impl GithubConfig {
@@ -73,6 +75,7 @@ impl GithubConfig {
             cold_interval: Duration::from_secs(5 * 60),
             discovery_interval: Duration::from_secs(5 * 60),
             batch_size: 50,
+            claude_bot: "claude[bot]".into(),
         }
     }
 }
@@ -242,6 +245,14 @@ impl GithubProvider {
                 })
                 .collect();
             evs.extend(self.fresh(threads)?);
+            let claude = claude_events(
+                &target,
+                &node.remarks(),
+                me,
+                &self.cfg.claude_bot,
+                prev.is_none(),
+            );
+            evs.extend(self.fresh(claude)?);
         }
         Ok(evs)
     }
@@ -598,13 +609,4 @@ fn subject_html(n: &rest::Notification) -> Option<String> {
     let (_, _, kind, num) = (parts.next()?, parts.next()?, parts.next()?, parts.next()?);
     let kind = if kind == "pulls" { "pull" } else { kind };
     Some(format!("{}/{kind}/{num}", n.repository.html_url))
-}
-
-/// The first 200 characters of a comment, on one line.
-fn excerpt(body: &str) -> String {
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
-    match flat.char_indices().nth(200) {
-        Some((i, _)) => format!("{}...", &flat[..i]),
-        None => flat,
-    }
 }

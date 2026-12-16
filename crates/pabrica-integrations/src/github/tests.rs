@@ -317,6 +317,108 @@ async fn transitions_through_ready_approved_green_and_merged() {
     );
 }
 
+fn gql_comment(id: &str, login: &str, kind: &str, body: &str, at: &str) -> Value {
+    serde_json::json!({
+        "id": id,
+        "author": {"login": login, "__typename": kind},
+        "body": body,
+        "url": format!("https://github.com/acme/web/pull/12#issuecomment-{id}"),
+        "createdAt": at,
+    })
+}
+
+#[tokio::test]
+async fn my_claude_mentions_then_the_bot_reply_become_events() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    let mine = gql_comment(
+        "IC_1",
+        "ccldd",
+        "User",
+        "@Claude why does login loop?",
+        "2026-12-16T09:00:00Z",
+    );
+    let theirs = gql_comment(
+        "IC_2",
+        "sam",
+        "User",
+        "@claude me too",
+        "2026-12-16T09:01:00Z",
+    );
+    let working = gql_comment(
+        "IC_3",
+        "claude",
+        "Bot",
+        "Claude Code is working…",
+        "2026-12-16T09:02:00Z",
+    );
+    let first = (mine.clone(), theirs.clone(), working.clone());
+    fake.on(
+        Method::Post,
+        GQL,
+        p0_with(move |p| {
+            p["reviewThreads"]["nodes"] = serde_json::json!([]);
+            p["comments"]["nodes"] = serde_json::json!([first.0, first.1, first.2]);
+        }),
+    )
+    .on(
+        Method::Post,
+        GQL,
+        p0_with(move |p| {
+            p["reviewThreads"]["nodes"] = serde_json::json!([]);
+            p["comments"]["nodes"] = serde_json::json!([mine, theirs]);
+            // The bot edited its working comment into the answer, and it came as a review.
+            p["reviews"]["nodes"] = serde_json::json!([gql_comment(
+                "IC_3",
+                "claude",
+                "Bot",
+                "The redirect drops the state param.",
+                "2026-12-16T09:02:00Z",
+            )]);
+        }),
+    );
+    let gh = provider(&fake);
+    let t = Tracked {
+        hot_prs: vec![pr("acme/web", 12)],
+        ..Default::default()
+    };
+    let claude = |evs: Vec<IntegrationEvent>| -> Vec<EventKind> {
+        evs.into_iter()
+            .map(|e| e.kind)
+            .filter(|k| {
+                matches!(
+                    k,
+                    EventKind::ClaudeMention { .. } | EventKind::ClaudeAnswered { .. }
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        claude(gh.poll(&t).await.unwrap()),
+        vec![EventKind::ClaudeMention {
+            comment_id: "IC_1".into(),
+            author: "ccldd".into(),
+            excerpt: "@Claude why does login loop?".into(),
+            url: "https://github.com/acme/web/pull/12#issuecomment-IC_1".into(),
+        }],
+        "only my mention; the working comment is not an answer"
+    );
+    assert_eq!(
+        claude(gh.poll(&t).await.unwrap()),
+        vec![EventKind::ClaudeAnswered {
+            comment_id: "IC_1".into(),
+            author: "claude[bot]".into(),
+            excerpt: "The redirect drops the state param.".into(),
+            url: "https://github.com/acme/web/pull/12#issuecomment-IC_3".into(),
+        }],
+        "the mention is not sent twice"
+    );
+    let asked = fake.requests().iter().filter(|r| r.url == GQL).all(|r| {
+        String::from_utf8_lossy(r.body.as_deref().unwrap_or_default()).contains("reviews(last: 20)")
+    });
+    assert!(asked, "the poll asks for review bodies");
+}
+
 #[tokio::test]
 async fn events_survive_a_round_that_fails_later() {
     let fake = FakeTransport::new();

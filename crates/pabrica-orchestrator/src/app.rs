@@ -55,6 +55,7 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
         };
         let mut gc = GithubConfig::new(id, &acct.host);
         gc.track_review_requests = acct.auto_track_review_requests;
+        gc.claude_bot = acct.claude_bot.clone();
         if let Ok(re) = regex::Regex::new(&acct.test_check_pattern) {
             gc.test_check_pattern = re;
         }
@@ -72,6 +73,7 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
         };
         let mut gc = GitlabConfig::new(id, &acct.base_url);
         gc.tls_ca_file = acct.tls_ca_file.clone();
+        gc.claude_bot = acct.claude_bot.clone();
         let snapshots = Arc::new(StoreSnapshots(store.clone()));
         match GitlabProvider::connect(gc, &token, Arc::new(store.clone()), snapshots) {
             Ok(p) => providers.push(Arc::new(p)),

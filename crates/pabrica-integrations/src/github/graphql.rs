@@ -6,6 +6,8 @@ use pabrica_core::{
 };
 use serde::Deserialize;
 
+use crate::diff::Remark;
+
 const POLL_FIELDS: &str = r#"
 fragment Poll on PullRequest {
   number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt
@@ -17,7 +19,9 @@ fragment Poll on PullRequest {
     ... on StatusContext { context state targetUrl }
   } } } } } }
   reviewThreads(first: 100) { nodes { id isResolved path line
-    comments(first: 1) { nodes { id author { login __typename } body url createdAt } } } }
+    comments(first: 20) { nodes { id author { login __typename } body url createdAt } } } }
+  comments(last: 50) { nodes { id author { login __typename } body url createdAt } }
+  reviews(last: 20) { nodes { id author { login __typename } body url createdAt } }
 }
 "#;
 
@@ -162,6 +166,9 @@ pub struct PrNode {
     pub labels: Conn<Label>,
     #[serde(default)]
     pub comments: Conn<CommentNode>,
+    /// Review bodies; only the poll asks for them, to find `@claude`.
+    #[serde(default)]
+    pub reviews: Conn<CommentNode>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -394,6 +401,32 @@ impl PrNode {
 
     pub fn comments(&self) -> Vec<Comment> {
         self.comments.iter().map(CommentNode::to_comment).collect()
+    }
+
+    /// Every comment the poll saw: conversation, review bodies and review thread replies.
+    pub fn remarks(&self) -> Vec<Remark> {
+        let threads = self.review_threads.iter().flat_map(|t| t.comments.iter());
+        self.comments
+            .iter()
+            .chain(self.reviews.iter())
+            .chain(threads)
+            .map(|c| {
+                let login = c.author_login();
+                // GraphQL drops the `[bot]` suffix that REST and the config use.
+                let author = if c.is_bot() && !login.ends_with("[bot]") {
+                    format!("{login}[bot]")
+                } else {
+                    login
+                };
+                Remark {
+                    id: c.id.clone(),
+                    author,
+                    body: c.body.clone(),
+                    url: c.url.clone(),
+                    at: c.created_at,
+                }
+            })
+            .collect()
     }
 }
 

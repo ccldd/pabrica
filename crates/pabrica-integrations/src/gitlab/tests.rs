@@ -794,3 +794,80 @@ fn excerpts_are_short_and_flat() {
     assert_eq!(excerpt("a\n\n b"), "a b");
     assert_eq!(excerpt(&"x".repeat(300)).chars().count(), 203);
 }
+
+fn note(id: u64, user: &str, body: &str, at: &str) -> Value {
+    serde_json::json!({"id": format!("d{id}"), "individual_note": true, "notes": [
+        {"id": id, "type": null, "body": body, "author": {"username": user},
+         "created_at": at, "system": false, "resolvable": false, "resolved": false}
+    ]})
+}
+
+#[tokio::test]
+async fn my_claude_mentions_then_the_bot_reply_become_events() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    let mine = note(
+        4001,
+        "riley",
+        "Hey @claude, can you add a test?",
+        "2026-12-16T09:00:00Z",
+    );
+    let theirs = note(4002, "sam", "@claude me too", "2026-12-16T09:01:00Z");
+    let reply = note(
+        4003,
+        "claude",
+        "Added `refresh.test.ts`.",
+        "2026-12-16T09:05:00Z",
+    );
+    let first = serde_json::json!([mine, theirs]).to_string();
+    let second = serde_json::json!([mine, theirs, reply]).to_string();
+    fake.on(
+        Method::Get,
+        P42,
+        mr42_with(|m| m["head_pipeline"]["status"] = "success".into()),
+    )
+    .on(Method::Get, &format!("{P42}/approvals"), json(200, "{}"))
+    .on(
+        Method::Get,
+        &format!("{P42}/discussions?per_page=100"),
+        json(200, &first),
+    )
+    .on(
+        Method::Get,
+        &format!("{P42}/discussions?per_page=100"),
+        json(200, &second),
+    );
+    let gl = provider(&fake);
+    let claude = |evs: Vec<IntegrationEvent>| -> Vec<EventKind> {
+        kinds(&evs)
+            .into_iter()
+            .filter(|k| {
+                matches!(
+                    k,
+                    EventKind::ClaudeMention { .. } | EventKind::ClaudeAnswered { .. }
+                )
+            })
+            .collect()
+    };
+    let url =
+        |id: u64| format!("https://gitlab.com/acme/platform/web/-/merge_requests/42#note_{id}");
+    assert_eq!(
+        claude(gl.poll(&hot42()).await.unwrap()),
+        vec![EventKind::ClaudeMention {
+            comment_id: "4001".into(),
+            author: "riley".into(),
+            excerpt: "Hey @claude, can you add a test?".into(),
+            url: url(4001),
+        }],
+        "only my own @claude"
+    );
+    assert_eq!(
+        claude(gl.poll(&hot42()).await.unwrap()),
+        vec![EventKind::ClaudeAnswered {
+            comment_id: "4001".into(),
+            author: "claude".into(),
+            excerpt: "Added `refresh.test.ts`.".into(),
+            url: url(4003),
+        }]
+    );
+}
