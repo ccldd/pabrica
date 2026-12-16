@@ -389,6 +389,32 @@ impl CachedClient {
         })
     }
 
+    /// GETs a list and the pages after it, at most `max_pages`. The `Link` header's `rel="next"`
+    /// leads on; a 304 may drop that header, so a full cached page then leads to `page=N+1`.
+    pub async fn get_pages<T: DeserializeOwned>(
+        &self,
+        url: &str,
+        per_page: usize,
+        max_pages: usize,
+    ) -> Result<Vec<T>, HttpError> {
+        let mut out = Vec::new();
+        let mut next = Some(url.to_owned());
+        for page in 1..=max_pages.max(1) {
+            let Some(u) = next.take() else { break };
+            let got = self.get_json::<Vec<T>>(CachedRequest::new(u)).await?;
+            let full = got.from_cache && got.value.len() >= per_page;
+            next = got.header("link").and_then(next_link).or_else(|| {
+                let sep = if url.contains('?') { '&' } else { '?' };
+                full.then(|| format!("{url}{sep}page={}", page + 1))
+            });
+            out.extend(got.value);
+        }
+        if next.is_some() {
+            tracing::debug!(url, max_pages, "list cut at the page cap");
+        }
+        Ok(out)
+    }
+
     /// The stored body for `url`, without any request.
     pub fn cached_json<T: DeserializeOwned>(&self, url: &str) -> Option<Cached<T>> {
         let entry = self.cache.get(&self.cache_key(url))?;
@@ -522,6 +548,22 @@ impl CachedClient {
         }
         Ok(resp.clone())
     }
+}
+
+/// The `rel="next"` URL of a `Link` header (GitHub and GitLab both send one).
+pub fn next_link(link: &str) -> Option<String> {
+    link.split(',').find_map(|part| {
+        let (url, params) = part.split_once(';')?;
+        params
+            .split(';')
+            .any(|p| p.trim() == "rel=\"next\"")
+            .then(|| {
+                url.trim()
+                    .trim_start_matches('<')
+                    .trim_end_matches('>')
+                    .to_owned()
+            })
+    })
 }
 
 fn check(resp: HttpResponse) -> Result<HttpResponse, HttpError> {
@@ -726,6 +768,68 @@ mod tests {
             Auth::Bearer("t0k".into()),
             "test",
         )
+    }
+
+    #[test]
+    fn next_link_finds_the_next_page() {
+        let link = r#"<https://h/x?page=1>; rel="prev", <https://h/x?page=3>; rel="next", <https://h/x?page=9>; rel="last""#;
+        assert_eq!(next_link(link).as_deref(), Some("https://h/x?page=3"));
+        assert_eq!(next_link(r#"<https://h/x?page=1>; rel="first""#), None);
+    }
+
+    #[tokio::test]
+    async fn get_pages_follows_links_up_to_the_cap() {
+        let fake = FakeTransport::new();
+        let p2 = "https://api.example.com/thing?per_page=2&page=2";
+        let p3 = "https://api.example.com/thing?per_page=2&page=3";
+        let first = "https://api.example.com/thing?per_page=2";
+        let link = |u: &str| format!("<{u}>; rel=\"next\"");
+        fake.on(
+            Method::Get,
+            first,
+            with(json(200, "[1,2]"), "Link", &link(p2)),
+        )
+        .on(Method::Get, p2, with(json(200, "[3,4]"), "Link", &link(p3)))
+        .on(Method::Get, p3, json(200, "[5]"));
+        let c = client(fake.clone());
+        let all: Vec<u32> = c.get_pages(first, 2, 10).await.unwrap();
+        assert_eq!(all, vec![1, 2, 3, 4, 5]);
+        let capped: Vec<u32> = c.get_pages(first, 2, 2).await.unwrap();
+        assert_eq!(capped, vec![1, 2, 3, 4]);
+        assert_eq!(
+            fake.count(Method::Get, p3),
+            1,
+            "the cap stops before page 3"
+        );
+    }
+
+    #[tokio::test]
+    async fn get_pages_makes_one_call_for_a_short_list() {
+        let fake = FakeTransport::new();
+        fake.on(Method::Get, URL, json(200, "[1,2,3]"));
+        let c = client(fake.clone());
+        let all: Vec<u32> = c.get_pages(URL, 100, 10).await.unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(fake.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn get_pages_goes_on_by_page_number_when_a_304_drops_the_link() {
+        let fake = FakeTransport::new();
+        let first = "https://api.example.com/thing?per_page=2";
+        let p2 = "https://api.example.com/thing?per_page=2&page=2";
+        let page1 = with(json(200, "[1,2]"), "ETag", "\"a\"");
+        fake.on(
+            Method::Get,
+            first,
+            with(page1, "Link", &format!("<{p2}>; rel=\"next\"")),
+        )
+        .on(Method::Get, first, not_modified())
+        .on(Method::Get, p2, json(200, "[3]"));
+        let c = client(fake.clone());
+        let _: Vec<u32> = c.get_pages(first, 2, 10).await.unwrap();
+        let again: Vec<u32> = c.get_pages(first, 2, 10).await.unwrap();
+        assert_eq!(again, vec![1, 2, 3]);
     }
 
     #[tokio::test]

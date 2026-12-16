@@ -40,6 +40,9 @@ mutation($projectPath: ID!, $iid: String!) {
 }
 "#;
 
+/// Pages of 100 read per list at most: discussions and jobs past 1,000 are not read.
+const MAX_PAGES: usize = 10;
+
 #[derive(Clone, Debug)]
 pub struct GitlabConfig {
     /// e.g. `gitlab:gitlab.com`.
@@ -208,7 +211,12 @@ impl GitlabProvider {
         let mr: rest::Mr = self.get(self.mr_api(pr, "")).await?;
         let approvals: rest::Approvals = self.get(self.mr_api(pr, "/approvals")).await?;
         let discussions: Vec<rest::Discussion> = self
-            .get(self.mr_api(pr, "/discussions?per_page=100"))
+            .client
+            .get_pages(
+                &self.mr_api(pr, "/discussions?per_page=100"),
+                100,
+                MAX_PAGES,
+            )
             .await?;
         let open = discussions.iter().filter(|d| d.is_open()).count() as u32;
         let snap = mr.snapshot(pr, &approvals, open, prev);
@@ -256,7 +264,7 @@ impl GitlabProvider {
             "/projects/{project}/pipelines/{}/jobs?{scope}per_page=100",
             p.id
         ));
-        self.get(url).await
+        Ok(self.client.get_pages(&url, 100, MAX_PAGES).await?)
     }
 
     async fn poll_mr(

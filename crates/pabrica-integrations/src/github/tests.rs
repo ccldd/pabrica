@@ -761,3 +761,68 @@ async fn a_failed_later_chunk_keeps_the_earlier_chunks_events() {
         "the first chunk's events come with the next round: {evs:?}"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn threads_and_checks_past_the_first_page_are_read() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    let batch = p0_with(|p| {
+        p["reviewThreads"]["pageInfo"] =
+            serde_json::json!({ "hasNextPage": true, "endCursor": "T1" });
+        p["commits"]["nodes"][0]["commit"]["statusCheckRollup"]["contexts"]["pageInfo"] =
+            serde_json::json!({ "hasNextPage": true, "endCursor": "C1" });
+    });
+    let threads = serde_json::json!({ "data": { "repository": { "pullRequest": {
+        "reviewThreads": { "pageInfo": { "hasNextPage": false, "endCursor": "T2" }, "nodes": [
+            { "id": "PRRT_late", "isResolved": false, "path": "src/z.ts", "line": 9,
+              "comments": { "nodes": [{ "id": "PRRC_late", "author": { "login": "kim", "__typename": "User" },
+                "body": "One more thing", "url": "https://github.com/acme/web/pull/12#discussion_r9",
+                "createdAt": "2026-12-16T09:20:00Z" }] } }
+        ] } } } } });
+    let checks = serde_json::json!({ "data": { "repository": { "pullRequest": {
+        "commits": { "nodes": [{ "commit": { "statusCheckRollup": { "state": "FAILURE",
+            "contexts": { "pageInfo": { "hasNextPage": false }, "nodes": [
+                { "__typename": "CheckRun", "name": "e2e-tests", "conclusion": "FAILURE", "status": "COMPLETED" }
+            ] } } } }] } } } } });
+    fake.on(Method::Post, GQL, batch)
+        .on(Method::Post, GQL, json(200, &threads.to_string()))
+        .on(Method::Post, GQL, json(200, &checks.to_string()));
+    let p = provider(&fake);
+    let only = Tracked {
+        hot_prs: vec![pr("acme/web", 12)],
+        ..Tracked::default()
+    };
+
+    let evs = p.poll(&only).await.unwrap();
+
+    let posts: Vec<Value> = fake
+        .requests()
+        .iter()
+        .filter(|r| r.method == Method::Post)
+        .map(|r| serde_json::from_slice(r.body.as_deref().unwrap()).unwrap())
+        .collect();
+    assert_eq!(posts.len(), 3, "one batch, then one page each");
+    assert_eq!(posts[1]["variables"]["after"], "T1");
+    assert_eq!(posts[2]["variables"]["after"], "C1");
+    assert!(evs.iter().any(|e| matches!(&e.kind,
+        EventKind::ReviewThread { thread_id, .. } if thread_id == "PRRT_late")));
+    let failed = evs.iter().find_map(|e| match &e.kind {
+        EventKind::TestsFailed { checks, .. } => Some(checks.clone()),
+        _ => None,
+    });
+    assert!(failed.unwrap().contains(&"e2e-tests".to_owned()));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_pr_with_one_page_costs_one_query() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    fake.on(Method::Post, GQL, p0_with(|_| {}));
+    let p = provider(&fake);
+    let only = Tracked {
+        hot_prs: vec![pr("acme/web", 12)],
+        ..Tracked::default()
+    };
+    p.poll(&only).await.unwrap();
+    assert_eq!(fake.count(Method::Post, GQL), 1);
+}

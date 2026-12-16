@@ -13,12 +13,12 @@ fragment Poll on PullRequest {
   number title url state isDraft mergeable mergeStateStatus reviewDecision updatedAt
   headRefOid headRefName baseRefName
   author { login __typename }
-  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
+  commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage endCursor } nodes {
     __typename
     ... on CheckRun { name conclusion status detailsUrl }
     ... on StatusContext { context state targetUrl }
   } } } } } }
-  reviewThreads(first: 100) { nodes { id isResolved path line
+  reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { id isResolved path line
     comments(first: 20) { nodes { id author { login __typename } body url createdAt } } } }
   comments(last: 50) { nodes { id author { login __typename } body url createdAt } }
   reviews(last: 20) { nodes { id author { login __typename } body url createdAt } }
@@ -32,13 +32,13 @@ query($owner: String!, $name: String!, $number: Int!) {
     headRefOid headRefName baseRefName body
     author { login __typename }
     labels(first: 20) { nodes { name } }
-    comments(first: 100) { nodes { id author { login __typename } body url createdAt } }
-    commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
+    comments(first: 100) { pageInfo { hasNextPage endCursor } nodes { id author { login __typename } body url createdAt } }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { pageInfo { hasNextPage endCursor } nodes {
       __typename
       ... on CheckRun { name conclusion status detailsUrl summary }
       ... on StatusContext { context state targetUrl description }
     } } } } } }
-    reviewThreads(first: 100) { nodes { id isResolved path line
+    reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { id isResolved path line
       comments(first: 50) { nodes { id author { login __typename } body url createdAt } } } }
   } }
 }
@@ -101,15 +101,29 @@ pub struct DetailData {
     pub repository: Option<RepoNode>,
 }
 
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageInfo {
+    #[serde(default)]
+    pub has_next_page: bool,
+    #[serde(default)]
+    pub end_cursor: Option<String>,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct Conn<T> {
     #[serde(default = "Vec::new")]
     pub nodes: Vec<Option<T>>,
+    #[serde(default, rename = "pageInfo")]
+    pub page_info: PageInfo,
 }
 
 impl<T> Default for Conn<T> {
     fn default() -> Self {
-        Self { nodes: Vec::new() }
+        Self {
+            nodes: Vec::new(),
+            page_info: PageInfo::default(),
+        }
     }
 }
 
@@ -117,6 +131,96 @@ impl<T> Conn<T> {
     pub fn iter(&self) -> impl Iterator<Item = &T> {
         self.nodes.iter().flatten()
     }
+
+    fn next_cursor(&self) -> Option<String> {
+        self.page_info
+            .has_next_page
+            .then(|| self.page_info.end_cursor.clone())
+            .flatten()
+    }
+
+    fn absorb(&mut self, more: Conn<T>) {
+        self.nodes.extend(more.nodes);
+        self.page_info = more.page_info;
+    }
+}
+
+/// A list on a PR that can run past its first page of 100.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    Threads,
+    Checks,
+    Comments,
+}
+
+const THREADS_PAGE: &str = r#"
+query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    reviewThreads(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes {
+      id isResolved path line
+      comments(first: 50) { nodes { id author { login __typename } body url createdAt } } } }
+  } }
+}
+"#;
+
+const CHECKS_PAGE: &str = r#"
+query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    commits(last: 1) { nodes { commit { statusCheckRollup { state
+      contexts(first: 100, after: $after) { pageInfo { hasNextPage endCursor } nodes {
+        __typename
+        ... on CheckRun { name conclusion status detailsUrl summary }
+        ... on StatusContext { context state targetUrl description }
+    } } } } } }
+  } }
+}
+"#;
+
+const COMMENTS_PAGE: &str = r#"
+query($owner: String!, $name: String!, $number: Int!, $after: String!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    comments(first: 100, after: $after) { pageInfo { hasNextPage endCursor }
+      nodes { id author { login __typename } body url createdAt } }
+  } }
+}
+"#;
+
+/// The next page of `part` on `pr`, after `after`.
+pub fn page_request(pr: &PrRef, part: Part, after: &str) -> serde_json::Value {
+    let (owner, name) = pr.repo.split_once('/').unwrap_or((pr.repo.as_str(), ""));
+    let query = match part {
+        Part::Threads => THREADS_PAGE,
+        Part::Checks => CHECKS_PAGE,
+        Part::Comments => COMMENTS_PAGE,
+    };
+    serde_json::json!({
+        "query": query,
+        "variables": { "owner": owner, "name": name, "number": pr.number, "after": after },
+    })
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageData {
+    pub repository: Option<PageRepo>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageRepo {
+    pub pull_request: Option<PageNode>,
+}
+
+/// One page of a PR's list; only the asked-for list is present.
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PageNode {
+    #[serde(default)]
+    pub review_threads: Conn<ThreadNode>,
+    #[serde(default)]
+    pub commits: Conn<CommitNode>,
+    #[serde(default)]
+    pub comments: Conn<CommentNode>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -327,6 +431,40 @@ impl PrNode {
             .commit
             .status_check_rollup
             .as_ref()
+    }
+
+    fn rollup_mut(&mut self) -> Option<&mut Rollup> {
+        let commit = self.commits.nodes.iter_mut().flatten().last()?;
+        commit.commit.status_check_rollup.as_mut()
+    }
+
+    /// The cursor of the next page of `part`, if the server said there is one.
+    pub fn next_cursor(&self, part: Part) -> Option<String> {
+        match part {
+            Part::Threads => self.review_threads.next_cursor(),
+            Part::Checks => self.rollup()?.contexts.next_cursor(),
+            Part::Comments => self.comments.next_cursor(),
+        }
+    }
+
+    /// Adds a fetched page of `part`.
+    pub fn absorb(&mut self, part: Part, mut page: PageNode) {
+        match part {
+            Part::Threads => self.review_threads.absorb(page.review_threads),
+            Part::Comments => self.comments.absorb(page.comments),
+            Part::Checks => {
+                let more = page
+                    .commits
+                    .nodes
+                    .iter_mut()
+                    .flatten()
+                    .last()
+                    .and_then(|c| c.commit.status_check_rollup.take());
+                if let (Some(r), Some(more)) = (self.rollup_mut(), more) {
+                    r.contexts.absorb(more.contexts);
+                }
+            }
+        }
     }
 
     pub fn snapshot(&self, pr: &PrRef) -> PrSnapshot {

@@ -902,3 +902,32 @@ async fn one_failing_mr_does_not_stop_the_round() {
     );
     assert_eq!(fake.count(Method::Get, TODOS), 1, "to-dos still run");
 }
+
+#[tokio::test(start_paused = true)]
+async fn discussions_past_the_first_page_are_read() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    let first = format!("{P42}/discussions?per_page=100");
+    let second = format!("{P42}/discussions?per_page=100&page=2");
+    let late = serde_json::json!([{ "id": "d9late", "individual_note": false, "notes": [
+        { "id": 3901, "type": "DiffNote", "body": "Last one", "author": { "username": "kim" },
+          "created_at": "2026-12-16T09:00:00Z", "system": false, "resolvable": true, "resolved": false }
+    ]}]);
+    let link = format!("<{second}>; rel=\"next\"");
+    fake.on(Method::Get, P42, ok("mr_42"))
+        .on(Method::Get, &format!("{P42}/approvals"), ok("approvals_42"))
+        .on(
+            Method::Get,
+            &first,
+            with(ok("discussions_42"), "Link", &link),
+        )
+        .on(Method::Get, &second, json(200, &late.to_string()))
+        .on(Method::Get, JOBS_FAILED, ok("jobs_failed_901"));
+    let p = provider(&fake);
+
+    let evs = p.poll(&hot42()).await.unwrap();
+
+    assert_eq!(fake.count(Method::Get, &second), 1);
+    assert!(evs.iter().any(|e| matches!(&e.kind,
+        EventKind::ReviewThread { thread_id, .. } if thread_id == "d9late")));
+}

@@ -26,7 +26,10 @@ use crate::http::{
 };
 use crate::provider::{Provider, ProviderAction, ProviderError, SnapshotStore, Tracked};
 
-use graphql::{PrNode, RepoNode, Response};
+use graphql::{Part, PrNode, RepoNode, Response};
+
+/// Pages of 100 read per list at most: threads, checks or comments past 1,000 are not read.
+const MAX_PAGES: usize = 10;
 
 #[derive(Clone, Debug)]
 pub struct GithubConfig {
@@ -219,7 +222,7 @@ impl GithubProvider {
             };
             let mut data = resp.data.unwrap_or_default();
             for (i, pr) in chunk.iter().enumerate() {
-                let Some(node) = data
+                let Some(mut node) = data
                     .remove(&format!("p{i}"))
                     .flatten()
                     .and_then(|r| r.pull_request)
@@ -227,10 +230,47 @@ impl GithubProvider {
                     tracing::warn!(%pr, "PR not found or not visible");
                     continue;
                 };
+                let parts = [Part::Threads, Part::Checks];
+                if let Err(e) = self.complete(pr, &mut node, &parts).await {
+                    state!(self).pending.append(&mut out);
+                    return Err(e);
+                }
                 out.extend(self.observe(pr, &node, me)?);
             }
         }
         Ok(out)
+    }
+
+    /// Reads the pages of `parts` past the first 100, up to `MAX_PAGES` each. Only a PR whose
+    /// list is longer than one page costs a call.
+    async fn complete(
+        &self,
+        pr: &PrRef,
+        node: &mut PrNode,
+        parts: &[Part],
+    ) -> Result<(), ProviderError> {
+        for &part in parts {
+            for _ in 1..MAX_PAGES {
+                let Some(after) = node.next_cursor(part) else {
+                    break;
+                };
+                let resp: Response<graphql::PageData> = self
+                    .graphql(&graphql::page_request(pr, part, &after))
+                    .await?;
+                let Some(page) = resp
+                    .data
+                    .and_then(|d| d.repository)
+                    .and_then(|r| r.pull_request)
+                else {
+                    break;
+                };
+                node.absorb(part, page);
+                if node.next_cursor(part).as_deref() == Some(after.as_str()) {
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Diffs one PR against its last snapshot, stores the new one, and adds thread events.
@@ -342,11 +382,8 @@ impl GithubProvider {
                 continue;
             };
             let api = self.api(&format!("/repos/{repo}/issues/{n}/comments?per_page=100"));
-            let comments = self
-                .client
-                .get_json::<Vec<rest::IssueComment>>(CachedRequest::new(api))
-                .await?
-                .value;
+            let comments: Vec<rest::IssueComment> =
+                self.client.get_pages(&api, 100, MAX_PAGES).await?;
             let remarks: Vec<Remark> = comments
                 .into_iter()
                 .map(|c| Remark {
@@ -632,11 +669,13 @@ impl Provider for GithubProvider {
         }
         let resp: Response<graphql::DetailData> =
             self.graphql(&graphql::detail_request(pr)).await?;
-        let node = resp
+        let mut node = resp
             .data
             .and_then(|d| d.repository)
             .and_then(|r| r.pull_request)
             .ok_or_else(|| ProviderError::NotFound(pr.to_string()))?;
+        let parts = [Part::Threads, Part::Checks, Part::Comments];
+        self.complete(pr, &mut node, &parts).await?;
         let detail = PrDetail {
             snapshot: node.snapshot(pr),
             author: node.author_login(),
