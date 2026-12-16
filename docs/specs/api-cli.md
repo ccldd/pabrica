@@ -29,6 +29,7 @@ $ pabrica api theme.set '{"name":"Harbour Night"}'
 ## Transport
 
 - **Socket**: the `interprocess` crate's local sockets. A named pipe `pabrica-<user>` on Windows, a Unix socket at `$XDG_RUNTIME_DIR/pabrica.sock` elsewhere. `PABRICA_SOCKET` overrides both.
+- **Windows pipe security**: the pipe is created first-instance with a DACL for the current user only. The client checks that the serving process runs as the same user before sending anything. A lock file `pabrica.lock` in the data folder stops a second engine on the same database.
 - **Access**: the socket is only open to the current user (pipe security descriptor on Windows, mode `0600` on Unix). There is no token.
 - **Framing**: one JSON object per line in each direction.
 
@@ -108,6 +109,7 @@ Stream S9 writes it. It is the page a Claude session reads to learn the API. It 
 
 Done (S9, 2026-12-16):
 
+- **Review finding 13 (2026-12-17)**: per-user pipe DACL, server-owner check in `ApiClient::connect`, data-folder lock in `start`. Tests: `winsec` unit test, `a_second_engine_on_the_same_data_folder_is_refused`, and the e2e suite over the secured pipe.
 - **Server**: `ApiServer::bind(socket)` then `run(engine)`, or `ApiServer::serve(socket, engine)`, or `spawn_server(engine, socket) -> JoinHandle` (own thread and tokio runtime; bind errors come back first). One instance per socket: a second bind returns `ApiError::AlreadyRunning`. A stale Unix socket file is replaced.
 - **Socket**: `default_socket()` / `resolve_socket(var)`: `PABRICA_SOCKET`, else pipe `pabrica-<USERNAME>` on Windows, else `$XDG_RUNTIME_DIR/pabrica.sock`, else `pabrica.sock` in the data folder. Unix socket file is `0600` in a `0700` folder. Windows keeps the default pipe DACL (other users get read only; clients need read+write) and rejects remote clients.
 - **Client**: `ApiClient::connect / request / call / stream`, plus `focus_running_app(socket)` for the second-launch check.

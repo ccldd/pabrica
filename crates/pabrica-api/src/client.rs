@@ -21,6 +21,7 @@ impl ApiClient {
             }
             _ => ApiError::Io(e),
         })?;
+        check_owner(&conn, socket)?;
         Ok(ApiClient {
             conn: BufReader::new(conn),
             next_id: 1,
@@ -99,4 +100,22 @@ fn into_result(r: Response) -> Result<serde_json::Value, ApiError> {
 pub fn focus_running_app(socket: &str) -> bool {
     ApiClient::connect(socket)
         .is_ok_and(|mut c| c.call("app.focus", serde_json::Value::Null).is_ok())
+}
+
+/// Windows: talk only to a pipe served by this user, so another user's pipe never gets a token.
+#[cfg(windows)]
+fn check_owner(conn: &Stream, socket: &str) -> Result<(), ApiError> {
+    let pid = conn.peer_creds()?.pid().unwrap_or(0);
+    if crate::winsec::runs_as_me(pid)? {
+        return Ok(());
+    }
+    Err(ApiError::Io(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!("{socket} is served by another user's process; refusing to talk to it"),
+    )))
+}
+
+#[cfg(not(windows))]
+fn check_owner(_conn: &Stream, _socket: &str) -> Result<(), ApiError> {
+    Ok(())
 }

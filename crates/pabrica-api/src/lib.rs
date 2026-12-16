@@ -7,6 +7,8 @@ mod client;
 mod methods;
 mod server;
 mod socket;
+#[cfg(windows)]
+mod winsec;
 mod wire;
 
 pub use cli::*;

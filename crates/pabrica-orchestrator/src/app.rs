@@ -15,6 +15,7 @@ use crate::*;
 pub struct App {
     pub handle: EngineHandle,
     _runtime: tokio::runtime::Runtime,
+    _lock: std::fs::File,
 }
 
 /// The real engine with the folders from the environment, for `main`.
@@ -25,6 +26,7 @@ pub fn start_from_system() -> anyhow::Result<App> {
 /// Opens everything under `paths` and starts the engine on its own worker threads.
 pub fn start(paths: &Paths) -> anyhow::Result<App> {
     std::fs::create_dir_all(&paths.data_dir).context("creating the data folder")?;
+    let lock = lock_data_dir(&paths.data_dir)?;
     let config = ConfigStore::open(paths.config_file()).context("reading the config")?;
     // A broken watcher only costs live reload.
     if let Err(e) = config.watch_file() {
@@ -87,7 +89,20 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
     Ok(App {
         handle,
         _runtime: runtime,
+        _lock: lock,
     })
+}
+
+/// One engine per data folder: two on one database would fight over it. The OS frees the lock on exit.
+fn lock_data_dir(dir: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    let file = std::fs::File::create(dir.join("pabrica.lock")).context("creating the lock file")?;
+    match file.try_lock() {
+        Ok(()) => Ok(file),
+        Err(std::fs::TryLockError::WouldBlock) => {
+            anyhow::bail!("pabrica is already running on {}", dir.display())
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e).context("locking the data folder"),
+    }
 }
 
 /// Stands in when `claude` is not installed, so every start fails with the reason.
@@ -100,5 +115,18 @@ impl AgentDriver for MissingDriver {
         _spec: pabrica_agents::SessionSpec,
     ) -> Result<pabrica_agents::SessionHandle, pabrica_agents::AgentError> {
         Err(pabrica_agents::AgentError::NotFound(self.0.clone()))
+    }
+}
+
+#[cfg(test)]
+mod lock_tests {
+    #[test]
+    fn a_second_engine_on_the_same_data_folder_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = super::lock_data_dir(dir.path()).unwrap();
+        let second = super::lock_data_dir(dir.path()).unwrap_err();
+        assert!(second.to_string().contains("already running"), "{second}");
+        drop(first);
+        assert!(super::lock_data_dir(dir.path()).is_ok());
     }
 }

@@ -28,6 +28,7 @@ impl ApiServer {
             .nonblocking(ListenerNonblockingMode::Neither)
             // The probe above found nobody listening, so a leftover socket file is stale.
             .try_overwrite(true);
+        let opts = secure(opts)?;
         let listener = opts.create_tokio().map_err(|e| match e.kind() {
             io::ErrorKind::AddrInUse | io::ErrorKind::PermissionDenied => {
                 ApiError::AlreadyRunning(socket.to_owned())
@@ -175,7 +176,7 @@ fn restrict_path(socket: &str) -> Result<(), ApiError> {
     Ok(())
 }
 
-// Windows: the default pipe DACL gives other users read only, and clients need read+write.
+// Windows: the pipe's DACL (see `secure`) does the restricting.
 #[cfg(not(unix))]
 fn prepare_path(_socket: &str) -> Result<(), ApiError> {
     Ok(())
@@ -184,4 +185,20 @@ fn prepare_path(_socket: &str) -> Result<(), ApiError> {
 #[cfg(not(unix))]
 fn restrict_path(_socket: &str) -> Result<(), ApiError> {
     Ok(())
+}
+
+/// Windows: only this user may open the pipe. The listener already sets first-instance.
+#[cfg(windows)]
+fn secure(opts: ListenerOptions<'_>) -> Result<ListenerOptions<'_>, ApiError> {
+    use interprocess::os::windows::local_socket::ListenerOptionsExt;
+    use interprocess::os::windows::security_descriptor::SecurityDescriptor;
+    let sddl = crate::winsec::only_me_sddl()?;
+    let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
+    let sddl = widestring::U16CStr::from_slice(&wide).map_err(io::Error::other)?;
+    Ok(opts.security_descriptor(SecurityDescriptor::deserialize(sddl)?))
+}
+
+#[cfg(not(windows))]
+fn secure(opts: ListenerOptions<'_>) -> Result<ListenerOptions<'_>, ApiError> {
+    Ok(opts)
 }
