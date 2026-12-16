@@ -395,7 +395,9 @@ impl GitlabProvider {
                     match self.get::<rest::Issue>(url).await {
                         Ok(issue) if !found.contains(&issue.web_url) => found.push(issue.web_url),
                         Ok(_) | Err(ProviderError::NotFound(_)) => {}
-                        Err(e) => return Err(e),
+                        Err(e) => {
+                            tracing::warn!(%project, iid, error = %e, "issue not read; skipped")
+                        }
                     }
                 }
                 state!(self).found_issues = found;
@@ -417,8 +419,11 @@ impl GitlabProvider {
             ));
             let notes: Vec<rest::Note> = match self.client.get_pages(&api, 100, MAX_PAGES).await {
                 Ok(n) => n,
-                Err(HttpError::Status { status: 404, .. }) => continue,
-                Err(e) => return Err(e.into()),
+                // One unreadable issue never fails the round.
+                Err(e) => {
+                    tracing::warn!(%url, error = %e, "issue notes not read; skipped");
+                    continue;
+                }
             };
             let remarks: Vec<Remark> = notes
                 .iter()

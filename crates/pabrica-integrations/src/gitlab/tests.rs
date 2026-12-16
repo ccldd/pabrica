@@ -1058,3 +1058,38 @@ async fn refresh_pr_polls_only_that_mr_now() {
     assert_eq!(fake.count(Method::Get, TODOS), 0, "no to-dos or discovery");
     assert_eq!(fake.count(Method::Get, EVENTS), 0);
 }
+
+#[tokio::test(start_paused = true)]
+async fn an_issue_i_cannot_read_never_fails_the_round() {
+    const ISSUE: &str = "https://gitlab.com/acme/platform/web/-/issues/5";
+    let notes =
+        format!("{API}/projects/acme%2Fplatform%2Fweb/issues/5/notes?sort=asc&per_page=100");
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, &format!("{API}/user"), ok("user"))
+        .on(Method::Get, TODOS, json(200, "[]"))
+        .on(Method::Get, REVIEW, json(200, "[]"))
+        .on(Method::Get, AUTHORED, json(200, "[]"));
+    let events = serde_json::json!([
+        { "project_id": 77, "note": { "body": "@claude a", "noteable_type": "Issue", "noteable_iid": 5 } },
+        { "project_id": 77, "note": { "body": "@claude b", "noteable_type": "Issue", "noteable_iid": 6 } }
+    ]);
+    fake.on(Method::Get, EVENTS, json(200, &events.to_string()))
+        .on(
+            Method::Get,
+            &format!("{API}/projects/77/issues/5"),
+            json(200, &serde_json::json!({ "web_url": ISSUE }).to_string()),
+        )
+        .on(
+            Method::Get,
+            &format!("{API}/projects/77/issues/6"),
+            json(403, r#"{"message":"403 Forbidden"}"#),
+        )
+        .on(
+            Method::Get,
+            &notes,
+            json(403, r#"{"message":"403 Forbidden"}"#),
+        );
+    let gl = provider(&fake);
+    let evs = gl.poll(&Tracked::default()).await.unwrap();
+    assert!(evs.is_empty(), "{evs:?}");
+}

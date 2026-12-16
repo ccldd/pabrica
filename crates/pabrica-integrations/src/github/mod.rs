@@ -362,16 +362,17 @@ impl GithubProvider {
             .filter(|u| self.issue_of(u).is_some())
             .cloned()
             .collect();
+        // Marked seen only once its comments are read, so a failed read is retried.
+        let mut updated = HashMap::new();
         if search {
             let q = "is:issue is:open archived:false commenter:@me";
             for item in self.search_items(q, 20, true).await? {
                 if item.pull_request.is_some() {
                     continue;
                 }
-                let before = state!(self)
-                    .issue_updates
-                    .insert(item.html_url.clone(), item.updated_at);
+                let before = state!(self).issue_updates.get(&item.html_url).copied();
                 if before != Some(item.updated_at) && !urls.contains(&item.html_url) {
+                    updated.insert(item.html_url.clone(), item.updated_at);
                     urls.push(item.html_url);
                 }
             }
@@ -382,8 +383,18 @@ impl GithubProvider {
                 continue;
             };
             let api = self.api(&format!("/repos/{repo}/issues/{n}/comments?per_page=100"));
+            // One unreadable issue (gone, no access, a blip) never fails the round.
             let comments: Vec<rest::IssueComment> =
-                self.client.get_pages(&api, 100, MAX_PAGES).await?;
+                match self.client.get_pages(&api, 100, MAX_PAGES).await {
+                    Ok(c) => c,
+                    Err(e) => {
+                        tracing::warn!(%url, error = %e, "issue comments not read; skipped");
+                        continue;
+                    }
+                };
+            if let Some(at) = updated.remove(&url) {
+                state!(self).issue_updates.insert(url.clone(), at);
+            }
             let remarks: Vec<Remark> = comments
                 .into_iter()
                 .map(|c| Remark {

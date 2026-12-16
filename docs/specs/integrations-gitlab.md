@@ -112,3 +112,4 @@ This provider comes after GitHub. It reuses `provider.rs`, `http.rs` and `poller
 
 - The engine (S8) must call `refresh_pr` for `pr.refresh`, and pass GitLab issue URLs from `ClaudeMention` rows back in `Tracked::issues`, as it does for GitHub.
 - The engine (S8) must build `GitlabProvider` from `GitlabAccount` and call `act` only from explicit commands.
+- **Unreadable issues (review 2 finding 8):** an issue or its notes that fail to read (403, 404, anything) are logged and skipped, so one issue never fails the round. Test: `an_issue_i_cannot_read_never_fails_the_round`.

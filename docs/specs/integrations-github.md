@@ -134,3 +134,4 @@ A personal access token per account, stored in the keyring (see `config-and-secr
 - Persist `SnapshotStore` and `HttpCache` in the store (S1 side).
 - AC 6: the engine (S8) must call `act` only from `PrMarkReady` / `PrMerge` commands.
 - The engine (S8) must call `refresh_pr` for `pr.refresh`, send the events as a poll update, then call `pr_detail(pr, true)` for the pane.
+- **Unreadable issues (review 2 finding 7):** an issue is marked seen only after its comments are read; one that fails to read is logged and skipped, never failing the round. Test: `an_unreadable_issue_is_skipped_and_not_marked_seen`.

@@ -854,3 +854,32 @@ async fn refresh_pr_polls_only_that_pr_now() {
         Err(ProviderError::Unsupported)
     ));
 }
+
+#[tokio::test]
+async fn an_unreadable_issue_is_skipped_and_not_marked_seen() {
+    const ISSUE: &str = "https://github.com/acme/web/issues/5";
+    let comments = format!("{API}/repos/acme/web/issues/5/comments?per_page=100");
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, &format!("{API}/user"), ok("user"))
+        .on(Method::Get, NOTIFS, json(200, "[]"))
+        .on(Method::Get, REVIEW, json(200, r#"{"items":[]}"#))
+        .on(Method::Get, AUTHORED, json(200, r#"{"items":[]}"#));
+    let search = serde_json::json!({"items": [
+        {"number": 5, "title": "Login loops", "html_url": ISSUE,
+         "repository_url": "https://api.github.com/repos/acme/web", "state": "open",
+         "updated_at": "2026-12-16T09:05:00Z"},
+    ]});
+    fake.on(Method::Get, ISSUES, json(200, &search.to_string()));
+    fake.on(
+        Method::Get,
+        &comments,
+        json(404, r#"{"message":"Not Found"}"#),
+    );
+    let gh = provider(&fake);
+    let evs = gh.poll(&Tracked::default()).await.unwrap();
+    assert!(evs.is_empty(), "{evs:?}");
+    assert!(
+        gh.state.lock().unwrap().issue_updates.is_empty(),
+        "a failed read is retried at the next search"
+    );
+}
