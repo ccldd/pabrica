@@ -713,3 +713,25 @@ async fn my_claude_mentions_on_issues_then_the_bot_reply_become_events() {
         "nothing is sent twice"
     );
 }
+
+#[tokio::test]
+async fn a_failed_later_chunk_keeps_the_earlier_chunks_events() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    fake.on(Method::Post, GQL, p0_with(|_| {}))
+        .on(Method::Post, GQL, json(502, "bad gateway"))
+        .on(Method::Post, GQL, p0_with(|_| {}));
+    let mut gh = provider(&fake);
+    gh.cfg.batch_size = 1;
+    let t = Tracked {
+        hot_prs: vec![pr("acme/web", 12), pr("acme/api", 3)],
+        ..Default::default()
+    };
+    assert!(gh.poll(&t).await.is_err());
+    let evs = gh.poll(&t).await.unwrap();
+    let web = EntityRef::Pr(pr("acme/web", 12));
+    assert!(
+        evs.iter().any(|e| e.target == web),
+        "the first chunk's events come with the next round: {evs:?}"
+    );
+}

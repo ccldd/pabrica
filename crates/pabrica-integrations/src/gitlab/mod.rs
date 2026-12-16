@@ -95,7 +95,7 @@ impl GitlabConfig {
 struct State {
     me: Option<Identity>,
     /// Keys of thread, mention and discovery events already sent by this process.
-    seen: HashSet<String>,
+    seen: crate::provider::SeenKeys,
     /// Events built in a round that later failed; sent with the next good round.
     pending: Vec<IntegrationEvent>,
     last_cold: Option<Instant>,
@@ -438,7 +438,12 @@ impl GitlabProvider {
         let mut evs = Vec::new();
         let result = async {
             for pr in prs {
-                evs.extend(self.poll_mr(pr, &me).await?);
+                match self.poll_mr(pr, &me).await {
+                    Ok(more) => evs.extend(more),
+                    // These fail every MR alike, so the round stops.
+                    Err(e @ (ProviderError::Auth | ProviderError::RateLimited)) => return Err(e),
+                    Err(e) => tracing::warn!(%pr, error = %e, "MR poll failed; skipped"),
+                }
             }
             if cold_due {
                 state!(self).last_cold = Some(now);

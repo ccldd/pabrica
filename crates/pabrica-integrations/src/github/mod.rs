@@ -96,14 +96,14 @@ impl GithubConfig {
 struct State {
     me: Option<Identity>,
     /// Keys of thread, mention and discovery events already sent by this process.
-    seen: HashSet<String>,
+    seen: crate::provider::SeenKeys,
     /// Events built in a round that later failed; sent with the next good round.
     pending: Vec<IntegrationEvent>,
     last_cold: Option<Instant>,
     last_discovery: Option<Instant>,
     next_notifications: Option<Instant>,
     /// Issues read at least once by this process; before that, answered mentions are history.
-    issues_seen: HashSet<String>,
+    issues_seen: crate::provider::SeenKeys,
     /// Each searched issue's `updated_at`; an unchanged issue's comments are not fetched again.
     issue_updates: HashMap<String, pabrica_core::Timestamp>,
 }
@@ -208,7 +208,15 @@ impl GithubProvider {
         let mut out = Vec::new();
         for chunk in prs.chunks(self.cfg.batch_size.max(1)) {
             let body = serde_json::json!({ "query": graphql::batch_query(chunk) });
-            let resp: Response<HashMap<String, Option<RepoNode>>> = self.graphql(&body).await?;
+            let resp: Response<HashMap<String, Option<RepoNode>>> = match self.graphql(&body).await
+            {
+                Ok(r) => r,
+                Err(e) => {
+                    // Earlier chunks already saved their snapshots: keep their events for next time.
+                    state!(self).pending.append(&mut out);
+                    return Err(e);
+                }
+            };
             let mut data = resp.data.unwrap_or_default();
             for (i, pr) in chunk.iter().enumerate() {
                 let Some(node) = data

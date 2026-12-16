@@ -148,9 +148,10 @@ fn is_progress(body: &str) -> bool {
     b.contains("claude code is working") || b.contains("claude is working")
 }
 
-/// `ClaudeMention` for each of my comments that says `@claude`, and `ClaudeAnswered` once a
-/// later comment by `bot` replies. On first sight of a PR, mentions already answered are
-/// history and make nothing.
+/// `ClaudeMention` for each of my comments that says `@claude`, and `ClaudeAnswered` once the
+/// bot replies to it. My mentions take bot replies in order: each gets the first reply after
+/// it that no earlier one took. Others' mentions are ignored. On first sight of a PR,
+/// mentions already answered are history and make nothing.
 pub fn claude_events(
     target: &EntityRef,
     remarks: &[Remark],
@@ -161,14 +162,17 @@ pub fn claude_events(
     let mut sorted: Vec<&Remark> = remarks.iter().collect();
     sorted.sort_by_key(|r| r.at);
     let is_bot = |r: &Remark| r.author.eq_ignore_ascii_case(bot);
+    let mut taken = vec![false; sorted.len()];
     let mut out = Vec::new();
     for (i, m) in sorted.iter().enumerate() {
         if is_bot(m) || !me.is(&m.author) || !mentions_claude(&m.body) {
             continue;
         }
-        let answer = sorted[i + 1..]
-            .iter()
-            .find(|r| is_bot(r) && !is_progress(&r.body));
+        let answer = (i + 1..sorted.len())
+            .find(|&j| !taken[j] && is_bot(sorted[j]) && !is_progress(&sorted[j].body));
+        if let Some(j) = answer {
+            taken[j] = true;
+        }
         if first_sight && answer.is_some() {
             continue;
         }
@@ -179,7 +183,7 @@ pub fn claude_events(
             url: m.url.clone(),
         };
         out.push(ev(target, kind, m.at));
-        if let Some(a) = answer {
+        if let Some(a) = answer.map(|j| sorted[j]) {
             let kind = EventKind::ClaudeAnswered {
                 comment_id: m.id.clone(),
                 author: a.author.clone(),
@@ -488,5 +492,48 @@ mod claude_tests {
         // Keys follow the comment id, so a repeat poll dedupes.
         let evs = claude_events(&target(), &remarks, &me(), "claude[bot]", true);
         assert_eq!(evs[0].key, "github:github.com/o/r#7:claude_mention:3");
+    }
+}
+
+#[cfg(test)]
+mod pairing_tests {
+    use super::*;
+    use pabrica_core::PrRef;
+
+    fn r(id: &str, author: &str, body: &str, min: i64) -> Remark {
+        Remark {
+            id: id.into(),
+            author: author.into(),
+            body: body.into(),
+            url: format!("https://github.com/o/r/pull/7#c{id}"),
+            at: chrono::DateTime::from_timestamp(1_800_000_000 + min * 60, 0).unwrap(),
+        }
+    }
+
+    #[test]
+    fn one_bot_reply_answers_only_the_first_of_two_mentions() {
+        let target = EntityRef::Pr(PrRef {
+            provider: "github:github.com".into(),
+            repo: "o/r".into(),
+            number: 7,
+        });
+        let me = Identity {
+            provider: "github:github.com".into(),
+            login: "ccldd".into(),
+            display_name: None,
+        };
+        let remarks = [
+            r("1", "ccldd", "@claude first?", 0),
+            r("2", "ccldd", "@claude second?", 1),
+            r("3", "claude[bot]", "Answer to the first.", 2),
+        ];
+        let answered: Vec<String> = claude_events(&target, &remarks, &me, "claude[bot]", false)
+            .into_iter()
+            .filter_map(|e| match e.kind {
+                EventKind::ClaudeAnswered { comment_id, .. } => Some(comment_id),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(answered, ["1"], "the second mention is still open");
     }
 }

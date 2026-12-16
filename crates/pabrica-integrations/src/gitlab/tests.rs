@@ -872,3 +872,30 @@ async fn my_claude_mentions_then_the_bot_reply_become_events() {
         }]
     );
 }
+
+#[tokio::test]
+async fn one_failing_mr_does_not_stop_the_round() {
+    let fake = FakeTransport::new();
+    quiet(&fake);
+    fake.on(Method::Get, P7, json(403, r#"{"message":"403 Forbidden"}"#))
+        .on(Method::Get, P42, ok("mr_42"))
+        .on(Method::Get, &format!("{P42}/approvals"), ok("approvals_42"))
+        .on(
+            Method::Get,
+            &format!("{P42}/discussions?per_page=100"),
+            ok("discussions_42"),
+        )
+        .on(Method::Get, JOBS_FAILED, ok("jobs_failed_901"));
+    let gl = provider(&fake);
+    let tracked = Tracked {
+        hot_prs: vec![pr("acme/api", 7), web42()],
+        ..Default::default()
+    };
+    let evs = gl.poll(&tracked).await.unwrap();
+    let web = EntityRef::Pr(web42());
+    assert!(
+        evs.iter().any(|e| e.target == web),
+        "the next MR is still read"
+    );
+    assert_eq!(fake.count(Method::Get, TODOS), 1, "to-dos still run");
+}

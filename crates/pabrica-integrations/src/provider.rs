@@ -91,3 +91,57 @@ impl SnapshotStore for MemorySnapshots {
         }
     }
 }
+
+/// Keys of events already sent, forgetting the oldest past a cap so a long run stays small.
+/// A forgotten key may be sent again; the engine dedupes tasks by key.
+pub(crate) struct SeenKeys {
+    set: std::collections::HashSet<String>,
+    order: std::collections::VecDeque<String>,
+    cap: usize,
+}
+
+impl Default for SeenKeys {
+    fn default() -> Self {
+        Self::with_cap(20_000)
+    }
+}
+
+impl SeenKeys {
+    pub(crate) fn with_cap(cap: usize) -> Self {
+        Self {
+            set: Default::default(),
+            order: Default::default(),
+            cap,
+        }
+    }
+
+    /// True when `key` is new.
+    pub(crate) fn insert(&mut self, key: String) -> bool {
+        if !self.set.insert(key.clone()) {
+            return false;
+        }
+        self.order.push_back(key);
+        while self.order.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                self.set.remove(&old);
+            }
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod seen_tests {
+    use super::SeenKeys;
+
+    #[test]
+    fn seen_keys_forget_the_oldest_past_the_cap() {
+        let mut s = SeenKeys::with_cap(2);
+        assert!(s.insert("a".into()));
+        assert!(!s.insert("a".into()));
+        assert!(s.insert("b".into()));
+        assert!(s.insert("c".into()));
+        assert_eq!(s.order.len(), 2);
+        assert!(s.insert("a".into()), "the oldest was forgotten");
+    }
+}
