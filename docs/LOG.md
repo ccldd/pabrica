@@ -108,3 +108,10 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - **S5 GitLab (opus) done**, commit 6670a84. `GitlabProvider` (gitlab.com + self-hosted, REST v4, MRs mapped onto the shared `PrSnapshot` so `diff_pr` works unchanged; todos for mentions; mark-ready via GraphQL; merge pinned to the last seen head SHA). 22 tests.
 - Integrations crate: 77 tests pass (checked by me).
 - **Privacy scrub (public repo):** my scan found the user's first name in two test fixtures (core `integration.rs` test, GitHub `user.json`). I replaced it with "Alex Example". No internal hostnames anywhere. Also removed the work account name from this log.
+
+## 2026-12-17 02:20 — S11 board + detail done
+- **S11 Board + detail (opus) done**, commit edf0d61. Lanes with phase stepper, PR/work-item chips, agent badges, red Blocked, filters 1–6, full keyboard map (hjkl, Enter, n, t, Shift+H hold, Alt+arrows reorder…), quick add (`bug: …`, pasted PR/ADO URL). Detail pane: task tabs (overview, session transcript + reply + Allow/Deny, terminal placeholder), row tabs, native PR and work-item panes. 14 tests; screenshots checked by the agent in a scratch copy because the shared ui crate did not compile at the time (S10/S12 half-done files).
+  - Decisions (S11): Hold is Shift+H; "approve and mark ready" = task.close + pr.mark_ready (told S8 to make mark-ready idempotent); board is absolutely positioned and scrolls inside the page.
+  - Left: saved filters, repo picker, timeline tab, merge snooze, terminal tab (S7), virtualisation for 200 rows.
+- My slip: at 00:30 I sent S2's font warning to S11 instead of S10. Re-sent it to S10 now.
+- Integration pass needed once S10/S12/S13 finish: the shared ui crate must compile as a whole.
