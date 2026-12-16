@@ -5,7 +5,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use pabrica_agents::AgentControl;
+use pabrica_agents::{AgentControl, ContextMonitor, ContextPolicy, ModelTable, pick_model};
 use pabrica_config::Config;
 use pabrica_core::*;
 use pabrica_integrations::ProviderAction;
@@ -87,8 +87,15 @@ pub struct State {
     /// Integration events waiting for a PR's detail before they can be placed.
     pub unlinked: HashMap<PrRef, Vec<IntegrationEvent>>,
     pub snoozed: HashMap<NotificationId, Timestamp>,
-    /// Model per task kind for dynamic agents.
-    pub models: std::collections::BTreeMap<TaskKind, String>,
+    /// Model per task kind for dynamic agents, from config `agents.models`.
+    pub models: ModelTable,
+    pub context_policy: ContextPolicy,
+    /// Context use per live task session.
+    pub monitors: HashMap<SessionId, ContextMonitor>,
+    /// Sessions writing a handoff; they end at their next turn end.
+    pub handoffs: HashSet<SessionId>,
+    /// Sessions that were just told to compact; their next turn end is not checked again.
+    pub compacting: HashSet<SessionId>,
     /// PRs already asked to leave draft, so a second request is a no-op.
     pub marked_ready: HashSet<PrRef>,
     pub last_toast: HashMap<RowId, Timestamp>,
@@ -149,7 +156,11 @@ impl State {
             retries: HashMap::new(),
             unlinked: HashMap::new(),
             snoozed: HashMap::new(),
-            models: Default::default(),
+            models: ModelTable::default(),
+            context_policy: ContextPolicy::default(),
+            monitors: HashMap::new(),
+            handoffs: HashSet::new(),
+            compacting: HashSet::new(),
             marked_ready: Default::default(),
             last_toast: HashMap::new(),
             // Transcript sequence numbers stay increasing across restarts.
@@ -170,7 +181,11 @@ impl State {
         };
         self.templates = c.pipeline_templates();
         self.prefs = c.notifications.clone();
-        self.models = c.agents.models.clone();
+        self.models = ModelTable(c.agents.models.clone());
+        self.context_policy = ContextPolicy {
+            compact_at: c.agents.context.compact_at as f32,
+            fresh_at: c.agents.context.fresh_at as f32,
+        };
         self.integrations = IntegrationPrefs {
             auto_track: c
                 .integrations
@@ -532,6 +547,9 @@ impl State {
     }
 
     pub(crate) fn end_session(&mut self, id: &SessionId, now: Timestamp) {
+        self.monitors.remove(id);
+        self.handoffs.remove(id);
+        self.compacting.remove(id);
         if let Some(s) = self.session_mut(id)
             && s.state != SessionState::Ended
         {
@@ -562,16 +580,9 @@ impl State {
         })
         .into_iter()
         .map(|mut a| {
-            let dynamic = self
-                .agents
-                .iter()
-                .any(|x| x.id == a.agent && x.model == ModelPolicy::Dynamic);
-            let kind = self.task(&a.task).map(|t| t.kind);
-            if dynamic
-                && let Ok(kind) = kind
-                && let Some(m) = self.models.get(&kind)
-            {
-                a.model = m.clone();
+            let agent = self.agents.iter().find(|x| x.id == a.agent);
+            if let (Some(agent), Ok(task)) = (agent, self.task(&a.task)) {
+                a.model = pick_model(agent, task.kind, &self.models);
             }
             a
         })
@@ -1329,6 +1340,15 @@ impl State {
             return Err(EngineError::new(ErrorCode::Rule, "task is not blocked"));
         }
         self.retries.remove(id);
+        // The session is writing its handoff; the answer goes to the fresh one after it.
+        if task
+            .session
+            .as_ref()
+            .is_some_and(|s| self.handoffs.contains(s))
+        {
+            self.pending_prompt.insert(id.clone(), text);
+            return Ok(());
+        }
         let live = task.session.clone().filter(|s| self.live.contains(s));
         match (live, &task.block) {
             (Some(s), Some(BlockReason::PermissionRequest { .. })) => {

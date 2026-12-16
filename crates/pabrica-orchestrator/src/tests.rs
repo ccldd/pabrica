@@ -1377,3 +1377,109 @@ async fn a_chat_error_is_reported_and_the_chat_can_be_deleted() {
         r => panic!("{r:?}"),
     }
 }
+
+// ---- models and context ----
+
+#[tokio::test]
+async fn dynamic_agents_take_the_model_from_config() {
+    let mut cfg = config();
+    cfg.agents.roster = vec![pabrica_config::RosterEntry {
+        name: "Any".into(),
+        role: AgentRole::Dynamic,
+        model: ModelPolicy::Dynamic,
+        enabled: true,
+    }];
+    cfg.agents.models.insert(TaskKind::Research, "opus".into());
+    let h = H::with(Arc::new(MemoryStore::new()), LiveDriver::default(), cfg);
+    h.feature("Export").await;
+    h.sessions(1).await;
+    assert_eq!(h.driver.spec(0).model, "opus", "config override");
+    h.finish(0).await;
+    h.sessions(2).await;
+    assert_eq!(h.driver.spec(1).model, "fable", "built-in default for Plan");
+}
+
+impl H {
+    /// Waits for session `n` to be sent a control matching `f`; returns everything sent.
+    async fn control_sent(&self, n: usize, f: impl Fn(&AgentControl) -> bool) -> Vec<AgentControl> {
+        let mut seen = Vec::new();
+        for _ in 0..300 {
+            seen.extend(self.driver.controls(n));
+            if seen.iter().any(&f) {
+                return seen;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("no matching control; got {seen:?}");
+    }
+}
+
+fn usage(tokens: u64) -> AgentEvent {
+    AgentEvent::Usage {
+        context_tokens: tokens,
+        context_limit: 1000,
+        cost_usd: 0.0,
+    }
+}
+
+fn turn_end(text: &str) -> AgentEvent {
+    AgentEvent::TurnEnded {
+        is_error: false,
+        last_text: text.into(),
+    }
+}
+
+#[tokio::test]
+async fn full_sessions_compact_then_hand_off_to_a_fresh_one() {
+    let h = H::new();
+    h.feature("Export").await;
+    h.sessions(1).await;
+    let task = h.driver.task_of(0);
+    h.driver.emit(
+        0,
+        AgentEvent::Started {
+            claude_session_id: "c0".into(),
+        },
+    );
+    // 70% at a turn end that waits for me: compact.
+    h.driver.emit(0, usage(700));
+    h.driver.emit(0, turn_end("CSV or TSV?"));
+    h.status_is(&task, TaskStatus::Blocked).await;
+    let sent = h
+        .control_sent(
+            0,
+            |c| matches!(c, AgentControl::UserMessage(m) if m == "/compact"),
+        )
+        .await;
+    assert_eq!(sent.len(), 1);
+    // The compaction's own turn end does not compact again.
+    h.driver.emit(0, turn_end(""));
+    h.driver.emit(0, usage(900));
+    h.driver.emit(0, turn_end("CSV or TSV?"));
+    // 90%: write a handoff, then the session ends.
+    let sent = h
+        .control_sent(
+            0,
+            |c| matches!(c, AgentControl::UserMessage(m) if m.contains("Handoff")),
+        )
+        .await;
+    assert!(
+        !sent
+            .iter()
+            .any(|c| matches!(c, AgentControl::UserMessage(m) if m == "/compact"))
+    );
+    h.driver.emit(0, turn_end("Saved the handoff."));
+    h.control_sent(0, |c| *c == AgentControl::Stop).await;
+
+    // My answer starts a fresh session that gets it.
+    h.call(Command::TaskReply {
+        id: task.clone(),
+        text: "CSV".into(),
+    })
+    .await;
+    h.sessions(2).await;
+    let spec = h.driver.spec(1);
+    assert_eq!(spec.resume, None);
+    assert!(spec.prompt.contains("CSV"));
+    assert_eq!(h.task(&task).await.status, TaskStatus::InProgress);
+}

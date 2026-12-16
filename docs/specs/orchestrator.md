@@ -107,7 +107,7 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 
 ## Status
 
-**Engine done (S8)** in `crates/pabrica-orchestrator`. 47 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
+**Engine done (S8)** in `crates/pabrica-orchestrator`. 49 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
 
 - **Loop:** `Engine::spawn(EngineDeps)` owns a sync `State`; every message runs reminders, `plan`, `begin`, launch, then persists through `EngineStore` (`SqliteEngineStore` over S1, or `MemoryStore`).
 - **Scheduler:** ready tasks, started rows first, focus rule, WIP limit, row write lock, role matching, repair-first, resume of the develop session for repairs.
@@ -120,6 +120,8 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **App wiring:** `start_from_system()` builds config, store, GitHub, GitLab and ADO providers, the Claude driver, worktrees, toasts and autostart.
 - **Integration test:** `integration.test` signs in through a `Connector` (real: `HttpConnector`, no cache) with the typed token, or the saved one when the field is blank, and replies `Identity` or a plain-language error. `integration.status` also lists configured accounts that are not connected.
 - **Cache:** `cache.clear` empties the HTTP cache (`Store::cache_clear`).
+- **Models:** every assignment takes `pick_model(agent, kind, ModelTable(agents.models))`: fixed agents keep their model, dynamic ones use config, then the built-in table.
+- **Context:** a `ContextMonitor` per task session. When a turn ends and the task waits for me, at `compact_at` the engine sends `/compact`; at `fresh_at` it asks for a Handoff artifact, then ends the session at the next turn end. My answer (kept if it arrives mid-handoff) then starts a fresh session, whose prompt carries the row artifacts.
 - **Chat:** `chat.*` runs in `chat.rs` (see `chat.md`). Chats are saved in kv (`chat:<id>` plus `chats.index`) and take no agent slot.
 
-**Left:** A token saved in Settings takes effect after a restart (providers are built at start-up). S3's `poller::spawn` is not used yet (built-in poll loop). ContextMonitor compaction and `ModelTable` are not wired.
+**Left:** A token saved in Settings takes effect after a restart (providers are built at start-up). S3's `poller::spawn` is not used yet (built-in poll loop).

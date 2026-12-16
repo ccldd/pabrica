@@ -1,6 +1,6 @@
 //! Integration events to tasks, PR and work item linking, row closing, and session outcomes.
 
-use pabrica_agents::AgentEvent;
+use pabrica_agents::{AgentEvent, COMPACT_COMMAND, ContextAction, ContextMonitor, handoff_request};
 use pabrica_core::*;
 
 use crate::persist::Change;
@@ -315,6 +315,96 @@ impl State {
         let current = task
             .as_ref()
             .is_some_and(|t| t.session.as_ref() == Some(id));
+        let policy = self.context_policy;
+        let context = self
+            .monitors
+            .entry(id.clone())
+            .or_insert_with(|| ContextMonitor {
+                context_tokens: session.context_tokens,
+                context_limit: session.context_limit,
+                ..ContextMonitor::new(policy)
+            })
+            .observe(&ev);
+        if matches!(ev, AgentEvent::TurnEnded { .. }) && self.handoffs.remove(id) {
+            self.end_handoff(id, task.as_ref(), now);
+            return;
+        }
+        let turn_ended = matches!(
+            ev,
+            AgentEvent::TurnEnded {
+                is_error: false,
+                ..
+            }
+        );
+        self.agent_event(id, task, current, ev, now);
+        if turn_ended && current {
+            self.manage_context(id, context, now);
+        }
+    }
+
+    /// Compacts, or asks for a handoff, while the session waits for me between turns.
+    fn manage_context(&mut self, id: &SessionId, action: ContextAction, now: Timestamp) {
+        if self.compacting.remove(id) || !self.live.contains(id) {
+            return;
+        }
+        let Some(task) = self
+            .session(id)
+            .filter(|s| s.state == SessionState::WaitingHuman)
+            .and_then(|s| s.task_id.clone())
+            .and_then(|t| self.task(&t).ok().cloned())
+            .filter(|t| t.status == TaskStatus::Blocked)
+        else {
+            return;
+        };
+        let text = match action {
+            ContextAction::None => return,
+            ContextAction::Compact => {
+                self.compacting.insert(id.clone());
+                COMPACT_COMMAND.to_owned()
+            }
+            ContextAction::FreshWithHandoff => {
+                self.handoffs.insert(id.clone());
+                handoff_request(&task.id)
+            }
+        };
+        self.transcript(id, TranscriptEvent::UserMessage { text: text.clone() }, now);
+        self.out.effects.push(Effect::Control(
+            id.clone(),
+            pabrica_agents::AgentControl::UserMessage(text),
+        ));
+    }
+
+    /// The handoff is written: end the session so the next start is fresh with it.
+    fn end_handoff(&mut self, id: &SessionId, task: Option<&Task>, now: Timestamp) {
+        if self.live.contains(id) {
+            self.out.effects.push(Effect::Control(
+                id.clone(),
+                pabrica_agents::AgentControl::Stop,
+            ));
+        }
+        self.end_session(id, now);
+        let Some(t) = task.filter(|t| t.session.as_ref() == Some(id)) else {
+            return;
+        };
+        // An answer that came in during the handoff, or work in progress, starts fresh now.
+        let requeue = t.status == TaskStatus::InProgress
+            || (t.status == TaskStatus::Blocked && self.pending_prompt.contains_key(&t.id));
+        if requeue {
+            self.pending_prompt.entry(t.id.clone()).or_insert_with(|| {
+                "A fresh session continues this task. Read the Handoff artifact first.".into()
+            });
+            let _ = self.move_task(&t.id, TaskStatus::Waiting, TransitionCause::Requeue, now);
+        }
+    }
+
+    fn agent_event(
+        &mut self,
+        id: &SessionId,
+        task: Option<Task>,
+        current: bool,
+        ev: AgentEvent,
+        now: Timestamp,
+    ) {
         match ev {
             AgentEvent::Started { claude_session_id } => {
                 self.transcript(
