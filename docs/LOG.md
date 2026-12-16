@@ -70,3 +70,6 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - **S9 (opus) done**, commit 7ae0031. Local socket server (named pipe on Windows), `pabrica api <method>`, `--list`, `help`, `subscribe`, `--pretty`, exit code 2 when the app is not running. `docs/api.md` is generated from `Command::METHODS` and a test fails if it goes stale. 15 tests.
 - Forwarded its wiring needs to S8: single-instance check, `spawn_server` in main.rs, engine-side `ConfirmRequest` for `pr.merge`.
 - Decision (S9): default named-pipe permissions on Windows; no custom security descriptor.
+
+## 2026-12-17 00:00 — S12 started
+- Spawned **S12 Todo + history (opus)** into the slot S9 freed. It owns ui `todo/**`, `history.rs`, `markdown.rs` and hands back the shell wiring.
