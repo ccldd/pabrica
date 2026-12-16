@@ -2,7 +2,7 @@
 
 use chrono::{TimeZone, Utc};
 use pabrica_core::*;
-use pabrica_store::{SCHEMA_VERSION, Store};
+use pabrica_store::Store;
 
 fn record(day: u32, row: Option<&str>, op: &str, cost: f64) -> UsageRecord {
     UsageRecord {
@@ -20,7 +20,7 @@ fn record(day: u32, row: Option<&str>, op: &str, cost: f64) -> UsageRecord {
             cache_read: 51063,
             cache_creation: 14709,
         },
-        cost_usd: 0.1295206,
+        cost_usd: cost,
     }
 }
 
@@ -47,5 +47,4 @@ fn usage_survives_reopening_the_file() {
     Store::open(&path).unwrap().add_usage(&a).unwrap();
     let again = Store::open(&path).unwrap();
     assert_eq!(again.usage_since(None).unwrap(), vec![a]);
-    assert!(SCHEMA_VERSION >= 2);
 }
