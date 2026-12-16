@@ -31,3 +31,9 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - GitHub refused `.github/workflows/ci.yml`: the `ccldd` token has no `workflow` scope.
 - Fix needs the user (interactive): `gh auth refresh -h github.com -s workflow --user ccldd`, then `git mv .github/ci.yml.pending .github/workflows/ci.yml` and push.
 - Until then the workflow lives at `.github/ci.yml.pending`, and I run fmt/clippy/test locally before every push.
+
+## 2026-12-16 22:00 — S0 started
+- Pushed first commit to https://github.com/ccldd/pabrica (main).
+- Spawned **S0 Core and scaffold (model: opus)**: full pabrica-core (types, rules, Command/Reply/Event, EngineHandle, FakeEngine), every crate's Cargo.toml and stub files, UI migrated to the new model. Commits and pushes its own work.
+- Working rule for all streams: one shared working tree (no worktrees), each stream only edits files it owns per `docs/PLAN.md`, commits only its own paths, builds/tests its own crate with `-p`.
+- Next once S0 lands: spawn S1 store, S2 config, S3 GitHub, S6 Claude driver, S8 orchestrator, S9 API, S10 UI shell, S11 board in parallel (all opus). Later wave: S4 ADO, S5 GitLab, S7 terminal, S12 todo/history, S13 settings/chat.
