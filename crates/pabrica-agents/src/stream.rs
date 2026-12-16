@@ -233,6 +233,11 @@ pub fn question_text(input: &Value) -> String {
         .unwrap_or_default()
 }
 
+/// The last cumulative `modelUsage` seen per Claude session id, kept across processes.
+static BASELINES: std::sync::LazyLock<
+    std::sync::Mutex<HashMap<String, HashMap<String, ModelUsage>>>,
+> = std::sync::LazyLock::new(Default::default);
+
 /// Turns parsed messages into `AgentEvent`s and remembers what a reply needs.
 #[derive(Debug, Default)]
 pub struct StreamState {
@@ -336,23 +341,45 @@ impl StreamState {
     /// What each model used in the turn `r` ends: the CLI's per-turn numbers, else the
     /// growth of its cumulative ones since the last result. Models with no use are left out.
     pub fn turn_usage(&mut self, r: &TurnResult) -> Vec<ModelUsage> {
+        // A `--resume`d process starts from the last process's totals for that Claude session (review 2, finding 9).
+        let baselines = || {
+            BASELINES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        };
+        if self.seen_usage.is_empty()
+            && let Some(prev) = r
+                .session_id
+                .as_ref()
+                .and_then(|id| baselines().get(id).cloned())
+        {
+            self.seen_usage = prev;
+        }
         let turn: Vec<ModelUsage> = match &r.turn_model_usage {
             Some(t) => t.clone(),
             None => r
                 .model_usage
                 .iter()
                 .map(|u| match self.seen_usage.get(&u.model) {
-                    Some(prev) => ModelUsage {
-                        model: u.model.clone(),
-                        tokens: u.tokens.since(&prev.tokens),
-                        cost_usd: (u.cost_usd - prev.cost_usd).max(0.0),
-                    },
-                    None => u.clone(),
+                    // Totals that went down mean the CLI started counting again.
+                    Some(prev)
+                        if u.cost_usd >= prev.cost_usd && u.tokens.output >= prev.tokens.output =>
+                    {
+                        ModelUsage {
+                            model: u.model.clone(),
+                            tokens: u.tokens.since(&prev.tokens),
+                            cost_usd: (u.cost_usd - prev.cost_usd).max(0.0),
+                        }
+                    }
+                    _ => u.clone(),
                 })
                 .collect(),
         };
         for u in &r.model_usage {
             self.seen_usage.insert(u.model.clone(), u.clone());
+        }
+        if let Some(id) = &r.session_id {
+            baselines().insert(id.clone(), self.seen_usage.clone());
         }
         turn.into_iter()
             .filter(|u| u.tokens.total() > 0 || u.cost_usd > 0.0)
@@ -568,6 +595,7 @@ mod tests {
     fn without_per_turn_numbers_a_turn_is_the_growth() {
         let mut first = result_of(BASH_TURN);
         first.turn_model_usage = None;
+        first.session_id = Some("growth-test".into());
         let mut second = first.clone();
         second.model_usage[0].tokens.output += 19;
         second.model_usage[0].tokens.input += 6;
@@ -591,6 +619,32 @@ mod tests {
         assert_eq!(turn[1].model, "claude-fable-5");
         // Nothing new: no usage for the turn.
         assert!(st.turn_usage(&second).is_empty());
+    }
+
+    #[test]
+    fn a_resumed_session_counts_only_new_usage() {
+        let mut first = result_of(BASH_TURN);
+        first.turn_model_usage = None;
+        first.session_id = Some("resume-baseline-test".into());
+        let mut second = first.clone();
+        second.model_usage[0].tokens.output += 7;
+        second.model_usage[0].cost_usd += 0.5;
+        assert_eq!(
+            StreamState::default().turn_usage(&first)[0].tokens.output,
+            81
+        );
+        // A new process for the same Claude session, as after `--resume`.
+        let turn = StreamState::default().turn_usage(&second);
+        assert_eq!(turn[0].tokens.output, 7);
+        assert!((turn[0].cost_usd - 0.5).abs() < 1e-9);
+        // If the CLI starts its totals again, the whole total is the turn.
+        let mut reset = first.clone();
+        reset.model_usage[0].tokens.output = 5;
+        reset.model_usage[0].cost_usd = 0.01;
+        assert_eq!(
+            StreamState::default().turn_usage(&reset)[0].tokens.output,
+            5
+        );
     }
 
     #[test]

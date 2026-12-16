@@ -139,6 +139,7 @@ Default roster: Architect (fable), Developer (opus), Reviewer (fable), Tester (o
 
 - Each `result` message carries `modelUsage` (cumulative for the process) and, on current CLIs, `model_usage_since_last_result` (this turn). Both map a model name to `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens` and `costUSD`.
 - `StreamState::turn_usage` returns the per-turn numbers, or the growth since the last result when the CLI sends only cumulative ones. Models with no use are dropped.
+- The last cumulative numbers are kept per Claude session id for the life of the app. A `--resume`d process starts from them, so its first turn is not counted again. Totals that went down mean the CLI counted afresh, and the whole total is the turn. An app restart forgets the baseline (test: `a_resumed_session_counts_only_new_usage`).
 - `ClaudeDriver::with_usage_sink(tx)` sends a `TurnUsage { session, models }` per turn on a side channel, before the turn's `TurnEnded`. `AgentEvent` is unchanged.
 
 ## Surviving restarts
