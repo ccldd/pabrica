@@ -155,6 +155,9 @@ impl Workspace {
             cx.subscribe_in(&history, window, |this, _, ev: &OpenEntity, window, cx| {
                 this.go(Route::Entity(ev.0.clone()), window, cx)
             }),
+            cx.subscribe_in(&settings, window, |this, _, ev: &OpenEntity, window, cx| {
+                this.go(Route::Entity(ev.0.clone()), window, cx)
+            }),
             cx.subscribe_in(
                 &chat_panel,
                 window,

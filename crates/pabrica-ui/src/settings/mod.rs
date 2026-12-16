@@ -5,25 +5,28 @@
 
 mod form;
 mod sections;
+mod usage;
 
 use std::collections::{BTreeMap, HashMap};
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled,
-    Subscription, Task, Window, div, px,
+    AppContext, Context, Entity, EventEmitter, FocusHandle, Focusable, InteractiveElement,
+    IntoElement, KeyDownEvent, ParentElement, Render, SharedString, StatefulInteractiveElement,
+    Styled, Subscription, Task, Window, div, px,
 };
 use gpui_component::input::{Input, InputEvent, InputState};
 use gpui_component::{ActiveTheme, Sizable, WindowExt, h_flex, v_flex};
 use pabrica_config::{Config, Paths, lookup, secret_key_for};
 use pabrica_core::{
     Command, ConfigProblem, EngineError, EngineHandle, IntegrationHealth, Page, ProviderId, Reply,
-    ScreenContext, SecretKey, ThemeInfo, Topic, Topics,
+    ScreenContext, SecretKey, ThemeInfo, Topic, Topics, UsageRange, UsageSummary,
 };
 use serde_json::Value;
 
 pub use form::{FieldKind, Provider, Section};
+
+pub use crate::history::OpenEntity;
 
 /// A text field bound to one dotted config path.
 struct Field {
@@ -62,10 +65,16 @@ pub struct SettingsPage {
     editing: Option<String>,
     errors: BTreeMap<String, String>,
     paths: Paths,
+    usage: Option<UsageSummary>,
+    usage_range: UsageRange,
+    /// Why there is no summary: loading, or an engine without usage.
+    usage_note: Option<String>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _events: Task<()>,
 }
+
+impl EventEmitter<OpenEntity> for SettingsPage {}
 
 impl Focusable for SettingsPage {
     fn focus_handle(&self, _: &gpui::App) -> FocusHandle {
@@ -85,6 +94,7 @@ impl SettingsPage {
             Topic::Config,
             Topic::Integrations,
             Topic::Theme,
+            Topic::Usage,
         ]));
         let watch = cx.spawn(async move |this, cx| {
             while let Ok(ev) = events.recv_async().await {
@@ -113,6 +123,9 @@ impl SettingsPage {
             editing: None,
             errors: BTreeMap::new(),
             paths: Paths::from_system(),
+            usage: None,
+            usage_range: UsageRange::default(),
+            usage_note: None,
             focus: cx.focus_handle(),
             _subs: subs,
             _events: watch,
@@ -138,6 +151,7 @@ impl SettingsPage {
         self.load_config(cx);
         self.load_integrations(cx);
         self.load_themes(cx);
+        self.load_usage(cx);
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             if let Ok(Reply::Autostart { enabled }) = engine.call(Command::AutostartGet).await {
@@ -155,6 +169,7 @@ impl SettingsPage {
             Topic::Config => self.load_config(cx),
             Topic::Integrations => self.load_integrations(cx),
             Topic::Theme => self.load_themes(cx),
+            Topic::Usage => self.load_usage(cx),
             _ => {}
         }
     }
@@ -228,6 +243,32 @@ impl SettingsPage {
                 }
                 if let Ok(Reply::Integrations(h)) = health {
                     this.health = h;
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn load_usage(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        let range = self.usage_range;
+        cx.spawn(async move |this, cx| {
+            let reply = engine.call(Command::UsageSummary { range }).await;
+            let _ = this.update(cx, |this, cx| {
+                // A late answer for a range no longer shown is dropped.
+                if this.usage_range != range {
+                    return;
+                }
+                match usage::summary_or_note(reply) {
+                    Ok(s) => {
+                        this.usage = Some(s);
+                        this.usage_note = None;
+                    }
+                    Err(note) => {
+                        this.usage = None;
+                        this.usage_note = Some(note);
+                    }
                 }
                 cx.notify();
             });
@@ -687,6 +728,8 @@ fn screen_context(section: Section, value: &Value) -> ScreenContext {
     let keys: &[&str] = match section {
         Section::General => &["app", "orchestrator"],
         Section::Agents => &["agents", "orchestrator"],
+        Section::Models => &["agents.models", "agents.chat_model"],
+        Section::Usage => &[],
         Section::Repositories => &["repos"],
         Section::Github => &["integrations.github"],
         Section::Ado => &["integrations.ado"],

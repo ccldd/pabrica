@@ -1,7 +1,7 @@
 //! Pure settings logic: sections, field parsing and the patches a form edit sends.
 
 use pabrica_config::{Config, patch_for_path};
-use pabrica_core::{ConfigProblem, IntegrationDraft};
+use pabrica_core::{ConfigProblem, IntegrationDraft, TaskKind};
 use serde_json::{Value, json};
 
 /// The sections in the page's left list, in order.
@@ -9,6 +9,8 @@ use serde_json::{Value, json};
 pub enum Section {
     General,
     Agents,
+    Models,
+    Usage,
     Repositories,
     Github,
     Ado,
@@ -19,9 +21,11 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 9] = [
+    pub const ALL: [Section; 11] = [
         Section::General,
         Section::Agents,
+        Section::Models,
+        Section::Usage,
         Section::Repositories,
         Section::Github,
         Section::Ado,
@@ -35,6 +39,8 @@ impl Section {
         match self {
             Section::General => "General",
             Section::Agents => "Agents",
+            Section::Models => "Models",
+            Section::Usage => "Usage",
             Section::Repositories => "Repositories",
             Section::Github => "GitHub",
             Section::Ado => "Azure DevOps",
@@ -50,6 +56,8 @@ impl Section {
         match self {
             Section::General => "general",
             Section::Agents => "agents",
+            Section::Models => "models",
+            Section::Usage => "usage",
             Section::Repositories => "repositories",
             Section::Github => "github",
             Section::Ado => "ado",
@@ -71,6 +79,10 @@ impl Section {
             Section::Agents => {
                 "parallel active rows roster model role context compact permission claude chat"
             }
+            Section::Models => {
+                "model operation fable opus chat research plan develop review test fix"
+            }
+            Section::Usage => "usage cost tokens spend claude money cache",
             Section::Repositories => "repo path branch isolation worktree clone",
             Section::Github => "github token host user review bot check integration account",
             Section::Ado => "azure devops ado tfs token url project api ca integration account",
@@ -250,6 +262,32 @@ pub fn new_agent(taken: &[String]) -> Value {
     json!({ "name": name, "role": "developer", "model": default_model("developer"), "enabled": true })
 }
 
+/// Models the Models section offers per operation. Any other alias can be typed.
+pub const OPERATION_MODELS: [&str; 2] = ["fable", "opus"];
+
+/// The config key that sets the model of `kind`, or of Ask Claude when `None`.
+pub fn operation_path(kind: Option<TaskKind>) -> String {
+    match kind {
+        Some(k) => format!("agents.models.{}", pabrica_core::operation_of(k)),
+        None => "agents.chat_model".into(),
+    }
+}
+
+/// The patch for a Models picker: `None` is "role default", which removes the override.
+/// Ask Claude has no role, so it always needs a model.
+pub fn model_patch(
+    current: &Value,
+    kind: Option<TaskKind>,
+    model: Option<&str>,
+) -> Result<Value, String> {
+    let value = match (model.map(str::trim), kind) {
+        (Some(m), _) if !m.is_empty() => json!(m),
+        (_, Some(_)) => Value::Null,
+        (_, None) => return Err("Ask Claude needs a model, such as opus.".into()),
+    };
+    edit(current, &operation_path(kind), value)
+}
+
 /// Which integration list an account lives in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Provider {
@@ -380,6 +418,7 @@ pub const CONTROLLED: &[&str] = &[
     "agents.context.fresh_at",
     "agents.permission_mode",
     "agents.chat_model",
+    "agents.models.**",
     "agents.claude_path",
     "repos.*.id",
     "repos.*.path",
@@ -409,7 +448,7 @@ pub const CONTROLLED: &[&str] = &[
 
 /// Keys deliberately left to the file and the API for now.
 #[cfg(test)]
-pub const NOT_ON_PAGE: &[&str] = &["agents.models", "pipelines", "notifications.**"];
+pub const NOT_ON_PAGE: &[&str] = &["pipelines", "notifications.**"];
 
 /// Whether `path` (with `*` indexes) matches a pattern from [`CONTROLLED`] or [`NOT_ON_PAGE`].
 #[cfg(test)]
@@ -477,6 +516,36 @@ mod tests {
         }
         assert_eq!(default_model("architect"), "fable");
         assert_eq!(default_model("developer"), "opus");
+    }
+
+    #[test]
+    fn model_pickers_patch_agents_models_and_chat_model() {
+        let cur = current();
+        let patch = model_patch(&cur, Some(TaskKind::FixCi), Some("fable")).unwrap();
+        assert_eq!(patch, json!({"agents": {"models": {"fix_ci": "fable"}}}));
+        let mut next = cur.clone();
+        pabrica_config::merge_patch(&mut next, &patch);
+        let c: Config = serde_json::from_value(next.clone()).unwrap();
+        assert_eq!(c.agents.models[&TaskKind::FixCi], "fable");
+
+        // Role default removes the override again.
+        let back = model_patch(&next, Some(TaskKind::FixCi), None).unwrap();
+        assert_eq!(back, json!({"agents": {"models": {"fix_ci": null}}}));
+        pabrica_config::merge_patch(&mut next, &back);
+        let c: Config = serde_json::from_value(next).unwrap();
+        assert!(c.agents.models.is_empty());
+
+        // Any alias can be typed; chat always needs one.
+        assert_eq!(
+            model_patch(&cur, None, Some(" claude-opus-5-5 ")).unwrap(),
+            json!({"agents": {"chat_model": "claude-opus-5-5"}})
+        );
+        assert!(model_patch(&cur, None, None).is_err());
+        assert!(
+            OPERATION_MODELS
+                .iter()
+                .all(|m| !m.contains("sonnet") && !m.contains("haiku"))
+        );
     }
 
     #[test]

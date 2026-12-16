@@ -48,6 +48,8 @@ impl SettingsPage {
         match self.section {
             Section::General => self.general(cx).into_any_element(),
             Section::Agents => self.agents(window, cx).into_any_element(),
+            Section::Models => self.models(window, cx).into_any_element(),
+            Section::Usage => self.usage_section(cx).into_any_element(),
             Section::Repositories => self.repos(window, cx).into_any_element(),
             Section::Github => self
                 .accounts(Provider::Github, window, cx)
@@ -63,7 +65,7 @@ impl SettingsPage {
     }
 
     /// A labelled row: title and help on the left, the control on the right, the error below.
-    fn row(
+    pub(super) fn row(
         &self,
         path: &str,
         title: &str,
@@ -97,7 +99,7 @@ impl SettingsPage {
         col
     }
 
-    fn text(
+    pub(super) fn text(
         &mut self,
         path: &str,
         kind: FieldKind,
@@ -169,7 +171,7 @@ impl SettingsPage {
             })
     }
 
-    fn section_title(&self, text: &str, cx: &Context<Self>) -> impl IntoElement + use<> {
+    pub(super) fn section_title(&self, text: &str, cx: &Context<Self>) -> impl IntoElement + use<> {
         div()
             .pt_4()
             .pb_1()
