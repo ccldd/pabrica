@@ -84,4 +84,13 @@ impl TerminalView {
 
 ## Status
 
-Not started.
+Done (S7):
+
+- **PTY** (`pabrica-agents/src/pty.rs`): `spawn_pty(PtySpec)` on ConPTY and Unix. `PtyHandle` has `output`, `input` (`Bytes`, `Resize`, `Kill`), `exited` (code, sent after the last output) and `pid`. Dropping every `input` sender kills the child. `PtySpec::shell` and `PtySpec::claude_resume` build the two targets. Tested with a real `cmd /c echo` or `sh -c echo`.
+- **View** (`pabrica-ui/src/terminal/`): `TerminalView::open(engine, target, cx)` sends `terminal.open`, subscribes to `Topics::terminal(id)` and draws the vt100 screen: monospace grid, 256 and true colours, bold, italic, underline, dim, inverse, block cursor (hollow when unfocused). It has 10,000 lines of scrollback (wheel, Shift+PageUp/PageDown), mouse selection, copy (Ctrl+Shift+C) and paste (Ctrl+Shift+V, Shift+Insert, bracketed when asked). It resizes the PTY to the pane and answers cursor-position and device queries, which ConPTY needs before it prints anything. Keys are caught by a keystroke interceptor, so app shortcuts never steal them. Dropping the view sends `terminal.close`. It emits `TerminalEvent::{Exited, Failed, ReleaseFocus}`.
+
+Left:
+
+- **Engine side (S8):** handle the `terminal.*` commands with `spawn_pty`, pause the headless driver first (acceptance criterion 4), hold output until the view's first `terminal.resize`, and kill every PTY on shutdown.
+- **Detail pane (S11):** host the view in the Terminal tab and wire "Take over" and "Hand back".
+- **Not built:** mouse reporting to programs, IME composition, a plain-shell `Ctrl+T` binding. Ctrl+Shift+Esc never reaches the app on Windows, because the OS opens Task Manager.
