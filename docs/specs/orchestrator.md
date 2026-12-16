@@ -11,7 +11,7 @@ The orchestrator is the engine. It owns the command loop, decides which agent wo
 - **Never more than `max_parallel_agents` sessions run at once.**
 - **Two agents never edit the same checkout.** Each row has its own worktree and branch.
 - **A task that needs you turns red** and the agent's slot is freed for other work.
-- **Your own `@claude` comment shows as a Claude mention card In progress** while the Claude GitHub app works on it. No local agent starts for it. When Claude replies, the card turns green (Answered), becomes yours, and a "Claude answered" notification links to the reply. You close it (`c`) once you have read it.
+- **Your own `@claude` comment shows as a Claude mention card In progress** while the Claude GitHub app works on it. No local agent starts for it. When Claude replies, the card turns green (Answered), becomes yours, and a "Claude answered" notification links to the reply. You close it (`c`) once you have read it. The same works for my `@claude` on a GitHub issue: with no open row for that issue, a Personal row "Issue o/r#N" (the issue URL as its body) opens for it and closes when its tasks are closed.
 - **After a restart**, interrupted sessions resume where they stopped.
 - **Pause / resume** the whole queue from the sidebar or with `orchestrator.pause`.
 
@@ -119,7 +119,7 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **Merge** only after `app.confirm` (D11). `pr.mark_ready` is idempotent; closing human review marks the PR ready once. A failed mark-ready forgets the attempt, so `pr.mark_ready` retries it without a restart; a failure in the background raises a notification.
 - **Send back:** `task.reopen` with a note passes the note to the agent.
 - **Terminal:** `terminal.*` takes a session over (headless stopped, D8), buffers output until the first resize, and hands the task back when the PTY exits. PTYs die on shutdown.
-- **App wiring:** `start_from_system()` builds config, store, GitHub, GitLab and ADO providers, the Claude driver, worktrees, toasts and autostart.
+- **App wiring:** `start_from_system()` builds config, store, a `StoreProviders` factory, the Claude driver, worktrees, toasts and autostart.
 - **Integration test:** `integration.test` signs in through a `Connector` (real: `HttpConnector`, no cache) with the typed token, or the saved one when the field is blank, and replies `Identity` or a plain-language error. `integration.status` also lists configured accounts that are not connected.
 - **Cache:** `cache.clear` empties the HTTP cache (`Store::cache_clear`).
 - **Models:** every assignment takes `pick_model(agent, kind, ModelTable(agents.models))`: fixed agents keep their model, dynamic ones use config, then the built-in table.
@@ -127,4 +127,7 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **Chat:** `chat.*` runs in `chat.rs` (see `chat.md`). Chats are saved in kv (`chat:<id>` plus `chats.index`) and take no agent slot.
 - **Claude mentions (U2, 2026-12-17):** my `@claude` comment becomes a session-less In progress task that takes no row slot; the bot's answer moves it to Answered, assigns it to me and notifies; closing it resolves the notification. GitHub and GitLab accounts pass their `claude_bot` to the provider. Tests: the engine run (mine vs someone else's, answer, notification, close) and the scheduler slot rule.
 
-**Left:** A token saved in Settings takes effect after a restart (providers are built at start-up). S3's `poller::spawn` is not used yet (built-in poll loop).
+- **Live accounts (2026-12-17):** providers are built per configured account by a `ProviderFactory` (`EngineDeps::accounts`) and rebuilt when the account (config patch or file edit) or its token (`secret.set` / `secret.delete`) changes; the old poller is aborted and its health dropped. Other providers keep running. A removed account or token stops its provider. Test: `tokens_and_accounts_apply_without_a_restart`.
+- **@claude on issues (2026-12-17):** a `Url`-target `ClaudeMention` of mine opens a Personal row for the issue unless one is open or the mention was already handled; `Tracked::issues` lists the issue URLs of open rows so the provider reads them every round. Test: `my_claude_mention_on_an_issue_opens_a_row_that_closes_when_read`.
+
+**Left:** S3's `poller::spawn` is not used yet (built-in poll loop).
