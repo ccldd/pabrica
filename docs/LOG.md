@@ -65,3 +65,8 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 | S11 Board + detail | ui board/**, detail/** | running |
 - Added "Changes to shared files after S0" to `docs/AGENTS.md`: crate leads own each crate's Cargo.toml; core takes additive changes only; main.rs is S8's.
 - Next: as each finishes, verify (build, tests, screenshot for UI), log, then start wave 2: S4 ADO + S5 GitLab (after S3), S7 terminal (after S6 + S11), S12 todo/history and S13 settings/chat (after S10).
+
+## 2026-12-16 23:55 — S9 API done
+- **S9 (opus) done**, commit 7ae0031. Local socket server (named pipe on Windows), `pabrica api <method>`, `--list`, `help`, `subscribe`, `--pretty`, exit code 2 when the app is not running. `docs/api.md` is generated from `Command::METHODS` and a test fails if it goes stale. 15 tests.
+- Forwarded its wiring needs to S8: single-instance check, `spawn_server` in main.rs, engine-side `ConfirmRequest` for `pr.merge`.
+- Decision (S9): default named-pipe permissions on Windows; no custom security descriptor.
