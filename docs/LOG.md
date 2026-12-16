@@ -140,3 +140,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - For S10-side follow-up in the integration pass: apply `config.keymap` overrides; bind Ctrl+Shift+J to new chat.
 - Left: no controls yet for `agents.models`, `pipelines`, `notifications`.
 - Running: S8 (engine), S12 (todo/history).
+
+## 2026-12-17 04:10 — S12 todo + history done; UI integration started
+- **S12 Todo + history (opus) done**, commits 67215bf, 511c519, e7fec47. Todo page (Overdue/Today/Upcoming/No date/Done, quick add with due chip, link chips, markdown editor with image paste, snooze), History page (by day, kind filters, reopen), shared `MarkdownPane` with mermaid via `mermaid-rs-renderer` (passed a quick test, meets D23). 108 ui tests pass.
+  - Its key test: one SendKeys attempt before my rule arrived threw an exception and typed nothing; then it posted key messages only to its own window by handle. Stopped after the rule.
+  - Decisions (S12): `s` snoozes to tomorrow 09:00; clicking a diagram opens the SVG in the browser (no lightbox yet).
+- Spawned **UI integration (opus)**, owns all of `pabrica-ui`: whole-crate clippy/tests green, Terminal tab wired to S7's view, mermaid dependency + todo routing + badge, keymap overrides + Ctrl+Shift+J, board layout with detail + chat open, screenshots of every page.
+- Running: S8 (engine), UI integration.
+- Next after both: commit Cargo.lock, full workspace build/clippy/test, run the real engine end to end, then a review pass.
