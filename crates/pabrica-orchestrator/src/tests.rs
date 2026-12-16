@@ -1106,16 +1106,24 @@ async fn merge_waits_for_confirm_then_cleanup_closes_the_row() {
         ProviderAction::Merge { .. }
     ));
     // Merged: the merge task closes and an agent gets the cleanup.
-    h.sessions(base + 1).await;
-    let cleanup = h.driver.task_of(base);
-    assert_eq!(h.task(&cleanup).await.kind, TaskKind::CleanupMerged);
+    let cleanup_session = || async {
+        for n in base..h.driver.count() {
+            if h.task(&h.driver.task_of(n)).await.kind == TaskKind::CleanupMerged {
+                return Some(n);
+            }
+        }
+        None
+    };
+    h.until(|| async { cleanup_session().await.is_some() })
+        .await;
+    let n = cleanup_session().await.unwrap();
     assert!(
         h.tasks()
             .await
             .iter()
             .any(|t| t.kind == TaskKind::Merge && t.resolution == Some(Resolution::Done))
     );
-    h.finish(base).await;
+    h.finish(n).await;
     h.until(|| async { !h.board().await.rows[0].row.is_open() })
         .await;
     h.until(|| async { h.ws.removed.lock().unwrap().contains(&row) })

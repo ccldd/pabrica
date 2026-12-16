@@ -728,12 +728,17 @@ impl Core {
         let now = self.now();
         self.state.fire_reminders(now);
         self.expire_confirms(now);
-        for a in self.state.plan() {
-            if let Some(l) = self.state.begin(&a, now) {
-                self.launch(l);
-            }
-        }
+        let launches: Vec<Launch> = self
+            .state
+            .plan()
+            .iter()
+            .filter_map(|a| self.state.begin(a, now))
+            .collect();
+        // Save "started" before any process starts, so a crash never leaves one unrecorded.
         self.flush().await;
+        for l in launches {
+            self.launch(l);
+        }
     }
 
     async fn flush(&mut self) {
@@ -744,13 +749,13 @@ impl Core {
             self.state.kv(crate::state::kv::PENDING_PROMPTS, v);
         }
         let out = std::mem::take(&mut self.state.out);
-        for e in out.effects {
-            self.effect(e);
-        }
         if !out.changes.is_empty()
             && let Err(e) = self.deps.store.apply(out.changes).await
         {
             tracing::error!("could not save engine state: {e}");
+        }
+        for e in out.effects {
+            self.effect(e);
         }
         for ev in coalesce(out.events) {
             self.bus.publish(ev);

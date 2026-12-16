@@ -4,7 +4,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use pabrica_core::Timestamp;
-use rusqlite::{Connection, OptionalExtension, Params, Transaction};
+use rusqlite::{Connection, OptionalExtension, Params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
@@ -64,15 +64,29 @@ impl Store {
         f(&self.lock())
     }
 
-    /// Runs `f` in one transaction: entity, its links and its search line change together.
+    /// Runs `f` in one savepoint: entity, its links and its search line change together.
+    /// Inside [`batch`](Self::batch) it nests in the batch's transaction.
     pub(crate) fn write<T>(
         &self,
-        f: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
     ) -> Result<T, StoreError> {
         let mut conn = self.lock();
-        let tx = conn.transaction()?;
-        let out = f(&tx)?;
-        tx.commit()?;
+        let sp = conn.savepoint()?;
+        let out = f(&sp)?;
+        sp.commit()?;
+        Ok(out)
+    }
+
+    /// Runs `f` in one transaction, so a crash keeps all of its writes or none.
+    /// A write that fails inside is rolled back alone; the rest still commit.
+    pub fn batch<T>(&self, f: impl FnOnce(&Store) -> T) -> Result<T, StoreError> {
+        self.lock().execute_batch("BEGIN IMMEDIATE")?;
+        let out = f(self);
+        let conn = self.lock();
+        if let Err(e) = conn.execute_batch("COMMIT") {
+            let _ = conn.execute_batch("ROLLBACK");
+            return Err(e.into());
+        }
         Ok(out)
     }
 

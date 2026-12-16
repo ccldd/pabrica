@@ -62,7 +62,13 @@ fn load(s: &Store) -> Result<Loaded, StoreError> {
         ..Default::default()
     })?;
     let mut kvs = std::collections::BTreeMap::new();
-    for key in [kv::PAUSED, kv::PINNED, kv::DND] {
+    for key in [
+        kv::PAUSED,
+        kv::PINNED,
+        kv::DND,
+        kv::FOREIGN_PRS,
+        kv::PENDING_PROMPTS,
+    ] {
         if let Some(v) = s.kv_get::<serde_json::Value>(key)? {
             kvs.insert(key.to_owned(), v);
         }
@@ -160,14 +166,17 @@ impl EngineStore for SqliteEngineStore {
 
     async fn apply(&self, changes: Vec<Change>) -> Result<(), PersistError> {
         self.blocking(move |s| {
-            // Keep going past one bad write so the rest still land.
-            let mut first: Option<StoreError> = None;
-            for c in &changes {
-                if let Err(e) = apply(s, c) {
-                    tracing::warn!("store write failed: {e}");
-                    first.get_or_insert(e);
+            // One transaction per flush; one bad write rolls back alone and the rest still land.
+            let first = s.batch(|s| {
+                let mut first: Option<StoreError> = None;
+                for c in &changes {
+                    if let Err(e) = apply(s, c) {
+                        tracing::warn!("store write failed: {e}");
+                        first.get_or_insert(e);
+                    }
                 }
-            }
+                first
+            })?;
             first.map_or(Ok(()), Err)
         })
         .await
@@ -288,6 +297,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn one_bad_write_rolls_back_alone_and_the_flush_still_commits() {
+        let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+        let es = SqliteEngineStore::new(Store::open_in_memory().unwrap(), clock);
+        let now = chrono::Utc::now();
+        let orphan = build_tasks(
+            vec![NewTask::manual(RowId::new(), "No row")],
+            &[],
+            now,
+            TaskId::new,
+        )
+        .remove(0);
+        let r = es
+            .apply(vec![
+                Change::Kv(kv::PAUSED.into(), true.into()),
+                Change::Task(orphan),
+                Change::Kv(kv::FOREIGN_PRS.into(), serde_json::json!([])),
+            ])
+            .await;
+        assert!(r.is_err());
+        es.apply(vec![Change::Kv(
+            kv::PENDING_PROMPTS.into(),
+            serde_json::json!({}),
+        )])
+        .await
+        .unwrap();
+        let l = es.load().await.unwrap();
+        assert!(l.tasks.is_empty());
+        for k in [kv::PAUSED, kv::FOREIGN_PRS, kv::PENDING_PROMPTS] {
+            assert!(l.kv.contains_key(k), "{k}");
+        }
     }
 
     #[tokio::test]
