@@ -29,3 +29,14 @@ Each line is a call made without asking, so work could continue. "How to flip" s
 | D21 | Does pabrica review ADO-hosted pull requests? | Not in v1. ADO covers **work items only**. PRs are GitHub and GitLab. | The prompt mentions ADO for work items and GitHub for PRs. | Add PR methods to the ADO provider; the `Provider` trait already allows it. |
 | D22 | Where is the data? | `$XDG_DATA_HOME/pabrica` (default `~/.local/share/pabrica`) on every OS, matching the config rule. | One rule for every platform. | Set `PABRICA_DATA_DIR`. |
 | D23 | Mermaid in todos? | Render with a pure-Rust mermaid-to-SVG crate if one proves good enough; otherwise show the code block with "Open rendered in browser". | No web view. The implementer must evaluate the crate first. | Swap the renderer behind `MermaidRenderer`. |
+
+## Coordinator decisions (2026-12-16/17, main session, Opus)
+
+| # | Question | Choice | Why | How to flip |
+|---|---|---|---|---|
+| C1 | Which GPUI? | `gpui =0.3.0`, `gpui_platform =0.3.0`, `gpui-component =1.0.0` from crates.io, pinned together | Published, version-locked to each other, and the component kit gives sidebar, input, palette, markdown, themes | Bump all three together in the root `Cargo.toml` |
+| C2 | Rust version | 1.100.1 pinned in `rust-toolchain.toml` | gpui-macros 0.3.0 uses `str::trim_prefix`, unstable on 1.99 | Edit `rust-toolchain.toml` |
+| C3 | Claude SDK | Drive the `claude` CLI's stream-json protocol directly | No official Rust SDK; the Python/TS SDKs do the same | Swap `ClaudeDriver` behind the `AgentDriver` trait |
+| C4 | CI workflow | Parked at `.github/ci.yml.pending` | The ccldd token lacks the `workflow` scope | Grant the scope, `git mv` it to `.github/workflows/ci.yml` |
+| C5 | Parallel agents | One shared working tree, strict file ownership, commit own paths only, no `git pull` | User said no worktrees; separate clones would each rebuild gpui | Use separate clones per stream |
+| C6 | Test fixtures | Made-up names and `example.com` hosts only | The repo is public | None |
