@@ -586,7 +586,7 @@ impl ChatPanel {
 
     fn message(&self, ix: usize, m: &ChatMessage, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme().clone();
-        let mut col = v_flex().gap_1().w_full();
+        let mut col = v_flex().gap_1().w_full().min_w(px(0.0));
         if m.role == ChatRole::User {
             if let Some(label) = &m.context_label {
                 col = col.child(
@@ -645,7 +645,9 @@ impl ChatPanel {
             ToolCallState::Denied => "denied",
             ToolCallState::Failed => "failed",
         };
-        let line = h_flex()
+        let line = v_flex()
+            .w_full()
+            .min_w(px(0.0))
             .gap_2()
             .text_xs()
             .font_family("monospace")
@@ -757,7 +759,7 @@ impl ChatPanel {
         v_flex()
             .gap_2()
             .child(
-                h_flex().justify_between().child(chip).child(
+                v_flex().gap_1().items_start().child(chip).child(
                     Switch::new("chat-allow-writes")
                         .label("Allow changes without asking")
                         .checked(allow)
@@ -789,6 +791,8 @@ impl Render for ChatPanel {
             .id("chat-messages")
             .track_scroll(&self.scroll)
             .flex_1()
+            .w_full()
+            .min_w(px(0.0))
             .min_h(px(0.0))
             .overflow_y_scroll()
             .gap_3();
@@ -819,6 +823,8 @@ impl Render for ChatPanel {
         v_flex()
             .track_focus(&self.focus)
             .size_full()
+            .min_w(px(0.0))
+            .overflow_hidden()
             .gap_3()
             .child(self.header(cx))
             .child(list)

@@ -115,4 +115,17 @@ pub trait Autostart: Send + Sync {
 
 ## Status
 
-Not started.
+**Built (S13):** `SettingsPage::new(engine, window, cx)` in `pabrica-ui/src/settings/`. The shell mounts it.
+
+- **Sections**: General, Agents (limits, roster, context, permission mode, chat model, claude path), Repositories, GitHub, Azure DevOps, GitLab, Appearance (theme list, preview, follow system, open themes folder), Keyboard (override per action), Data (folders with Open, retention, Clear cache). `/` filters, Up/Down or J/K move between sections.
+- **Writes**: every edit goes through `config.patch`. The page runs `Config::validate` first and shows the error beside the field. Text saves on blur or Enter.
+- **Tokens**: masked field, Save/Replace/Remove through `secret.*`, "Set"/"Not set" only. Test sends `integration.test` with the typed token.
+- **Tests**: field parsing, patches, list edits, drafts, the filter, the screen context, and AC1 (every config key has a control).
+
+**Left:**
+- The engine must handle `config.*`, `secret.*`, `integration.*`, `theme.*`, `autostart.*` and `cache.clear` (FakeEngine does not, so the page shows defaults and a banner).
+- When the token field is blank, `integration.test` must fall back to the stored token.
+- The shell must apply `keymap` overrides (AC7).
+- No `agents.models`, `pipelines` or `notifications` controls yet.
+- No confirm-before-remove check for running sessions or tracked PRs; removal always asks.
+- AC2, AC5 and AC6 need the real engine.

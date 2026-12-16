@@ -100,4 +100,22 @@ pub trait ProvidesContext {
 
 ## Status
 
-Not started.
+**Built (S13):** `ChatPanel::new(engine, window, cx)` in `pabrica-ui/src/chat.rs`. The shell mounts it in the side slot.
+
+- **Context**: `set_context(ScreenContext)`. You can remove the chip with its `x`. Each send scrubs token, secret and password keys from the context and caps the summary.
+- **Messages**: `chat.create` runs on the first message, then `chat.send`. `ChatDelta` events stream in through `Conversation::apply`. On Done, the panel refetches `chat.get`.
+- **Panel controls**:
+  - The last chat loads on open.
+  - History menu and New chat.
+  - Stop.
+  - "Allow changes without asking".
+  - Allow/Deny cards for write calls.
+  - Starter questions.
+- **Links**: `pabrica://row|task|todo/<id>` and GitHub PR links emit `ChatPanelEvent::Open`. Other links open in the browser.
+- **Tests**: AC1 against a scripted engine, AC4 (confirm state), AC7 (link parsing), AC8 (scrubbing), and labels.
+
+**Left:**
+- The engine side: sessions, the system prompt (it must ask for `pabrica://` links), and the read-only auto-allow.
+- AC3, AC5 and AC6 need the real engine.
+- "Turn into row".
+- The `Ctrl+Shift+J` binding (S10).
