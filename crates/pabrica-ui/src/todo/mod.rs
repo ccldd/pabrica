@@ -1,1 +1,1335 @@
 //! The Todo page: list, editor, reminders. Owned by stream S12. See `docs/specs/todo.md`.
+
+mod logic;
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use chrono::Utc;
+use gpui::{
+    App, AppContext, ClickEvent, ClipboardEntry, Context, Entity, EventEmitter, ExternalPaths,
+    FocusHandle, Focusable, Global, InteractiveElement, IntoElement, KeyBinding, MouseButton,
+    ParentElement, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Styled,
+    Subscription, Task, Window, div, prelude::*, px,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::checkbox::Checkbox;
+use gpui_component::input::{Input, InputEvent, InputState, Paste, Textarea, TextareaState};
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
+use pabrica_core::{
+    Command, EngineHandle, EntityRef, NewTodo, Reply, TodoId, TodoPatch, TodoSection, TodoView,
+    Topic, Topics, parse_quick_add, todo_section,
+};
+
+pub use logic::{badge_count, parse_link, parse_reminder};
+
+use crate::history::{OpenEntity, local_tz};
+use crate::markdown::{MarkdownPane, MermaidRenderer, default_renderer};
+
+gpui::actions!(
+    todo,
+    [
+        SelectPrev,
+        SelectNext,
+        AddTodo,
+        Edit,
+        ToggleDone,
+        SetDue,
+        AddReminder,
+        Snooze,
+        AddLink,
+        OpenLink,
+        Delete,
+        Undo,
+        Filter,
+        Promote,
+        MoveUp,
+        MoveDown,
+        ToggleDoneSection,
+        Cancel,
+        CloseEditor,
+        Save,
+        ToggleView,
+    ]
+);
+
+const LIST: &str = "TodoList";
+const PROMPT: &str = "TodoPrompt";
+const EDITOR: &str = "TodoEditor";
+
+struct Bound;
+impl Global for Bound {}
+
+fn bind(cx: &mut App) {
+    if cx.has_global::<Bound>() {
+        return;
+    }
+    cx.set_global(Bound);
+    let l = Some(LIST);
+    cx.bind_keys([
+        KeyBinding::new("up", SelectPrev, l),
+        KeyBinding::new("k", SelectPrev, l),
+        KeyBinding::new("down", SelectNext, l),
+        KeyBinding::new("j", SelectNext, l),
+        KeyBinding::new("n", AddTodo, l),
+        KeyBinding::new("e", Edit, l),
+        KeyBinding::new("enter", Edit, l),
+        KeyBinding::new("x", ToggleDone, l),
+        KeyBinding::new("space", ToggleDone, l),
+        KeyBinding::new("d", SetDue, l),
+        KeyBinding::new("r", AddReminder, l),
+        KeyBinding::new("s", Snooze, l),
+        KeyBinding::new("l", AddLink, l),
+        KeyBinding::new("o", OpenLink, l),
+        KeyBinding::new("delete", Delete, l),
+        KeyBinding::new("ctrl-z", Undo, l),
+        KeyBinding::new("u", Undo, l),
+        KeyBinding::new("/", Filter, l),
+        KeyBinding::new("p", Promote, l),
+        KeyBinding::new("alt-up", MoveUp, l),
+        KeyBinding::new("alt-down", MoveDown, l),
+        KeyBinding::new("shift-d", ToggleDoneSection, l),
+        KeyBinding::new("escape", CloseEditor, l),
+        KeyBinding::new("escape", Cancel, Some(PROMPT)),
+        KeyBinding::new("escape", CloseEditor, Some(EDITOR)),
+        KeyBinding::new("ctrl-s", Save, Some(EDITOR)),
+        KeyBinding::new("ctrl-e", ToggleView, Some(EDITOR)),
+    ]);
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum PromptKind {
+    New,
+    Due(TodoId),
+    Reminder(TodoId),
+    Link(TodoId),
+    Filter,
+}
+
+struct Prompt {
+    kind: PromptKind,
+    input: Entity<InputState>,
+    /// Quick add: the user removed the parsed date chip, so the text stays as typed.
+    drop_date: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ViewMode {
+    Both,
+    Source,
+    Preview,
+}
+
+struct Editor {
+    id: TodoId,
+    title: Entity<InputState>,
+    body: Entity<TextareaState>,
+    preview: SharedString,
+    mode: ViewMode,
+    dirty: bool,
+    _subs: Vec<Subscription>,
+}
+
+pub struct TodoPage {
+    engine: EngineHandle,
+    todos: Vec<TodoView>,
+    sel: Option<TodoId>,
+    done_open: bool,
+    filter: String,
+    prompt: Option<Prompt>,
+    editor: Option<Editor>,
+    /// The last deleted todo, so `u` or Ctrl+Z can bring it back.
+    undo: Option<TodoView>,
+    status: Option<String>,
+    error: Option<String>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    refocus: bool,
+    mermaid: Arc<dyn MermaidRenderer>,
+    _watch: Task<()>,
+    _tick: Task<()>,
+}
+
+impl EventEmitter<OpenEntity> for TodoPage {}
+
+impl Focusable for TodoPage {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl TodoPage {
+    pub fn new(engine: EngineHandle, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+        bind(cx);
+        let events = engine.subscribe(Topics::of(&[Topic::Todo]));
+        let watch = cx.spawn(async move |this, cx| {
+            while events.recv_async().await.is_ok() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                while events.try_recv().is_ok() {}
+                if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
+                    break;
+                }
+            }
+        });
+        // Sections move with the clock: today's todo turns overdue without any event.
+        let tick = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_secs(30))
+                    .await;
+                if this.update(cx, |_, cx| cx.notify()).is_err() {
+                    break;
+                }
+            }
+        });
+        let mut page = Self {
+            engine,
+            todos: Vec::new(),
+            sel: None,
+            done_open: false,
+            filter: String::new(),
+            prompt: None,
+            editor: None,
+            undo: None,
+            status: None,
+            error: None,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            refocus: true,
+            mermaid: default_renderer(),
+            _watch: watch,
+            _tick: tick,
+        };
+        page.refresh(cx);
+        page
+    }
+
+    /// Swaps the diagram renderer, e.g. once a pure-Rust mermaid crate is in.
+    pub fn set_mermaid(&mut self, renderer: Arc<dyn MermaidRenderer>, cx: &mut Context<Self>) {
+        self.mermaid = renderer;
+        cx.notify();
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let filter = pabrica_core::TodoFilter {
+                include_done: true,
+                ..Default::default()
+            };
+            let result = engine.call(Command::TodoList { filter }).await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Reply::Todos(list)) => {
+                        this.todos = list;
+                        this.normalize_sel();
+                        this.error = None;
+                    }
+                    Ok(other) => this.error = Some(format!("Unexpected reply: {other:?}")),
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Sends commands in order; the engine's events trigger the refetch.
+    fn send(&mut self, cmds: Vec<Command>, done: impl Into<String>, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        let done = done.into();
+        cx.spawn(async move |this, cx| {
+            let mut failed = None;
+            for cmd in cmds {
+                if let Err(e) = engine.call(cmd).await {
+                    failed = Some(e.to_string());
+                    break;
+                }
+            }
+            let _ = this.update(cx, |this, cx| {
+                match failed {
+                    Some(e) => this.error = Some(e),
+                    None => {
+                        this.error = None;
+                        this.status = Some(done);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn order(&self) -> Vec<TodoId> {
+        let groups = logic::group(&self.todos, &self.filter, Utc::now(), local_tz());
+        logic::nav_order(&groups, self.done_open)
+    }
+
+    fn normalize_sel(&mut self) {
+        let order = self.order();
+        if !self.sel.as_ref().is_some_and(|s| order.contains(s)) {
+            self.sel = order.first().cloned();
+        }
+    }
+
+    fn view(&self, id: &TodoId) -> Option<&TodoView> {
+        self.todos.iter().find(|t| &t.todo.id == id)
+    }
+
+    fn selected(&self) -> Option<&TodoView> {
+        self.view(self.sel.as_ref()?)
+    }
+
+    fn step(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let order = self.order();
+        self.sel = logic::step(&order, self.sel.as_ref(), delta);
+        if let Some(i) = self.sel.as_ref().and_then(|s| self.child_index(s)) {
+            self.scroll.scroll_to_item(i);
+        }
+        cx.notify();
+    }
+
+    /// Index of a todo's line among the list's children, counting section headers.
+    fn child_index(&self, id: &TodoId) -> Option<usize> {
+        let groups = logic::group(&self.todos, &self.filter, Utc::now(), local_tz());
+        let mut i = 0;
+        for g in &groups {
+            i += 1;
+            if g.section == TodoSection::Done && !self.done_open {
+                continue;
+            }
+            for t in &g.items {
+                if &t.todo.id == id {
+                    return Some(i);
+                }
+                i += 1;
+            }
+        }
+        None
+    }
+
+    // ---- actions ----
+
+    fn toggle_done(&mut self, id: Option<TodoId>, cx: &mut Context<Self>) {
+        let Some(t) = id
+            .or_else(|| self.sel.clone())
+            .and_then(|i| self.view(&i).cloned())
+        else {
+            return;
+        };
+        let done = !t.todo.is_done();
+        // Keep the cursor near: move it to the next line before the todo jumps section.
+        if self.sel.as_ref() == Some(&t.todo.id) {
+            let order = self.order();
+            self.sel = logic::step(&order, self.sel.as_ref(), 1)
+                .filter(|n| n != &t.todo.id)
+                .or_else(|| logic::step(&order, self.sel.as_ref(), -1));
+        }
+        let msg = if done { "Done" } else { "Reopened" };
+        self.send(
+            vec![Command::TodoDone {
+                id: t.todo.id.clone(),
+                done,
+            }],
+            format!("{msg}: {}", t.todo.title),
+            cx,
+        );
+    }
+
+    fn delete(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.selected().cloned() else {
+            return;
+        };
+        if self.editor.as_ref().is_some_and(|e| e.id == t.todo.id) {
+            self.editor = None;
+        }
+        self.step(1, cx);
+        self.undo = Some(t.clone());
+        self.send(
+            vec![Command::TodoDelete { id: t.todo.id }],
+            format!("Deleted \"{}\". Press u to undo.", t.todo.title),
+            cx,
+        );
+    }
+
+    fn undo_delete(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.undo.take() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let new = NewTodo {
+                title: t.todo.title.clone(),
+                body_md: t.todo.body_md.clone(),
+                due_at: t.todo.due_at,
+                links: t.todo.links.clone(),
+                reminders: t.reminders.iter().map(|r| r.when.clone()).collect(),
+            };
+            let mut result = engine.call(Command::TodoCreate(new)).await;
+            if let (Ok(Reply::Created { id }), true) = (&result, t.todo.is_done()) {
+                let id = TodoId::from(id.as_str());
+                result = engine.call(Command::TodoDone { id, done: true }).await;
+            }
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(_) => this.status = Some(format!("Restored \"{}\"", t.todo.title)),
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn snooze(&mut self, cx: &mut Context<Self>) {
+        let Some(t) = self.selected() else {
+            return;
+        };
+        let until = logic::snooze_target(Utc::now(), local_tz());
+        let patch = TodoPatch {
+            due_at: Some(Some(until)),
+            ..Default::default()
+        };
+        let label = format!(
+            "Snoozed to {}",
+            logic::due_label(until, Utc::now(), local_tz())
+        );
+        self.send(
+            vec![Command::TodoUpdate {
+                id: t.todo.id.clone(),
+                patch,
+            }],
+            label,
+            cx,
+        );
+    }
+
+    fn promote(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.sel.clone() else {
+            return;
+        };
+        let engine = self.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let result = engine.call(Command::TodoPromote { id }).await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Reply::RowCreated { id }) => {
+                        this.status = Some("Promoted to a personal row".into());
+                        cx.emit(OpenEntity(EntityRef::Row(id)));
+                    }
+                    Ok(other) => this.error = Some(format!("Unexpected reply: {other:?}")),
+                    Err(e) => this.error = Some(e.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn reorder(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.sel.clone() else {
+            return;
+        };
+        let groups = logic::group(&self.todos, &self.filter, Utc::now(), local_tz());
+        let Some(moves) = groups
+            .iter()
+            .find_map(|g| logic::reorder(&g.items, &id, up))
+        else {
+            return;
+        };
+        let cmds = moves
+            .into_iter()
+            .map(|(id, order)| Command::TodoUpdate {
+                id,
+                patch: TodoPatch {
+                    order: Some(order),
+                    ..Default::default()
+                },
+            })
+            .collect();
+        self.send(cmds, "Moved", cx);
+    }
+
+    /// Opens a link chip: URLs in the browser, todos here, the rest through the shell.
+    fn open_link(&mut self, target: EntityRef, window: &mut Window, cx: &mut Context<Self>) {
+        match target {
+            EntityRef::Url(u) => cx.open_url(&u),
+            EntityRef::Todo(id) => self.open_todo(id, window, cx),
+            other => cx.emit(OpenEntity(other)),
+        }
+    }
+
+    fn remove_link(&mut self, id: TodoId, link: EntityRef, cx: &mut Context<Self>) {
+        let Some(t) = self.view(&id) else {
+            return;
+        };
+        let links = t
+            .todo
+            .links
+            .iter()
+            .filter(|l| **l != link)
+            .cloned()
+            .collect();
+        self.send(
+            vec![Command::TodoUpdate {
+                id,
+                patch: TodoPatch {
+                    links: Some(links),
+                    ..Default::default()
+                },
+            }],
+            "Link removed",
+            cx,
+        );
+    }
+
+    // ---- prompt bar ----
+
+    fn open_prompt(&mut self, kind: PromptKind, window: &mut Window, cx: &mut Context<Self>) {
+        if kind != PromptKind::New && kind != PromptKind::Filter && self.sel.is_none() {
+            return;
+        }
+        let placeholder = match &kind {
+            PromptKind::New => "New todo, e.g. \"Send KPIs fri 3pm\"",
+            PromptKind::Due(_) => "Due: today, tomorrow 3pm, fri, in 2 days, 2027-01-05, or none",
+            PromptKind::Reminder(_) => "Remind: 1h before, 30m before, fri 9am, in 2 hours",
+            PromptKind::Link(_) => {
+                "Link: paste a PR or work item URL, a row_/task_/todo_ id, or any URL"
+            }
+            PromptKind::Filter => "Filter todos",
+        };
+        let initial = (kind == PromptKind::Filter).then(|| self.filter.clone());
+        let input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(placeholder);
+            if let Some(v) = initial {
+                s.set_value(v, window, cx);
+            }
+            s
+        });
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |this, input, ev: &InputEvent, window, cx| match ev {
+                InputEvent::PressEnter { .. } => this.submit_prompt(window, cx),
+                InputEvent::Change => {
+                    if this
+                        .prompt
+                        .as_ref()
+                        .is_some_and(|p| p.kind == PromptKind::Filter)
+                    {
+                        this.filter = input.read(cx).value().to_string();
+                        this.normalize_sel();
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            },
+        );
+        input.update(cx, |s, cx| s.focus(window, cx));
+        // The subscription lives as long as the prompt: dropping the input ends it.
+        sub.detach();
+        self.prompt = Some(Prompt {
+            kind,
+            input,
+            drop_date: false,
+        });
+        cx.notify();
+    }
+
+    fn close_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prompt = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn submit_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((kind, input, drop_date)) = self
+            .prompt
+            .as_ref()
+            .map(|p| (p.kind.clone(), p.input.clone(), p.drop_date))
+        else {
+            return;
+        };
+        let text = input.read(cx).value().to_string();
+        let (now, tz) = (Utc::now(), local_tz());
+        let cmd = match &kind {
+            PromptKind::Filter => {
+                return self.close_prompt(window, cx);
+            }
+            PromptKind::New => {
+                if text.trim().is_empty() {
+                    return self.close_prompt(window, cx);
+                }
+                let (title, due) = if drop_date {
+                    (text.trim().to_string(), None)
+                } else {
+                    parse_quick_add(&text, now, tz)
+                };
+                let cmd = Command::TodoCreate(NewTodo {
+                    title,
+                    body_md: String::new(),
+                    due_at: due,
+                    links: Vec::new(),
+                    reminders: Vec::new(),
+                });
+                // Stay in the bar for the next one, as quick add usually comes in bursts.
+                input.update(cx, |s, cx| s.set_value("", window, cx));
+                if let Some(p) = &mut self.prompt {
+                    p.drop_date = false;
+                }
+                return self.send(vec![cmd], "Added", cx);
+            }
+            PromptKind::Due(id) => {
+                let t = text.trim().to_lowercase();
+                let due = if t.is_empty() || t == "none" || t == "clear" {
+                    None
+                } else {
+                    match parse_quick_add(&text, now, tz).1 {
+                        Some(d) => Some(d),
+                        None => {
+                            self.error = Some(format!("Could not read a date from \"{text}\""));
+                            return cx.notify();
+                        }
+                    }
+                };
+                Command::TodoUpdate {
+                    id: id.clone(),
+                    patch: TodoPatch {
+                        due_at: Some(due),
+                        ..Default::default()
+                    },
+                }
+            }
+            PromptKind::Reminder(id) => match parse_reminder(&text, now, tz) {
+                Some(when) => Command::ReminderSet {
+                    todo: id.clone(),
+                    when,
+                },
+                None => {
+                    self.error = Some(format!("Could not read a reminder from \"{text}\""));
+                    return cx.notify();
+                }
+            },
+            PromptKind::Link(id) => {
+                let (Some(link), Some(t)) = (parse_link(&text), self.view(id)) else {
+                    self.error = Some(format!("\"{text}\" is not a link pabrica knows"));
+                    return cx.notify();
+                };
+                let mut links = t.todo.links.clone();
+                if !links.contains(&link) {
+                    links.push(link);
+                }
+                Command::TodoUpdate {
+                    id: id.clone(),
+                    patch: TodoPatch {
+                        links: Some(links),
+                        ..Default::default()
+                    },
+                }
+            }
+        };
+        self.send(vec![cmd], "Saved", cx);
+        self.close_prompt(window, cx);
+    }
+
+    // ---- editor ----
+
+    /// Opens a todo in the editor and records the visit. The shell calls this for `Route::Entity(Todo)`.
+    pub fn open_todo(&mut self, id: TodoId, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_editor(cx);
+        let Some(t) = self.view(&id).cloned() else {
+            self.error = Some(format!("Todo {id} is gone"));
+            return cx.notify();
+        };
+        self.sel = Some(id.clone());
+        let title = cx.new(|cx| {
+            let mut s = InputState::new(window, cx);
+            s.set_value(t.todo.title.clone(), window, cx);
+            s
+        });
+        let body = cx.new(|cx| {
+            let mut s = TextareaState::new(window, cx).placeholder(
+                "Markdown. Paste or drop an image; ```mermaid blocks draw as diagrams.",
+            );
+            s.set_value(t.todo.body_md.clone(), window, cx);
+            s
+        });
+        let subs = vec![
+            cx.subscribe_in(&title, window, |this, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(e) = &mut this.editor
+                {
+                    e.dirty = true;
+                }
+                cx.notify();
+            }),
+            cx.subscribe_in(&body, window, |this, body, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change)
+                    && let Some(e) = &mut this.editor
+                {
+                    e.preview = body.read(cx).value();
+                    e.dirty = true;
+                    cx.notify();
+                }
+            }),
+        ];
+        body.update(cx, |s, cx| s.focus(window, cx));
+        self.editor = Some(Editor {
+            id: id.clone(),
+            title,
+            body,
+            preview: t.todo.body_md.clone().into(),
+            mode: ViewMode::Both,
+            dirty: false,
+            _subs: subs,
+        });
+        self.send(
+            vec![Command::HistoryRecord {
+                target: EntityRef::Todo(id),
+            }],
+            "",
+            cx,
+        );
+        cx.notify();
+    }
+
+    fn save_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(e) = &mut self.editor else {
+            return;
+        };
+        if !e.dirty {
+            return;
+        }
+        e.dirty = false;
+        let title = e.title.read(cx).value().trim().to_string();
+        let patch = TodoPatch {
+            title: (!title.is_empty()).then_some(title),
+            body_md: Some(e.body.read(cx).value().to_string()),
+            ..Default::default()
+        };
+        let id = e.id.clone();
+        self.send(vec![Command::TodoUpdate { id, patch }], "Saved", cx);
+    }
+
+    fn close_editor(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.save_editor(cx);
+        self.editor = None;
+        window.focus(&self.focus, cx);
+        cx.notify();
+    }
+
+    fn toggle_view(&mut self, cx: &mut Context<Self>) {
+        if let Some(e) = &mut self.editor {
+            e.mode = match e.mode {
+                ViewMode::Both => ViewMode::Source,
+                ViewMode::Source => ViewMode::Preview,
+                ViewMode::Preview => ViewMode::Both,
+            };
+            cx.notify();
+        }
+    }
+
+    /// Pasting an image stores it as an attachment; text paste goes on to the editor.
+    fn paste_image(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        let Some(image) = item.entries().iter().find_map(|e| match e {
+            ClipboardEntry::Image(i) => Some(i.clone()),
+            _ => None,
+        }) else {
+            return false;
+        };
+        let name = format!(
+            "pasted-{}.{}",
+            Utc::now().format("%Y%m%d-%H%M%S"),
+            image_ext(image.format())
+        );
+        self.add_attachment(name, image.bytes().to_vec(), window, cx);
+        true
+    }
+
+    fn drop_files(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        for p in paths.paths() {
+            let name = p
+                .file_name()
+                .map_or_else(|| "file".into(), |n| n.to_string_lossy().into_owned());
+            match std::fs::read(p) {
+                Ok(bytes) => self.add_attachment(name, bytes, window, cx),
+                Err(e) => self.error = Some(format!("Could not read {}: {e}", p.display())),
+            }
+        }
+        cx.notify();
+    }
+
+    fn add_attachment(
+        &mut self,
+        name: String,
+        bytes: Vec<u8>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(todo) = self.editor.as_ref().map(|e| e.id.clone()) else {
+            return;
+        };
+        let engine = self.engine.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = engine
+                .call(Command::AttachmentAdd {
+                    todo,
+                    name: name.clone(),
+                    bytes,
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                match result {
+                    Ok(Reply::Attachment { url }) => {
+                        if let Some(e) = &mut this.editor {
+                            let md = format!("![{name}]({url})");
+                            e.body.update(cx, |s, cx| s.insert(md, window, cx));
+                            e.preview = e.body.read(cx).value();
+                            e.dirty = true;
+                        }
+                    }
+                    Ok(other) => this.error = Some(format!("Unexpected reply: {other:?}")),
+                    Err(e) => this.error = Some(format!("Could not attach {name}: {e}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+fn image_ext(f: gpui::ImageFormat) -> &'static str {
+    use gpui::ImageFormat::*;
+    match f {
+        Png => "png",
+        Jpeg => "jpg",
+        Webp => "webp",
+        Gif => "gif",
+        Svg => "svg",
+        Bmp => "bmp",
+        Tiff => "tiff",
+        Ico => "ico",
+        Pnm => "pnm",
+    }
+}
+
+// ---- rendering ----
+
+fn chip(id: SharedString, text: String, cx: &App) -> gpui::Stateful<gpui::Div> {
+    let theme = cx.theme();
+    div()
+        .id(id)
+        .px_1p5()
+        .rounded_sm()
+        .border_1()
+        .border_color(theme.border)
+        .text_xs()
+        .text_color(theme.link)
+        .cursor_pointer()
+        .hover(|d| d.bg(theme.secondary))
+        .child(text)
+}
+
+impl TodoPage {
+    fn render_prompt(&self, cx: &Context<Self>) -> Option<impl IntoElement> {
+        let p = self.prompt.as_ref()?;
+        let theme = cx.theme();
+        let label = match &p.kind {
+            PromptKind::New => "New",
+            PromptKind::Due(_) => "Due",
+            PromptKind::Reminder(_) => "Remind",
+            PromptKind::Link(_) => "Link",
+            PromptKind::Filter => "Filter",
+        };
+        let text = p.input.read(cx).value();
+        let mut preview = h_flex().gap_1();
+        if p.kind == PromptKind::New && !p.drop_date {
+            let (_, due) = parse_quick_add(&text, Utc::now(), local_tz());
+            if let Some(d) = due {
+                preview = preview.child(
+                    chip(
+                        "todo-parsed-date".into(),
+                        format!("Due {} ×", logic::due_label(d, Utc::now(), local_tz())),
+                        cx,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(p) = &mut this.prompt {
+                            p.drop_date = true;
+                        }
+                        cx.notify();
+                    })),
+                );
+            }
+        }
+        Some(
+            h_flex()
+                .key_context(PROMPT)
+                .on_action(
+                    cx.listener(|this, _: &Cancel, window, cx| this.close_prompt(window, cx)),
+                )
+                .px_3()
+                .py_2()
+                .gap_2()
+                .border_b_1()
+                .border_color(theme.border)
+                .child(
+                    div()
+                        .w(px(52.0))
+                        .text_sm()
+                        .text_color(theme.muted_foreground)
+                        .child(label),
+                )
+                .child(div().flex_1().child(Input::new(&p.input).small()))
+                .child(preview)
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child("Enter save · Esc close"),
+                ),
+        )
+    }
+
+    fn render_line(&self, t: &TodoView, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (now, tz) = (Utc::now(), local_tz());
+        let id = t.todo.id.clone();
+        let selected = self.sel.as_ref() == Some(&id);
+        let section = todo_section(&t.todo, now, tz);
+        let due = t.todo.due_at.map(|d| {
+            let color = if section == TodoSection::Overdue {
+                theme.danger
+            } else if logic::is_due_soon(&t.todo, now) {
+                theme.warning
+            } else {
+                theme.muted_foreground
+            };
+            div()
+                .text_xs()
+                .text_color(color)
+                .child(logic::due_label(d, now, tz))
+        });
+        let mut chips = h_flex().gap_1();
+        for (i, link) in t.todo.links.iter().enumerate() {
+            let target = link.clone();
+            chips = chips.child(
+                chip(
+                    format!("{}-link-{i}", id.as_str()).into(),
+                    logic::link_label(link),
+                    cx,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.open_link(target.clone(), window, cx)
+                })),
+            );
+        }
+        let (click_id, done_id) = (id.clone(), id.clone());
+        h_flex()
+            .id(SharedString::from(format!("todo-line-{}", id.as_str())))
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .when(selected, |d| d.bg(theme.accent))
+            .when(section == TodoSection::Overdue, |d| {
+                d.border_l_2().border_color(theme.danger)
+            })
+            .hover(|d| d.bg(theme.secondary))
+            .on_click(cx.listener(move |this, ev: &ClickEvent, window, cx| {
+                this.sel = Some(click_id.clone());
+                window.focus(&this.focus, cx);
+                if ev.click_count() >= 2 {
+                    this.open_todo(click_id.clone(), window, cx);
+                }
+                cx.notify();
+            }))
+            .child(
+                Checkbox::new(SharedString::from(format!("todo-check-{}", id.as_str())))
+                    .checked(t.todo.is_done())
+                    .on_click(cx.listener(move |this, _: &bool, _, cx| {
+                        this.toggle_done(Some(done_id.clone()), cx)
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(t.todo.is_done(), |d| {
+                        d.line_through().text_color(theme.muted_foreground)
+                    })
+                    .child(t.todo.title.clone()),
+            )
+            .child(chips)
+            .when(!t.reminders.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(format!("◷{}", t.reminders.len())),
+                )
+            })
+            .children(due)
+    }
+
+    fn render_list(&self, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let todos = self.todos.clone();
+        let groups = logic::group(&todos, &self.filter, Utc::now(), local_tz());
+        let mut list = v_flex()
+            .id("todo-list")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px_3()
+            .pb_3();
+        if groups.is_empty() {
+            list = list.child(div().pt_6().text_color(theme.muted_foreground).child(
+                if self.filter.is_empty() {
+                    "Nothing to do. Press n to add a todo."
+                } else {
+                    "Nothing matches the filter."
+                },
+            ));
+        }
+        for g in &groups {
+            let is_done = g.section == TodoSection::Done;
+            let open = !is_done || self.done_open;
+            let color = if g.section == TodoSection::Overdue {
+                theme.danger
+            } else {
+                theme.muted_foreground
+            };
+            list = list.child(
+                div()
+                    .id(SharedString::from(format!("todo-sec-{:?}", g.section)))
+                    .pt_3()
+                    .pb_1()
+                    .text_xs()
+                    .text_color(color)
+                    .when(is_done, |d| {
+                        d.cursor_pointer().on_click(cx.listener(|this, _, _, cx| {
+                            this.done_open = !this.done_open;
+                            this.normalize_sel();
+                            cx.notify();
+                        }))
+                    })
+                    .child(format!(
+                        "{}{} · {}",
+                        if is_done {
+                            if open { "▾ " } else { "▸ " }
+                        } else {
+                            ""
+                        },
+                        logic::section_label(g.section),
+                        g.items.len()
+                    )),
+            );
+            if open {
+                for t in &g.items {
+                    list = list.child(self.render_line(t, cx));
+                }
+            }
+        }
+        list
+    }
+
+    fn render_editor(&self, e: &Editor, cx: &Context<Self>) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let (now, tz) = (Utc::now(), local_tz());
+        let t = self.view(&e.id).cloned();
+        let mut meta = h_flex().gap_2().flex_wrap().text_xs();
+        if let Some(t) = &t {
+            meta = meta.child(div().text_color(theme.muted_foreground).child(
+                t.todo.due_at.map_or_else(
+                    || "No due date (d)".to_string(),
+                    |d| format!("Due {} (d)", logic::due_label(d, now, tz)),
+                ),
+            ));
+            for r in &t.reminders {
+                let rid = r.id.clone();
+                meta = meta.child(
+                    chip(
+                        format!("rem-{}", r.id.as_str()).into(),
+                        format!("◷ {} ×", logic::reminder_label(&t.todo, r, now, tz)),
+                        cx,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.send(
+                            vec![Command::ReminderDelete { id: rid.clone() }],
+                            "Reminder removed",
+                            cx,
+                        )
+                    })),
+                );
+            }
+            for (i, link) in t.todo.links.iter().enumerate() {
+                let (open, remove, tid) = (link.clone(), link.clone(), t.todo.id.clone());
+                meta = meta
+                    .child(
+                        chip(format!("ed-link-{i}").into(), logic::link_label(link), cx).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                this.open_link(open.clone(), window, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        chip(format!("ed-unlink-{i}").into(), "×".into(), cx).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.remove_link(tid.clone(), remove.clone(), cx)
+                            }),
+                        ),
+                    );
+            }
+        }
+        let source = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .capture_action(cx.listener(|this, _: &Paste, window, cx| {
+                if this.paste_image(window, cx) {
+                    cx.stop_propagation();
+                }
+            }))
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                this.drop_files(paths, window, cx)
+            }))
+            .child(Textarea::new(&e.body).h_full());
+        let preview = div()
+            .id("todo-preview")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .overflow_y_scroll()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            .child(if e.preview.trim().is_empty() {
+                div()
+                    .text_sm()
+                    .text_color(theme.muted_foreground)
+                    .child("Nothing written yet.")
+                    .into_any_element()
+            } else {
+                MarkdownPane::new(format!("todo-md-{}", e.id.as_str()), e.preview.clone())
+                    .owner(e.id.as_str())
+                    .mermaid(self.mermaid.clone())
+                    .into_any_element()
+            });
+        let body = match e.mode {
+            ViewMode::Both => h_flex().gap_2().child(source).child(preview),
+            ViewMode::Source => h_flex().child(source),
+            ViewMode::Preview => h_flex().child(preview),
+        };
+        let mode = match e.mode {
+            ViewMode::Both => "Source + preview",
+            ViewMode::Source => "Source",
+            ViewMode::Preview => "Preview",
+        };
+        v_flex()
+            .key_context(EDITOR)
+            .on_action(
+                cx.listener(|this, _: &CloseEditor, window, cx| this.close_editor(window, cx)),
+            )
+            .on_action(cx.listener(|this, _: &Save, _, cx| this.save_editor(cx)))
+            .on_action(cx.listener(|this, _: &ToggleView, _, cx| this.toggle_view(cx)))
+            .w(gpui::relative(0.6))
+            .h_full()
+            .p_3()
+            .gap_2()
+            .border_l_1()
+            .border_color(theme.border)
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(Input::new(&e.title)))
+                    .child(
+                        Button::new("todo-view-mode")
+                            .label(mode)
+                            .small()
+                            .ghost()
+                            .tooltip("Ctrl+E")
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_view(cx))),
+                    )
+                    .child(
+                        Button::new("todo-promote")
+                            .label("Promote to row")
+                            .small()
+                            .ghost()
+                            .tooltip("p")
+                            .on_click(cx.listener(|this, _, _, cx| this.promote(cx))),
+                    )
+                    .child(
+                        Button::new("todo-close")
+                            .label("Close")
+                            .small()
+                            .ghost()
+                            .tooltip("Esc saves and closes")
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.close_editor(window, cx)),
+                            ),
+                    ),
+            )
+            .child(meta)
+            .child(body.flex_1().min_h_0())
+    }
+}
+
+impl Render for TodoPage {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.refocus && self.prompt.is_none() && self.editor.is_none() {
+            self.refocus = false;
+            window.focus(&self.focus, cx);
+        }
+        let theme = cx.theme().clone();
+        let prompt = self.render_prompt(cx);
+        let list = self.render_list(cx);
+        let editor = self.editor.as_ref().map(|e| self.render_editor(e, cx));
+
+        let overdue = logic::badge_count(
+            &self
+                .todos
+                .iter()
+                .map(|t| t.todo.clone())
+                .collect::<Vec<_>>(),
+            Utc::now(),
+            local_tz(),
+        );
+        let mut footer = h_flex()
+            .px_3()
+            .py_1()
+            .gap_3()
+            .text_xs()
+            .border_t_1()
+            .border_color(theme.border);
+        if let Some(e) = &self.error {
+            footer = footer.child(div().text_color(theme.danger).child(e.clone()));
+        } else if let Some(s) = self.status.as_ref().filter(|s| !s.is_empty()) {
+            footer = footer.child(div().text_color(theme.muted_foreground).child(s.clone()));
+        }
+        footer = footer.child(div().flex_1()).child(
+            div().text_color(theme.muted_foreground).child(
+                "n new · e edit · x done · d due · r remind · s snooze · l link · p promote · Del delete · / filter",
+            ),
+        );
+
+        let header = h_flex()
+            .px_3()
+            .py_2()
+            .gap_3()
+            .border_b_1()
+            .border_color(theme.border)
+            .child(div().text_lg().child("Todo"))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(format!("{overdue} due today or overdue")),
+            )
+            .when(!self.filter.is_empty(), |d| {
+                d.child(
+                    div()
+                        .text_xs()
+                        .text_color(theme.link)
+                        .child(format!("Filter: {}", self.filter)),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                Button::new("todo-new")
+                    .label("New todo")
+                    .small()
+                    .tooltip("n")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.open_prompt(PromptKind::New, window, cx)
+                    })),
+            );
+
+        let list_pane = v_flex()
+            .id("todo-list-pane")
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .key_context(LIST)
+            .track_focus(&self.focus)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+            )
+            .on_action(cx.listener(|this, _: &SelectPrev, _, cx| this.step(-1, cx)))
+            .on_action(cx.listener(|this, _: &SelectNext, _, cx| this.step(1, cx)))
+            .on_action(cx.listener(|this, _: &AddTodo, window, cx| {
+                this.open_prompt(PromptKind::New, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Edit, window, cx| {
+                if let Some(id) = this.sel.clone() {
+                    this.open_todo(id, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &ToggleDone, _, cx| this.toggle_done(None, cx)))
+            .on_action(cx.listener(|this, _: &SetDue, window, cx| {
+                if let Some(id) = this.sel.clone() {
+                    this.open_prompt(PromptKind::Due(id), window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddReminder, window, cx| {
+                if let Some(id) = this.sel.clone() {
+                    this.open_prompt(PromptKind::Reminder(id), window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &AddLink, window, cx| {
+                if let Some(id) = this.sel.clone() {
+                    this.open_prompt(PromptKind::Link(id), window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &OpenLink, window, cx| {
+                if let Some(link) = this.selected().and_then(|t| t.todo.links.first().cloned()) {
+                    this.open_link(link, window, cx)
+                }
+            }))
+            .on_action(cx.listener(|this, _: &Snooze, _, cx| this.snooze(cx)))
+            .on_action(cx.listener(|this, _: &Delete, _, cx| this.delete(cx)))
+            .on_action(cx.listener(|this, _: &Undo, _, cx| this.undo_delete(cx)))
+            .on_action(cx.listener(|this, _: &Filter, window, cx| {
+                this.open_prompt(PromptKind::Filter, window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &Promote, _, cx| this.promote(cx)))
+            .on_action(cx.listener(|this, _: &MoveUp, _, cx| this.reorder(true, cx)))
+            .on_action(cx.listener(|this, _: &MoveDown, _, cx| this.reorder(false, cx)))
+            .on_action(cx.listener(|this, _: &ToggleDoneSection, _, cx| {
+                this.done_open = !this.done_open;
+                this.normalize_sel();
+                cx.notify();
+            }))
+            .on_action(cx.listener(|this, _: &CloseEditor, window, cx| {
+                if this.editor.is_some() {
+                    this.close_editor(window, cx)
+                } else if !this.filter.is_empty() {
+                    this.filter.clear();
+                    this.normalize_sel();
+                    cx.notify();
+                }
+            }))
+            .child(list);
+
+        v_flex()
+            .size_full()
+            .child(header)
+            .children(prompt)
+            .child(
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .child(list_pane)
+                    .children(editor),
+            )
+            .child(footer)
+    }
+}

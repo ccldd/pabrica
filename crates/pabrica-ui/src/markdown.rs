@@ -1,1 +1,425 @@
 //! The shared markdown pane with attachment and mermaid support. Owned by stream S12.
+//!
+//! [`MarkdownPane`] wraps gpui-component's markdown view. It resolves `attachment://` image
+//! URLs against the data folder and draws fenced `mermaid` blocks through a
+//! [`MermaidRenderer`]. When a diagram cannot be drawn, the block shows as code with an
+//! "Open rendered in browser" button (decision D23).
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use gpui::{
+    App, ElementId, Image, ImageFormat, ImageSource, InteractiveElement, IntoElement,
+    ParentElement, RenderOnce, SharedString, SharedUri, StatefulInteractiveElement, Styled, Window,
+    div, img,
+};
+use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::text::TextView;
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
+
+/// Turns mermaid source into SVG. Swap the implementation without touching the views.
+pub trait MermaidRenderer: Send + Sync {
+    fn render_svg(&self, source: &str, dark: bool) -> Result<String, MermaidError>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MermaidError {
+    /// No in-app renderer is installed.
+    Unavailable,
+    /// The renderer rejected the diagram.
+    Invalid(String),
+}
+
+impl fmt::Display for MermaidError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MermaidError::Unavailable => f.write_str("Diagrams are not drawn in the app yet"),
+            MermaidError::Invalid(e) => write!(f, "Could not draw this diagram: {e}"),
+        }
+    }
+}
+
+/// The fallback renderer: every diagram shows as code with the browser button.
+pub struct BrowserOnly;
+
+impl MermaidRenderer for BrowserOnly {
+    fn render_svg(&self, _: &str, _: bool) -> Result<String, MermaidError> {
+        Err(MermaidError::Unavailable)
+    }
+}
+
+/// The renderer the app uses.
+pub fn default_renderer() -> Arc<dyn MermaidRenderer> {
+    Arc::new(BrowserOnly)
+}
+
+/// A piece of markdown source: plain markdown, or the body of a fenced mermaid block.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Block {
+    Markdown(String),
+    Mermaid(String),
+}
+
+/// Splits out fenced `mermaid` blocks. Fences of other languages are left alone, even when
+/// they contain a mermaid fence as text.
+pub fn split_blocks(source: &str) -> Vec<Block> {
+    let mut out = Vec::new();
+    let mut md = String::new();
+    let mut mermaid: Option<(String, String)> = None;
+    // The fence that opened the current non-mermaid code block.
+    let mut other_fence: Option<String> = None;
+    for line in source.split_inclusive('\n') {
+        let trimmed = line.trim();
+        if let Some((fence, body)) = &mut mermaid {
+            if is_close(trimmed, fence) {
+                out.push(Block::Mermaid(std::mem::take(body)));
+                mermaid = None;
+            } else {
+                body.push_str(line);
+            }
+            continue;
+        }
+        if let Some(fence) = &other_fence {
+            if is_close(trimmed, fence) {
+                other_fence = None;
+            }
+            md.push_str(line);
+            continue;
+        }
+        if let Some((fence, info)) = open_fence(trimmed) {
+            if info.split_whitespace().next() == Some("mermaid") {
+                if !md.trim().is_empty() {
+                    out.push(Block::Markdown(std::mem::take(&mut md)));
+                }
+                md.clear();
+                mermaid = Some((fence, String::new()));
+                continue;
+            }
+            other_fence = Some(fence);
+        }
+        md.push_str(line);
+    }
+    // An unclosed mermaid fence runs to the end, as in CommonMark.
+    if let Some((_, body)) = mermaid {
+        out.push(Block::Mermaid(body));
+    }
+    if !md.trim().is_empty() {
+        out.push(Block::Markdown(md));
+    }
+    out
+}
+
+fn open_fence(line: &str) -> Option<(String, &str)> {
+    let ch = line.chars().next().filter(|c| *c == '`' || *c == '~')?;
+    let n = line.chars().take_while(|c| *c == ch).count();
+    (n >= 3).then(|| (line[..n].to_string(), line[n..].trim()))
+}
+
+fn is_close(line: &str, fence: &str) -> bool {
+    let Some(ch) = fence.chars().next() else {
+        return false;
+    };
+    let n = line.chars().take_while(|c| *c == ch).count();
+    n >= fence.len() && line[n..].trim().is_empty()
+}
+
+/// Where an `attachment://` URL points. `attachment://<todo>/<file>` is taken as is;
+/// a bare `attachment://<file>` is looked up under `owner`'s folder.
+pub fn attachment_path(url: &str, attachments_dir: &Path, owner: Option<&str>) -> Option<PathBuf> {
+    let rest = url.strip_prefix("attachment://")?;
+    if rest.is_empty() || rest.split(['/', '\\']).any(|p| p == "..") {
+        return None;
+    }
+    Some(match (rest.contains('/'), owner) {
+        (true, _) => attachments_dir.join(rest),
+        (false, Some(o)) => attachments_dir.join(o).join(rest),
+        (false, None) => attachments_dir.join(rest),
+    })
+}
+
+/// The data folder's `attachments` directory.
+pub fn attachments_dir() -> PathBuf {
+    pabrica_config::Paths::from_system()
+        .data_dir
+        .join("attachments")
+}
+
+/// Markdown with images, attachments and mermaid diagrams. Cheap to build every frame.
+#[derive(IntoElement)]
+pub struct MarkdownPane {
+    id: SharedString,
+    source: SharedString,
+    owner: Option<String>,
+    attachments: PathBuf,
+    mermaid: Arc<dyn MermaidRenderer>,
+}
+
+impl MarkdownPane {
+    pub fn new(id: impl Into<SharedString>, source: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            source: source.into(),
+            owner: None,
+            attachments: attachments_dir(),
+            mermaid: default_renderer(),
+        }
+    }
+
+    /// The todo (or other owner) whose attachment folder bare `attachment://` names live in.
+    pub fn owner(mut self, owner: impl Into<String>) -> Self {
+        self.owner = Some(owner.into());
+        self
+    }
+
+    pub fn attachments(mut self, dir: PathBuf) -> Self {
+        self.attachments = dir;
+        self
+    }
+
+    pub fn mermaid(mut self, renderer: Arc<dyn MermaidRenderer>) -> Self {
+        self.mermaid = renderer;
+        self
+    }
+}
+
+impl RenderOnce for MarkdownPane {
+    fn render(self, _: &mut Window, cx: &mut App) -> impl IntoElement {
+        let dark = cx.theme().is_dark();
+        let mut col = v_flex().w_full().gap_2();
+        for (i, block) in split_blocks(&self.source).into_iter().enumerate() {
+            let id = SharedString::from(format!("{}-{i}", self.id));
+            col = col.child(match block {
+                Block::Markdown(md) => {
+                    let dir = self.attachments.clone();
+                    let owner = self.owner.clone();
+                    TextView::markdown(ElementId::Name(id), md)
+                        .selectable(true)
+                        .image_source(move |uri: &SharedUri| {
+                            match attachment_path(uri.as_ref(), &dir, owner.as_deref()) {
+                                Some(p) => ImageSource::from(p),
+                                None => ImageSource::from(uri.to_string()),
+                            }
+                        })
+                        .into_any_element()
+                }
+                Block::Mermaid(src) => {
+                    diagram(id, src, self.mermaid.as_ref(), dark, cx).into_any_element()
+                }
+            });
+        }
+        col
+    }
+}
+
+thread_local! {
+    static DIAGRAMS: RefCell<HashMap<u64, Result<(Arc<Image>, String), MermaidError>>> =
+        RefCell::new(HashMap::new());
+}
+
+fn key(src: &str, dark: bool) -> u64 {
+    let mut h = DefaultHasher::new();
+    (src, dark).hash(&mut h);
+    h.finish()
+}
+
+/// Renders once per source and theme; the views redraw often.
+fn rendered(
+    src: &str,
+    dark: bool,
+    renderer: &dyn MermaidRenderer,
+) -> Result<(Arc<Image>, String), MermaidError> {
+    let k = key(src, dark);
+    DIAGRAMS.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache
+            .entry(k)
+            .or_insert_with(|| {
+                renderer.render_svg(src, dark).map(|svg| {
+                    (
+                        Arc::new(Image::from_bytes(
+                            ImageFormat::Svg,
+                            svg.clone().into_bytes(),
+                        )),
+                        svg,
+                    )
+                })
+            })
+            .clone()
+    })
+}
+
+fn diagram(
+    id: SharedString,
+    src: String,
+    renderer: &dyn MermaidRenderer,
+    dark: bool,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    match rendered(&src, dark, renderer) {
+        Ok((image, svg)) => div()
+            .id(id)
+            .cursor_pointer()
+            .p_2()
+            .rounded_md()
+            .border_1()
+            .border_color(theme.border)
+            // A click opens the SVG in the browser, which gives zoom and pan for free.
+            .on_click(move |_, _, cx| open_temp(cx, &svg, "svg"))
+            .child(img(image).max_w_full())
+            .into_any_element(),
+        Err(e) => {
+            let page = mermaid_page(&src);
+            v_flex()
+                .w_full()
+                .gap_1()
+                .p_2()
+                .rounded_md()
+                .bg(theme.muted)
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .text_xs()
+                        .text_color(theme.muted_foreground)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .child(format!("mermaid · {e}")),
+                        )
+                        .child(
+                            Button::new(id)
+                                .flex_none()
+                                .label("Open rendered in browser")
+                                .xsmall()
+                                .ghost()
+                                .on_click(move |_, _, cx| open_temp(cx, &page, "html")),
+                        ),
+                )
+                .child(
+                    div()
+                        .font_family("monospace")
+                        .text_sm()
+                        .whitespace_normal()
+                        .child(src),
+                )
+                .into_any_element()
+        }
+    }
+}
+
+/// A standalone page that draws the diagram with mermaid.js.
+pub fn mermaid_page(src: &str) -> String {
+    let escaped = src
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+    format!(
+        "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>Diagram</title></head>\
+         <body style=\"font-family:sans-serif\"><pre class=\"mermaid\">{escaped}</pre>\
+         <script type=\"module\">import mermaid from \
+         'https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs';\
+         mermaid.initialize({{startOnLoad:true}});</script></body></html>"
+    )
+}
+
+/// Writes `content` to a temp file and opens it with the system handler.
+fn open_temp(cx: &mut App, content: &str, ext: &str) {
+    let dir = std::env::temp_dir().join("pabrica-diagrams");
+    let path = dir.join(format!("{:x}.{ext}", key(content, false)));
+    if std::fs::create_dir_all(&dir).is_ok() && std::fs::write(&path, content).is_ok() {
+        cx.open_url(&file_url(&path));
+    }
+}
+
+fn file_url(path: &Path) -> String {
+    let p = path.to_string_lossy().replace('\\', "/");
+    if p.starts_with('/') {
+        format!("file://{p}")
+    } else {
+        format!("file:///{p}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_mermaid_out_of_markdown() {
+        let src = "# Plan\n\n```mermaid\nflowchart LR\n  A-->B\n```\nafter\n";
+        assert_eq!(
+            split_blocks(src),
+            [
+                Block::Markdown("# Plan\n\n".into()),
+                Block::Mermaid("flowchart LR\n  A-->B\n".into()),
+                Block::Markdown("after\n".into()),
+            ]
+        );
+    }
+
+    #[test]
+    fn leaves_other_fences_alone() {
+        let src = "````md\n```mermaid\nx\n```\n````\n";
+        assert_eq!(split_blocks(src), [Block::Markdown(src.into())]);
+        let plain = "text\n```rust\nfn main() {}\n```\n";
+        assert_eq!(split_blocks(plain), [Block::Markdown(plain.into())]);
+    }
+
+    #[test]
+    fn unclosed_mermaid_runs_to_the_end() {
+        assert_eq!(
+            split_blocks("~~~ mermaid\ngraph TD"),
+            [Block::Mermaid("graph TD".into())]
+        );
+    }
+
+    #[test]
+    fn empty_source_has_no_blocks() {
+        assert!(split_blocks("").is_empty());
+    }
+
+    #[test]
+    fn attachment_paths() {
+        let dir = Path::new("/data/attachments");
+        assert_eq!(
+            attachment_path("attachment://a.png", dir, Some("todo_1")),
+            Some(dir.join("todo_1").join("a.png"))
+        );
+        assert_eq!(
+            attachment_path("attachment://todo_2/b.png", dir, Some("todo_1")),
+            Some(dir.join("todo_2/b.png"))
+        );
+        assert_eq!(attachment_path("attachment://../x", dir, None), None);
+        assert_eq!(attachment_path("https://x/y.png", dir, None), None);
+    }
+
+    #[test]
+    fn mermaid_page_escapes_html() {
+        let page = mermaid_page("A-->B<script>");
+        assert!(page.contains("A--&gt;B&lt;script&gt;"));
+    }
+
+    #[test]
+    fn browser_only_falls_back() {
+        assert_eq!(
+            BrowserOnly.render_svg("graph TD", false),
+            Err(MermaidError::Unavailable)
+        );
+    }
+
+    #[test]
+    fn file_urls() {
+        assert_eq!(file_url(Path::new("C:\\t\\a.svg")), "file:///C:/t/a.svg");
+        assert_eq!(file_url(Path::new("/tmp/a.svg")), "file:///tmp/a.svg");
+    }
+}

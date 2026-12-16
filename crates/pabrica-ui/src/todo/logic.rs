@@ -1,0 +1,524 @@
+//! Pure rules behind the Todo page: grouping, filtering, labels and input parsing.
+
+use chrono::{Datelike, Duration, FixedOffset, NaiveTime, TimeZone, Utc};
+use pabrica_core::{
+    EntityRef, PrRef, Reminder, ReminderWhen, RowId, TaskId, Timestamp, Todo, TodoId, TodoSection,
+    TodoView, parse_quick_add, reminder_due_at, todo_section,
+};
+
+/// "Due soon" is a todo due within this many minutes.
+pub const DUE_SOON_MINS: i64 = 120;
+
+pub const SECTIONS: [TodoSection; 5] = [
+    TodoSection::Overdue,
+    TodoSection::Today,
+    TodoSection::Upcoming,
+    TodoSection::NoDate,
+    TodoSection::Done,
+];
+
+pub fn section_label(s: TodoSection) -> &'static str {
+    match s {
+        TodoSection::Overdue => "Overdue",
+        TodoSection::Today => "Today",
+        TodoSection::Upcoming => "Upcoming",
+        TodoSection::NoDate => "No date",
+        TodoSection::Done => "Done",
+    }
+}
+
+/// One list section and its todos, in display order.
+#[derive(Debug)]
+pub struct Group<'a> {
+    pub section: TodoSection,
+    pub items: Vec<&'a TodoView>,
+}
+
+/// True when the filter text is in the title, body or a link.
+pub fn matches(t: &TodoView, text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    text.is_empty()
+        || t.todo.title.to_lowercase().contains(&text)
+        || t.todo.body_md.to_lowercase().contains(&text)
+        || t.todo
+            .links
+            .iter()
+            .any(|l| l.key().to_lowercase().contains(&text))
+}
+
+/// Filters and groups todos into the page's sections. Empty sections are left out.
+pub fn group<'a>(
+    todos: &'a [TodoView],
+    text: &str,
+    now: Timestamp,
+    tz: FixedOffset,
+) -> Vec<Group<'a>> {
+    SECTIONS
+        .iter()
+        .filter_map(|&section| {
+            let mut items: Vec<&TodoView> = todos
+                .iter()
+                .filter(|t| todo_section(&t.todo, now, tz) == section && matches(t, text))
+                .collect();
+            match section {
+                TodoSection::Done => items.sort_by_key(|t| std::cmp::Reverse(t.todo.done_at)),
+                TodoSection::NoDate => items.sort_by_key(|t| (t.todo.order, t.todo.created_at)),
+                _ => items.sort_by_key(|t| (t.todo.due_at, t.todo.order)),
+            }
+            (!items.is_empty()).then_some(Group { section, items })
+        })
+        .collect()
+}
+
+/// The todos the keyboard walks through, top to bottom. Done only counts when expanded.
+pub fn nav_order(groups: &[Group<'_>], done_open: bool) -> Vec<TodoId> {
+    groups
+        .iter()
+        .filter(|g| done_open || g.section != TodoSection::Done)
+        .flat_map(|g| g.items.iter().map(|t| t.todo.id.clone()))
+        .collect()
+}
+
+/// The id `delta` steps from `current`, clamped to the ends. No selection picks the first.
+pub fn step(order: &[TodoId], current: Option<&TodoId>, delta: isize) -> Option<TodoId> {
+    let pos = current.and_then(|c| order.iter().position(|id| id == c));
+    let next = match pos {
+        None => 0,
+        Some(p) => (p as isize + delta).clamp(0, order.len() as isize - 1) as usize,
+    };
+    order.get(next).cloned()
+}
+
+/// Overdue plus due today, for the sidebar badge.
+pub fn badge_count(todos: &[Todo], now: Timestamp, tz: FixedOffset) -> usize {
+    todos
+        .iter()
+        .filter(|t| {
+            matches!(
+                todo_section(t, now, tz),
+                TodoSection::Overdue | TodoSection::Today
+            )
+        })
+        .count()
+}
+
+pub fn is_due_soon(t: &Todo, now: Timestamp) -> bool {
+    !t.is_done()
+        && t.due_at
+            .is_some_and(|d| d >= now && d - now <= Duration::minutes(DUE_SOON_MINS))
+}
+
+/// A short due label: "15:00", "Tomorrow 09:00", "Fri 15:00", "18 Jan", "3 Feb 2028".
+pub fn due_label(due: Timestamp, now: Timestamp, tz: FixedOffset) -> String {
+    let d = due.with_timezone(&tz);
+    let today = now.with_timezone(&tz).date_naive();
+    let days = (d.date_naive() - today).num_days();
+    match days {
+        0 => d.format("%H:%M").to_string(),
+        1 => d.format("Tomorrow %H:%M").to_string(),
+        -1 => d.format("Yesterday %H:%M").to_string(),
+        2..=6 => d.format("%a %H:%M").to_string(),
+        _ if d.year() == today.year() => d.format("%-d %b").to_string(),
+        _ => d.format("%-d %b %Y").to_string(),
+    }
+}
+
+/// Parses reminder input: "30m before", "1 hour before", "2d before", or a date such as
+/// "fri 9am" or "in 2 hours".
+pub fn parse_reminder(text: &str, now: Timestamp, tz: FixedOffset) -> Option<ReminderWhen> {
+    let lower = text.trim().to_lowercase();
+    let before = lower
+        .strip_suffix("before due")
+        .or_else(|| lower.strip_suffix("before"));
+    if let Some(amount) = before {
+        return parse_minutes(amount.trim()).map(|minutes| ReminderWhen::BeforeDue { minutes });
+    }
+    let (_, at) = parse_quick_add(text, now, tz);
+    at.map(|at| ReminderWhen::At { at })
+}
+
+fn parse_minutes(s: &str) -> Option<u32> {
+    let s: String = s.split_whitespace().collect();
+    let digits = s.chars().take_while(char::is_ascii_digit).count();
+    let n: u32 = s[..digits].parse().ok()?;
+    let per = match s[digits..].trim_end_matches('s') {
+        "m" | "min" | "minute" | "mins" => 1,
+        "h" | "hr" | "hour" => 60,
+        "d" | "day" => 24 * 60,
+        "w" | "week" => 7 * 24 * 60,
+        _ => return None,
+    };
+    n.checked_mul(per)
+}
+
+/// "1h before", "30m before" or a due label, for a reminder line.
+pub fn reminder_label(t: &Todo, r: &Reminder, now: Timestamp, tz: FixedOffset) -> String {
+    let base = match &r.when {
+        ReminderWhen::BeforeDue { minutes } => match *minutes {
+            m if m % (24 * 60) == 0 => format!("{}d before", m / (24 * 60)),
+            m if m % 60 == 0 => format!("{}h before", m / 60),
+            m => format!("{m}m before"),
+        },
+        ReminderWhen::At { at } => due_label(*at, now, tz),
+    };
+    let state = if r.fired_at.is_some() {
+        " · fired"
+    } else if r.snoozed_until.is_some() {
+        " · snoozed"
+    } else if reminder_due_at(t, r).is_none() {
+        " · needs a due date"
+    } else {
+        ""
+    };
+    format!("{base}{state}")
+}
+
+/// Tomorrow at 09:00 local: where `s` (snooze) moves a todo's due date.
+pub fn snooze_target(now: Timestamp, tz: FixedOffset) -> Timestamp {
+    let day = now.with_timezone(&tz).date_naive() + Duration::days(1);
+    let nine = NaiveTime::from_hms_opt(9, 0, 0).unwrap_or(NaiveTime::MIN);
+    tz.from_local_datetime(&day.and_time(nine))
+        .single()
+        .map_or(now + Duration::days(1), |d| d.with_timezone(&Utc))
+}
+
+/// Reads what the user typed or pasted as a link: an id (`row_…`, `task_…`, `todo_…`),
+/// a GitHub pull request or GitLab merge request URL, or any other http(s) URL.
+pub fn parse_link(text: &str) -> Option<EntityRef> {
+    let t = text.trim();
+    if t.is_empty() || t.contains(char::is_whitespace) {
+        return None;
+    }
+    if t.starts_with("row_") {
+        return Some(EntityRef::Row(RowId::from(t)));
+    }
+    if t.starts_with("task_") {
+        return Some(EntityRef::Task(TaskId::from(t)));
+    }
+    if t.starts_with("todo_") {
+        return Some(EntityRef::Todo(TodoId::from(t)));
+    }
+    let rest = t
+        .strip_prefix("https://")
+        .or_else(|| t.strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+    // github: owner/repo/pull/N
+    if let [owner, repo, "pull", n, ..] = parts.as_slice()
+        && let Ok(number) = n.parse()
+    {
+        return Some(EntityRef::Pr(PrRef {
+            provider: format!("github:{host}").into(),
+            repo: format!("{owner}/{repo}"),
+            number,
+        }));
+    }
+    // gitlab: group/.../project/-/merge_requests/N
+    if let Some(dash) = parts.iter().position(|p| *p == "-")
+        && parts.get(dash + 1) == Some(&"merge_requests")
+        && let Some(Ok(number)) = parts.get(dash + 2).map(|n| n.parse())
+        && dash > 0
+    {
+        return Some(EntityRef::Pr(PrRef {
+            provider: format!("gitlab:{host}").into(),
+            repo: parts[..dash].join("/"),
+            number,
+        }));
+    }
+    Some(EntityRef::Url(t.to_string()))
+}
+
+/// Short chip text for a link.
+pub fn link_label(r: &EntityRef) -> String {
+    match r {
+        EntityRef::Row(id) => format!("row {}", short(id.as_str())),
+        EntityRef::Task(id) => format!("task {}", short(id.as_str())),
+        EntityRef::Todo(id) => format!("todo {}", short(id.as_str())),
+        EntityRef::Pr(pr) => {
+            let repo = pr.repo.rsplit('/').next().unwrap_or(&pr.repo);
+            format!("{repo}#{}", pr.number)
+        }
+        EntityRef::WorkItem(wi) => format!("AB#{}", wi.id),
+        EntityRef::Url(u) => {
+            let host = u.split("://").nth(1).unwrap_or(u);
+            let host = host.split('/').next().unwrap_or(host);
+            host.trim_start_matches("www.").to_string()
+        }
+    }
+}
+
+/// The part after the prefix, capped at 12 characters.
+fn short(id: &str) -> &str {
+    let body = id.split_once('_').map_or(id, |(_, b)| b);
+    body.get(..12).unwrap_or(body)
+}
+
+/// New `order` values that move `id` one place up or down inside its section.
+pub fn reorder(items: &[&TodoView], id: &TodoId, up: bool) -> Option<[(TodoId, i64); 2]> {
+    let i = items.iter().position(|t| &t.todo.id == id)?;
+    let j = if up { i.checked_sub(1)? } else { i + 1 };
+    let (a, b) = (&items[i].todo, &items.get(j)?.todo);
+    // Equal orders would swap to the same thing, so nudge past the neighbour instead.
+    let (oa, ob) = if a.order == b.order {
+        let o = b.order;
+        if up { (o - 1, o) } else { (o + 1, o) }
+    } else {
+        (b.order, a.order)
+    };
+    Some([(a.id.clone(), oa), (b.id.clone(), ob)])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn utc() -> FixedOffset {
+        FixedOffset::east_opt(0).unwrap()
+    }
+
+    /// Wednesday 2026-12-16 10:00 UTC.
+    fn now() -> Timestamp {
+        Utc.with_ymd_and_hms(2026, 12, 16, 10, 0, 0).unwrap()
+    }
+
+    fn at(d: u32, h: u32, m: u32) -> Timestamp {
+        Utc.with_ymd_and_hms(2026, 12, d, h, m, 0).unwrap()
+    }
+
+    fn tv(id: &str, title: &str, due: Option<Timestamp>, done: bool, order: i64) -> TodoView {
+        TodoView {
+            todo: Todo {
+                id: TodoId::from(id),
+                title: title.into(),
+                body_md: String::new(),
+                due_at: due,
+                done_at: done.then(now),
+                links: vec![],
+                order,
+                created_at: now(),
+                updated_at: now(),
+            },
+            reminders: vec![],
+        }
+    }
+
+    fn sample() -> Vec<TodoView> {
+        vec![
+            tv("todo_a", "Send KPIs", Some(at(16, 14, 0)), false, 1),
+            tv("todo_b", "Renew cert", Some(at(15, 9, 0)), false, 2),
+            tv("todo_c", "Book flights", None, false, 3),
+            tv("todo_d", "Reply to Sam", None, true, 4),
+            tv("todo_e", "Plan offsite", Some(at(20, 9, 0)), false, 5),
+            tv("todo_f", "Lunch", Some(at(16, 12, 0)), false, 6),
+            tv("todo_g", "Old idea", None, false, 0),
+        ]
+    }
+
+    fn ids<'a>(g: &Group<'a>) -> Vec<&'a str> {
+        g.items.iter().map(|t| t.todo.id.as_str()).collect()
+    }
+
+    #[test]
+    fn groups_in_section_order_and_sorts_inside() {
+        let todos = sample();
+        let groups = group(&todos, "", now(), utc());
+        let sections: Vec<TodoSection> = groups.iter().map(|g| g.section).collect();
+        assert_eq!(sections, SECTIONS);
+        assert_eq!(ids(&groups[0]), ["todo_b"]);
+        assert_eq!(ids(&groups[1]), ["todo_f", "todo_a"]);
+        assert_eq!(ids(&groups[2]), ["todo_e"]);
+        assert_eq!(ids(&groups[3]), ["todo_g", "todo_c"]);
+        assert_eq!(ids(&groups[4]), ["todo_d"]);
+    }
+
+    #[test]
+    fn filter_drops_empty_sections() {
+        let todos = sample();
+        let groups = group(&todos, "  KPI ", now(), utc());
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].section, TodoSection::Today);
+        assert!(group(&todos, "nothing like this", now(), utc()).is_empty());
+    }
+
+    #[test]
+    fn filter_matches_body_and_links() {
+        let mut t = tv("todo_x", "x", None, false, 0);
+        t.todo.body_md = "see the Door schedule".into();
+        t.todo.links = vec![EntityRef::Url("https://example.com/spec".into())];
+        assert!(matches(&t, "door"));
+        assert!(matches(&t, "example.com"));
+        assert!(!matches(&t, "window"));
+    }
+
+    #[test]
+    fn navigation_skips_collapsed_done() {
+        let todos = sample();
+        let groups = group(&todos, "", now(), utc());
+        let closed = nav_order(&groups, false);
+        assert_eq!(closed.len(), 6);
+        assert!(!closed.iter().any(|i| i.as_str() == "todo_d"));
+        assert_eq!(nav_order(&groups, true).len(), 7);
+
+        let first = step(&closed, None, 1);
+        assert_eq!(first.as_ref().map(|i| i.as_str()), Some("todo_b"));
+        let up = step(&closed, first.as_ref(), -1);
+        assert_eq!(up, first, "clamps at the top");
+        let last = step(&closed, Some(&TodoId::from("todo_c")), 5);
+        assert_eq!(last.as_ref().map(|i| i.as_str()), Some("todo_c"));
+        assert_eq!(step(&[], None, 1), None);
+    }
+
+    #[test]
+    fn badge_counts_overdue_and_today() {
+        let todos: Vec<Todo> = sample().into_iter().map(|t| t.todo).collect();
+        assert_eq!(badge_count(&todos, now(), utc()), 3);
+    }
+
+    #[test]
+    fn due_soon_window() {
+        let t = |due| tv("t", "t", Some(due), false, 0).todo;
+        assert!(is_due_soon(&t(at(16, 11, 59)), now()));
+        assert!(!is_due_soon(&t(at(16, 12, 1)), now()));
+        assert!(
+            !is_due_soon(&t(at(16, 9, 0)), now()),
+            "overdue is not due soon"
+        );
+    }
+
+    #[test]
+    fn due_labels() {
+        let l = |d| due_label(d, now(), utc());
+        assert_eq!(l(at(16, 15, 0)), "15:00");
+        assert_eq!(l(at(17, 9, 0)), "Tomorrow 09:00");
+        assert_eq!(l(at(15, 9, 0)), "Yesterday 09:00");
+        assert_eq!(l(at(18, 15, 0)), "Fri 15:00");
+        assert_eq!(l(at(28, 9, 0)), "28 Dec");
+        assert_eq!(
+            l(Utc.with_ymd_and_hms(2027, 2, 3, 9, 0, 0).unwrap()),
+            "3 Feb 2027"
+        );
+    }
+
+    #[test]
+    fn reminder_input() {
+        let p = |s| parse_reminder(s, now(), utc());
+        assert_eq!(
+            p("30m before"),
+            Some(ReminderWhen::BeforeDue { minutes: 30 })
+        );
+        assert_eq!(
+            p("1 hour before"),
+            Some(ReminderWhen::BeforeDue { minutes: 60 })
+        );
+        assert_eq!(
+            p("2 hours before due"),
+            Some(ReminderWhen::BeforeDue { minutes: 120 })
+        );
+        assert_eq!(
+            p("1d before"),
+            Some(ReminderWhen::BeforeDue { minutes: 1440 })
+        );
+        assert_eq!(p("fri 3pm"), Some(ReminderWhen::At { at: at(18, 15, 0) }));
+        assert_eq!(
+            p("in 2 hours"),
+            Some(ReminderWhen::At { at: at(16, 12, 0) })
+        );
+        assert_eq!(p("soon before"), None);
+        assert_eq!(p("whenever"), None);
+    }
+
+    #[test]
+    fn reminder_labels() {
+        let todo = tv("todo_a", "t", Some(at(16, 14, 0)), false, 0).todo;
+        let mut r = Reminder {
+            id: "rem_1".into(),
+            todo_id: todo.id.clone(),
+            when: ReminderWhen::BeforeDue { minutes: 90 },
+            fired_at: None,
+            snoozed_until: None,
+        };
+        assert_eq!(reminder_label(&todo, &r, now(), utc()), "90m before");
+        r.when = ReminderWhen::BeforeDue { minutes: 120 };
+        assert_eq!(reminder_label(&todo, &r, now(), utc()), "2h before");
+        r.fired_at = Some(now());
+        assert_eq!(reminder_label(&todo, &r, now(), utc()), "2h before · fired");
+        let mut undated = todo.clone();
+        undated.due_at = None;
+        r.fired_at = None;
+        assert_eq!(
+            reminder_label(&undated, &r, now(), utc()),
+            "2h before · needs a due date"
+        );
+    }
+
+    #[test]
+    fn snooze_is_tomorrow_nine_local() {
+        assert_eq!(snooze_target(now(), utc()), at(17, 9, 0));
+        let nz = FixedOffset::east_opt(13 * 3600).unwrap();
+        // 23:00 Wednesday in NZ, so tomorrow is Thursday 09:00 NZ = Wednesday 20:00 UTC.
+        assert_eq!(snooze_target(now(), nz), at(16, 20, 0));
+    }
+
+    #[test]
+    fn links_from_text() {
+        assert_eq!(
+            parse_link("https://github.com/example/doors/pull/57/files?x=1"),
+            Some(EntityRef::Pr(PrRef {
+                provider: "github:github.com".into(),
+                repo: "example/doors".into(),
+                number: 57,
+            }))
+        );
+        assert_eq!(
+            parse_link("https://gitlab.example.com/a/b/c/-/merge_requests/9"),
+            Some(EntityRef::Pr(PrRef {
+                provider: "gitlab:gitlab.example.com".into(),
+                repo: "a/b/c".into(),
+                number: 9,
+            }))
+        );
+        assert_eq!(
+            parse_link("row_personal"),
+            Some(EntityRef::Row(RowId::from("row_personal")))
+        );
+        assert_eq!(
+            parse_link(" https://example.com/doc "),
+            Some(EntityRef::Url("https://example.com/doc".into()))
+        );
+        assert_eq!(parse_link("not a link"), None);
+        assert_eq!(parse_link("ftp://x"), None);
+    }
+
+    #[test]
+    fn link_labels() {
+        assert_eq!(
+            link_label(&parse_link("row_personal").unwrap()),
+            "row personal"
+        );
+        assert_eq!(
+            link_label(&parse_link("https://github.com/o/doors/pull/57").unwrap()),
+            "doors#57"
+        );
+        assert_eq!(
+            link_label(&EntityRef::Url("https://www.example.com/a".into())),
+            "example.com"
+        );
+    }
+
+    #[test]
+    fn reorder_swaps_or_nudges() {
+        let a = tv("todo_a", "a", None, false, 1);
+        let b = tv("todo_b", "b", None, false, 2);
+        let items = [&a, &b];
+        let [(x, ox), (y, oy)] = reorder(&items, &TodoId::from("todo_b"), true).unwrap();
+        assert_eq!((x.as_str(), ox, y.as_str(), oy), ("todo_b", 1, "todo_a", 2));
+        assert!(reorder(&items, &TodoId::from("todo_a"), true).is_none());
+        assert!(reorder(&items, &TodoId::from("todo_b"), false).is_none());
+
+        let c = tv("todo_c", "c", None, false, 2);
+        let items = [&b, &c];
+        let [(_, ox), (_, oy)] = reorder(&items, &TodoId::from("todo_b"), false).unwrap();
+        assert!(ox > oy, "moving down puts b after c");
+    }
+}
