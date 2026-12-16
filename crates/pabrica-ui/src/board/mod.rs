@@ -8,8 +8,8 @@ use std::collections::HashSet;
 use std::time::Duration;
 
 use gpui::{
-    AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, Render, Subscription, Task,
-    Window,
+    AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, ListAlignment, ListState,
+    Render, Subscription, Task, Window, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 use pabrica_core::{
@@ -40,6 +40,8 @@ pub struct BoardView {
     status: Option<String>,
     sel: Option<Sel>,
     expanded: HashSet<RowId>,
+    /// Virtualised lanes: only rows in view are laid out (acceptance 9).
+    lanes: ListState,
     agents: Vec<Agent>,
     detail: Option<Entity<DetailPane>>,
     form: Option<Form>,
@@ -83,6 +85,7 @@ impl BoardView {
             status: None,
             sel: None,
             expanded: HashSet::new(),
+            lanes: ListState::new(0, ListAlignment::Top, px(400.0)),
             agents: Vec::new(),
             detail: None,
             form: None,
@@ -107,6 +110,7 @@ impl BoardView {
                 match result {
                     Ok(Reply::Board(b)) => {
                         this.sel = Grid::build(&b, &this.expanded).normalize(this.sel.as_ref());
+                        this.sync_lanes(b.rows.len());
                         this.snapshot = Some(b);
                         this.error = None;
                     }
@@ -117,6 +121,24 @@ impl BoardView {
             });
         })
         .detach();
+    }
+
+    /// Keeps the lane list in step with the snapshot without losing the scroll position.
+    fn sync_lanes(&mut self, count: usize) {
+        let old = self.lanes.item_count();
+        if old == count {
+            self.lanes.remeasure_items(0..count);
+        } else {
+            self.lanes.splice(0..old, count);
+        }
+    }
+
+    fn row_index(&self, id: &RowId) -> Option<usize> {
+        self.snapshot
+            .as_ref()?
+            .rows
+            .iter()
+            .position(|r| &r.row.id == id)
     }
 
     fn load_agents(&mut self, cx: &mut Context<Self>) {
@@ -189,6 +211,10 @@ impl BoardView {
     }
 
     pub(crate) fn select(&mut self, sel: Sel, cx: &mut Context<Self>) {
+        let row = self.grid().and_then(|g| g.row_of(&sel));
+        if let Some(ix) = row.and_then(|r| self.row_index(&r)) {
+            self.lanes.scroll_to_reveal_item(ix);
+        }
         self.sel = Some(sel);
         // An open pane follows the selection.
         if self.detail.is_some() {
@@ -469,6 +495,9 @@ impl BoardView {
         let Some(id) = row.or_else(|| self.selected_row()) else {
             return;
         };
+        if let Some(ix) = self.row_index(&id) {
+            self.lanes.remeasure_items(ix..ix + 1);
+        }
         if !self.expanded.remove(&id) {
             self.expanded.insert(id);
         }

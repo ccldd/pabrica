@@ -3,7 +3,7 @@
 use gpui::{
     AnyElement, AppContext, Context, Div, Entity, Hsla, InteractiveElement, IntoElement,
     MouseButton, ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Window,
-    div, prelude::*, px,
+    div, list, prelude::*, px,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
@@ -235,13 +235,18 @@ fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
                 "No rows match the filters. Press 0 to clear them."
             })
             .into_any_element(),
-        (Some(snap), _) => {
-            let mut rows = v_flex();
-            for (i, row) in snap.rows.iter().enumerate() {
-                rows = rows.child(lane(this, i, row, cx));
-            }
-            rows.into_any_element()
-        }
+        (Some(_), _) => list(
+            this.lanes.clone(),
+            cx.processor(|this: &mut BoardView, i: usize, _, cx| {
+                let this = &*this;
+                match this.snapshot.as_ref().and_then(|s| s.rows.get(i)) {
+                    Some(row) => lane(this, i, row, cx),
+                    None => div().into_any_element(),
+                }
+            }),
+        )
+        .flex_1()
+        .into_any_element(),
     };
 
     let mut footer = h_flex().px_3().py_1().gap_3().text_xs();
@@ -348,9 +353,14 @@ fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
                 )
                 .flex_1()
                 .min_h_0()
-                .overflow_scroll()
-                .child(header)
-                .child(body),
+                .overflow_x_scroll()
+                .child(
+                    v_flex()
+                        .size_full()
+                        .min_w(px(ROW_HEADER_W + COL_MIN_W * 3.0))
+                        .child(header)
+                        .child(body),
+                ),
         )
         .child(footer.border_t_1().border_color(theme.border))
 }
@@ -364,6 +374,7 @@ fn lane(this: &BoardView, index: usize, view: &RowView, cx: &mut Context<BoardVi
     let id = view.row.id.clone();
     let mut line = h_flex()
         .id(("lane", index))
+        .w_full()
         .items_start()
         .border_b_1()
         .border_color(theme.border)

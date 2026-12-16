@@ -680,4 +680,51 @@ mod tests {
         assert_eq!(initials("Agent 1"), "A1");
         assert_eq!(initials("developer"), "D");
     }
+
+    /// The sample board copied out to `rows` rows and about `tasks` tasks.
+    pub(crate) fn big_board(rows: usize, tasks: usize) -> FakeState {
+        let base = FakeState::sample();
+        let mut state = base.clone();
+        state.rows.clear();
+        state.tasks.clear();
+        for i in 0..rows {
+            let src = &base.rows[i % base.rows.len()];
+            let mut row = src.clone();
+            row.id = RowId(format!("{}_{i}", src.id.0));
+            row.rank = i as i64;
+            row.depends_on.clear();
+            let mine: Vec<_> = base.tasks.iter().filter(|t| t.row_id == src.id).collect();
+            for j in 0..tasks / rows {
+                let mut t = mine[j % mine.len()].clone();
+                t.id = TaskId(format!("{}_{i}_{j}", t.id.0));
+                t.row_id = row.id.clone();
+                t.order = j as i64;
+                t.depends_on.clear();
+                state.tasks.push(t);
+            }
+            state.rows.push(row);
+        }
+        state
+    }
+
+    #[test]
+    fn a_big_board_builds_and_moves_quickly() {
+        let state = big_board(200, 2000);
+        let snap = state.board(&BoardFilter::default());
+        assert_eq!(snap.rows.len(), 200);
+        assert_eq!(snap.rows.iter().map(|r| r.tasks.len()).sum::<usize>(), 2000);
+        let start = std::time::Instant::now();
+        let mut sel = Grid::build(&snap, &HashSet::new()).normalize(None);
+        for _ in 0..400 {
+            let grid = Grid::build(&snap, &HashSet::new());
+            sel = grid.step(sel.as_ref(), Dir::Down).or(sel);
+        }
+        // Each key press rebuilds the grid: under 5 ms each even in an unoptimised test build.
+        assert!(
+            start.elapsed() < std::time::Duration::from_millis(2000),
+            "{:?}",
+            start.elapsed()
+        );
+        assert!(sel.is_some());
+    }
 }

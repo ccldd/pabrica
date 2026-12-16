@@ -366,7 +366,8 @@ impl Workspace {
     /// Debug builds only: runs `PABRICA_UI_DEMO` steps at start-up, so screenshots can show
     /// overlays without injecting keys. Steps are comma separated action names, e.g.
     /// `pabrica::OpenPalette`, `query:<text>` to type into the palette, `confirm` to press Enter
-    /// in it, `notify:<title>` to raise a notification, or `settings:<section>` to open Settings.
+    /// in it, `notify:<title>` to raise a notification, `settings:<section>` to open Settings, or
+    /// `board::SelectDown*40` to send a page action to the focused view.
     #[cfg(debug_assertions)]
     fn run_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(steps) = std::env::var("PABRICA_UI_DEMO") else {
@@ -393,6 +394,15 @@ impl Workspace {
                         cx,
                     ),
                     _ if step == "confirm" => ws.palette.update(cx, |p, cx| p.confirm_selected(cx)),
+                    // `board::SelectDown*150` sends a page's own action to the focused view N times.
+                    _ if step.contains("::") && !step.starts_with("pabrica::") => {
+                        let (name, n) = step.split_once('*').unwrap_or((step, "1"));
+                        for _ in 0..n.parse().unwrap_or(1) {
+                            if let Ok(a) = cx.build_action(name, None) {
+                                window.dispatch_action(a, cx);
+                            }
+                        }
+                    }
                     _ => {
                         if let Ok(a) = cx.build_action(step, None) {
                             ws.run_action(a.as_ref(), window, cx);
