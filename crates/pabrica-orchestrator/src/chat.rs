@@ -12,13 +12,22 @@ use serde_json::{Value, json};
 use crate::persist::{Change, StoredChat};
 
 /// Methods a chat may never run without asking, even with changes allowed.
-const ALWAYS_ASK: [&str; 6] = [
+const ALWAYS_ASK: [&str; 15] = [
     "pr.merge",
+    "pr.mark_ready",
     "app.confirm",
     "chat.confirm",
     "chat.set_allow_writes",
     "secret.set",
     "secret.delete",
+    "config.patch",
+    "autostart.set",
+    "session.permission",
+    "terminal.open",
+    "terminal.input",
+    "terminal.resize",
+    "terminal.close",
+    "task.close",
 ];
 
 const NEW_TITLE: &str = "New chat";
@@ -607,30 +616,31 @@ fn context_label(c: &ScreenContext) -> String {
     }
 }
 
-/// `pabrica api <method> '<json>'` as method and params, when the command is only that.
+/// `pabrica api <method> ['<json>']` as method and params, only when the command is exactly that.
+///
+/// Approval depends on this, so it never parses shell: anything outside the plain form is `None`.
 pub fn api_call(command: &str) -> Option<(String, Value)> {
-    let command = command.trim();
-    if ["&&", "||", ";", "|", ">", "<", "`", "$(", "\n"]
-        .iter()
-        .any(|op| command.contains(op))
-    {
+    const META: &[char] = &[
+        '&', '|', ';', '<', '>', '`', '$', '(', ')', '\n', '\r', '\\', '!', '*', '?', '~', '#',
+        '\0', '\t',
+    ];
+    if command.contains(META) || command.chars().any(char::is_control) {
         return None;
     }
-    let at = command.find(" api ")?;
-    let program = command[..at].trim().trim_matches('"').to_lowercase();
-    let program = program.replace('\\', "/");
-    let name = program.rsplit('/').next().unwrap_or("");
-    let quoted = command.starts_with('"');
-    if !(name == "pabrica" || name == "pabrica.exe") || (!quoted && program.contains(' ')) {
+    let rest = command.trim().strip_prefix("pabrica api ")?;
+    let (method, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '.' || c == '_';
+    if method.is_empty() || !method.chars().all(plain) {
         return None;
     }
-    let rest = command[at + 5..].trim();
-    let (method, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
-    let args = args.trim().trim_matches('\'');
-    let params = if args.is_empty() {
+    let params = if arg.is_empty() {
         json!({})
     } else {
-        serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.to_owned()))
+        let inner = arg.strip_prefix('\'')?.strip_suffix('\'')?;
+        if inner.contains('\'') {
+            return None;
+        }
+        serde_json::from_str(inner).ok()?
     };
     Some((method.to_owned(), params))
 }
@@ -645,10 +655,69 @@ mod tests {
         assert_eq!(m, "board.get");
         assert_eq!(p, json!({"filter": {"blocked": true}}));
         assert_eq!(api_call("pabrica api docs").unwrap().0, "docs");
-        assert!(api_call(r#""C:/Program Files/pabrica/pabrica.exe" api row.get '{}'"#).is_some());
-        assert_eq!(api_call("pabrica api board.get && rm -rf /"), None);
         assert_eq!(api_call("rm -rf / pabrica api board.get"), None);
         assert_eq!(api_call("ls"), None);
+    }
+
+    #[test]
+    fn anything_shell_is_not_an_api_call() {
+        for c in [
+            "pabrica api board.get & powershell -enc AAAA",
+            "pabrica api board.get && rm -rf /",
+            "pabrica api board.get || rm -rf /",
+            "pabrica api board.get; rm -rf /",
+            "pabrica api board.get | sh",
+            "pabrica api board.get\nrm -rf /",
+            "pabrica api board.get\r\nrm -rf /",
+            "pabrica api board.get `rm -rf /`",
+            "pabrica api board.get $(rm -rf /)",
+            "pabrica api board.get '{}' > ~/.bashrc",
+            "pabrica api board.get < /etc/passwd",
+            "pabrica api board.get '{}' '{}'",
+            r#"pabrica api board.get '{"a":"$(x)"}'"#,
+            "pabrica api board.get {}",
+            "pabrica api board.get 'not json'",
+            "pabrica api Board.get",
+            r#""C:/x/pabrica.exe" api board.get"#,
+            "/tmp/evil/pabrica api board.get",
+            "pabrica  api board.get",
+        ] {
+            assert_eq!(api_call(c), None, "{c}");
+        }
+    }
+
+    #[test]
+    fn only_plain_reads_are_approved_without_asking() {
+        let mut chats = Chats::new(vec![]);
+        let Reply::Chat(c) = chats.create(chrono::Utc::now()) else {
+            panic!("no chat")
+        };
+        let id = c.chat.id.clone();
+        let i = chats.index(&id).unwrap();
+        for (command, approved) in [
+            ("pabrica api board.get", true),
+            ("pabrica api board.get & calc.exe", false),
+            ("pabrica api board.get\ncalc.exe", false),
+        ] {
+            chats.permission(&id, i, "r".into(), "Bash", json!({ "command": command }));
+            let approved_now = chats.out.controls.drain(..).any(|(_, c)| {
+                matches!(c, AgentControl::PermissionReply { allow: true, .. })
+            });
+            assert_eq!(approved_now, approved, "{command}");
+        }
+        chats.list[i].detail.chat.allow_writes = true;
+        for (command, approved) in [
+            (r#"pabrica api todo.create '{"title":"x"}'"#, true),
+            (r#"pabrica api config.patch '{"patch":{}}'"#, false),
+            (r#"pabrica api terminal.open '{}'"#, false),
+            (r#"pabrica api pr.mark_ready '{}'"#, false),
+        ] {
+            chats.permission(&id, i, "r".into(), "Bash", json!({ "command": command }));
+            let approved_now = chats.out.controls.drain(..).any(|(_, c)| {
+                matches!(c, AgentControl::PermissionReply { allow: true, .. })
+            });
+            assert_eq!(approved_now, approved, "{command}");
+        }
     }
 
     #[test]

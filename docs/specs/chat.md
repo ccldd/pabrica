@@ -81,7 +81,7 @@ pub trait ProvidesContext {
 
 ## Rules
 
-- **Confirmation uses the permission flow.** A write call from a chat session arrives as a permission request. The engine checks the method against a read-only list and auto-allows reads.
+- **Confirmation uses the permission flow.** A write call from a chat session arrives as a permission request. The engine auto-allows a read only when the whole command is a plain `pabrica api <read method> ['<json>']`. It never parses shell to decide.
 - **Merging always asks**, even with "Allow changes without asking" on (decision D11).
 - **Context size**: the context policy from `agents-claude.md` applies. Only the newest `ScreenContext` is sent in full; older ones are dropped from the prompt.
 - **Privacy**: tokens and secret values are never part of a `ScreenContext`.
@@ -125,6 +125,6 @@ pub trait ProvidesContext {
 - **Sessions**: one Claude process per chat, through `AgentDriver`, in `<data>/chat`, outside the agent slots. Model is `agents.chat_model`, but never sonnet or haiku (falls back to opus).
 - **Prompt**: the system prompt says what pabrica is, to use `pabrica api ...` from the shell, and to link items as `pabrica://row/<id>`, `pabrica://task/<id>`, `pabrica://todo/<id>`. Each turn starts with the `ScreenContext` as a fenced JSON block, with token, secret and password keys dropped.
 - **Streaming**: `ChatDelta` Text, ToolCall (one card per tool use), Error and Done.
-- **Permissions**: a plain `pabrica api <read method>` runs at once. Writes show a card until `chat.confirm`, unless "allow changes" is on. `pr.merge`, `app.confirm`, `chat.*` writes and `secret.*` always ask. Any other tool that asks gets a card.
+- **Permissions**: only a command that is exactly `pabrica api <read method>` with an optional single-quoted JSON argument runs at once. Any shell character (`&`, `|`, `;`, `<`, `>`, backtick, `$`, brackets, newline) or any other program sends it to a card. Writes show a card until `chat.confirm`, unless "allow changes" is on. `pr.*`, `app.confirm`, `chat.*` writes, `secret.*`, `config.patch`, `autostart.set`, `session.permission`, `terminal.*` and `task.close` always ask. Any other tool that asks gets a card.
 - **Saved**: chats and the Claude session id persist in kv, so a chat resumes with `--resume` after a restart.
 - **Tests**: AC1, AC4, AC5, AC6 and AC8 with fakes.
