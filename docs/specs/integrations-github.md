@@ -124,6 +124,7 @@ A personal access token per account, stored in the keyring (see `config-and-secr
 - **`github/`**: one GraphQL batch per 50 PRs, with threads and failed check names. Cold PRs poll every 5 min. Notifications drive @mentions, checked against the latest comment. Discovery finds review requests and untracked PRs of mine (`PrOpened`). `pr_detail` uses one GraphQL query and is cached for instant opens. `act` does mark-ready (GraphQL mutation) and merge (`PUT .../merge`).
 - **`@claude` (U2, 2026-12-17)**: `diff::claude_events` (shared with GitLab) turns the poll's comments into `ClaudeMention` / `ClaudeAnswered`. Config key `integrations.github.*.claude_bot`. Tests: whole-word and case matching, only my mentions, the working placeholder, first sight, and a two-poll fixture run.
 - **`@claude` on issues (2026-12-17)**: see Issues above. History found on first sight is marked sent, so a later poll does not raise it (PRs too). Test: `my_claude_mentions_on_issues_then_the_bot_reply_become_events`.
+- **Review fixes (2026-12-17):** a failed GraphQL chunk keeps the earlier chunks' events for the next round; one bot reply answers only one of my mentions (in order); the sent-key set is capped at 20,000.
 
 **Left**
 

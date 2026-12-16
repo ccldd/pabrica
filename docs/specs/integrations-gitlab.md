@@ -101,6 +101,8 @@ This provider comes after GitHub. It reuses `provider.rs`, `http.rs` and `poller
 - **`GitlabProvider::parse_url`** turns an MR URL into a `PrRef`, nested groups and sub-paths included.
 - **`@claude` (U2, 2026-12-17)**: all MR notes from the discussions call go through the shared `diff::claude_events`. Config key `integrations.gitlab.*.claude_bot`. Test: a two-poll fixture run where only my mention fires, then the bot's reply answers it.
 
+- **Review fix (2026-12-17):** one MR that fails (other than sign-in or rate limit) is skipped and logged; the rest of the round goes on.
+
 **Left**
 
 - More than 100 discussions or jobs per MR are not paged.

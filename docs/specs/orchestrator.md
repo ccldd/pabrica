@@ -130,4 +130,6 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **Live accounts (2026-12-17):** providers are built per configured account by a `ProviderFactory` (`EngineDeps::accounts`) and rebuilt when the account (config patch or file edit) or its token (`secret.set` / `secret.delete`) changes; the old poller is aborted and its health dropped. Other providers keep running. A removed account or token stops its provider. Test: `tokens_and_accounts_apply_without_a_restart`.
 - **@claude on issues (2026-12-17):** a `Url`-target `ClaudeMention` of mine opens a Personal row for the issue unless one is open or the mention was already handled; `Tracked::issues` lists the issue URLs of open rows so the provider reads them every round. Test: `my_claude_mention_on_an_issue_opens_a_row_that_closes_when_read`.
 
-**Left:** S3's `poller::spawn` is not used yet (built-in poll loop).
+- **Review fixes (2026-12-17):** each provider polls through S3's `poller::spawn` (backoff, quota slow-down, jitter, long wait after a sign-in failure) with its own share of `Tracked`. Events of a provider whose identity is unknown wait while it is fetched again (also retried on each poll). A PR links to a row by branch only in the same repo (repo id or folder name matches the PR repo name). An unanswered merge confirm is refused after ten minutes. Terminal output held before the first resize is capped at 1 MiB.
+
+**Left:** `refresh_now` is not wired to `pr.refresh` yet.
