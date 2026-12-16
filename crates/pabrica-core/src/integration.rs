@@ -138,12 +138,15 @@ pub struct Identity {
 }
 
 impl Identity {
+    /// Logins only on GitHub and GitLab, where a display name is free text anyone can pick.
+    /// ADO reports people by display name, so it also matches that.
     pub fn is(&self, who: &str) -> bool {
         self.login.eq_ignore_ascii_case(who)
-            || self
-                .display_name
-                .as_deref()
-                .is_some_and(|d| d.eq_ignore_ascii_case(who))
+            || self.provider.as_str().starts_with("ado")
+                && self
+                    .display_name
+                    .as_deref()
+                    .is_some_and(|d| d.eq_ignore_ascii_case(who))
     }
 }
 
@@ -453,11 +456,17 @@ mod tests {
     fn identity_matches_case_insensitively() {
         let me = Identity {
             provider: "github:github.com".into(),
-            login: "ccldd".into(),
-            display_name: Some("Alex Example".into()),
+            login: "octo-me".into(),
+            display_name: Some("Sam".into()),
         };
-        assert!(me.is("CCLDD"));
-        assert!(me.is("alex example"));
+        assert!(me.is("OCTO-ME"));
+        // Another user may have my display name as their login.
         assert!(!me.is("sam"));
+        let ado = Identity {
+            provider: "ado:work".into(),
+            ..me
+        };
+        assert!(ado.is("sam"));
+        assert!(!ado.is("alex"));
     }
 }
