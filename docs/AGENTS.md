@@ -28,7 +28,7 @@ Read this before you change anything. It applies to every stream in `docs/PLAN.m
 
 1. `git add <only your paths>`. Never `git add -A`.
 2. `git commit -m "<stream>: <what>" -m "Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>"`.
-3. `export GH_TOKEN=$(gh auth token --user ccldd); git pull --rebase -q && git push -q` in one command. The token stays scoped to that command.
+3. `GH_TOKEN=$(gh auth token --user ccldd) git push -q`. The token is scoped to that one command. Do not `git pull`: every commit comes from this one folder, and other agents have unstaged edits in it.
    - **Never run `gh auth switch`.** It changes the GitHub account for every session on this PC.
 4. If git says `index.lock` exists, another agent is committing. Wait a few seconds and retry. Do not delete the lock.
 
