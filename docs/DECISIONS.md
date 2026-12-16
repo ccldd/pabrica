@@ -40,3 +40,9 @@ Each line is a call made without asking, so work could continue. "How to flip" s
 | C4 | CI workflow | Parked at `.github/ci.yml.pending` | The ccldd token lacks the `workflow` scope | Grant the scope, `git mv` it to `.github/workflows/ci.yml` |
 | C5 | Parallel agents | One shared working tree, strict file ownership, commit own paths only, no `git pull` | User said no worktrees; separate clones would each rebuild gpui | Use separate clones per stream |
 | C6 | Test fixtures | Made-up names and `example.com` hosts only | The repo is public | None |
+
+## User changes
+
+| # | Change (from the user) | How it is applied | Notes |
+|---|---|---|---|
+| U1 | 2026-12-17: "I don't want a blocked column anymore. Any blocked tasks just should show as red." Replaces the Blocked column in D2. | Board columns are **Waiting, In progress, Closed**. A blocked task sits in **In progress** with a red card and its reason, sorted first. `TaskStatus::Blocked` stays in the model, so the "blocked on me" filter, badge and notifications still work. | My call: blocked goes to In progress (it has started and now waits on you). To flip it, put blocked cards in Waiting instead (one mapping in `pabrica-ui/src/board`). |

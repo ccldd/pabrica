@@ -180,3 +180,8 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Spawned **engine follow-up (opus)**: `integration.test/status`, `cache.clear`, `chat.*` backend (opus Claude session with screen context, persisted chats), wire ContextMonitor + ModelTable, mark-ready retry.
 - Spawned **UI follow-up (opus)**: start-page and double-highlight bugs, keymap overrides + Ctrl+Shift+J, board min width with chat overlay, screenshots of every page with the real engine in throwaway folders.
 - Next: verify both, then one Opus code-review pass, then stop and report.
+
+## 2026-12-17 — User change: no Blocked column
+- User: "I don't want a blocked column anymore. Any blocked tasks just should show as red."
+- Recorded as U1 in `docs/DECISIONS.md`. Columns: Waiting, In progress, Closed. Blocked tasks show red in In progress, sorted first. Model keeps `TaskStatus::Blocked`.
+- Sent to the running UI follow-up agent (owns `pabrica-ui` and `docs/specs/board.md`) as its top priority.
