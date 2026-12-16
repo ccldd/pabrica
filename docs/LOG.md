@@ -281,3 +281,9 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - High: API calls aren't tied to the calling session, so any agent can complete/block/snooze any task.
   - Held up: heredoc form, chat auto-approve, merge SHA guard, pipe DACL, single-instance lock, debug-only socket-as-UI hook, allowed_tools vs untrusted, snooze persistence.
 - Re-prioritised the engine agent: REVIEW-2 findings 1–5 first, then 6–12, then its remaining items.
+
+## 2026-12-17 12:47 — Engine follow-up + REVIEW-2 fixes verified
+- **Engine follow-up (opus) done**, last commit da96b4b: finishing processes hold a slot; trusted sessions auto-allow read-only chains (`shell::is_read_only`), agent rule asks for one command per call; task status history (migration 3, `RowDetail::history`, real Timeline); chat compaction (fresh session seeded with a summary of the chat). REVIEW-2 findings 1–8, 11, 12 fixed with tests.
+  - Decisions (agent): `config.patch`/`terminal.*` refused for agent sessions only (scripts and allowed chat changes still work); chat summary built locally, no extra Claude turn; roster `count` capped at 10.
+- **Verified by me:** fmt clean, **576 tests pass, 0 fail**, clippy 0 warnings, tree clean.
+- Spawned **final follow-up (opus)**: check an agent can't dodge session binding by clearing/overriding `PABRICA_SESSION_ID`; REVIEW-2 9, 10 and the finding-4 race; chat notice on compaction.
