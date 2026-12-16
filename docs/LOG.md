@@ -210,3 +210,9 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Verified by me: screenshot (red blocked, green answered, blue in progress) and full workspace **451 tests pass, 0 fail**; clippy clean.
 - **Checkpoint:** I cannot read the weekly usage figure, so I stop here rather than run on.
 - Next when resumed: one Opus code-review pass; real-CLI tests (`real_claude_turn`, chat) once on opus; tokens saved in Settings apply without restart; GitHub issue tracking for @claude; CI once the workflow scope is granted.
+
+## 2026-12-17 — Batch 3: review, engine gaps, usage + models
+- User: usage is still far from 70%, keep going.
+- Spawned **read-only reviewer (opus)** → `docs/REVIEW.md`, and **engine gaps (opus)**: tokens/accounts apply without restart, @claude on GitHub issues (owns integrations + orchestrator).
+- Ran the real-CLI test myself: `real_claude_turn` on **opus** passed (8 s).
+- **User change U3:** Claude usage for this app + per-operation model pickers, in Settings. Recorded in DECISIONS; spawning one opus agent. It wires into the orchestrator last, after the engine-gaps agent has committed.
