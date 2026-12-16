@@ -72,7 +72,7 @@ Each fix has a regression test.
 - **Permission prompts dominate. Fixed:** `agents.allowed_tools` and `repos[].allowed_tools` now go to trusted task sessions as `--allowedTools` (test: `configured_allowed_tools_reach_task_sessions`). Both lists are empty by default, so add your test and build commands.
 - **One agent per role serialises rows. Fixed:** a roster entry takes `count: 2` for a second agent of that role, and a `dynamic` agent takes any role (test: `a_roster_count_lets_two_rows_use_one_role_at_once`).
 - **Nothing pushes without an integration. Fixed:** after Develop or Fix the engine pushes the row's branch to `origin` (never forced, never the default branch) and records a "Branch push" artifact. A failure notifies me (tests: `a_finished_develop_task_pushes_the_branch_and_records_it`, `a_failed_push_is_recorded_and_notifies_me`).
-- **Send-back does not rerun later phases.** Reopening Fix left Review and Test closed.
+- **Send-back does not rerun later phases. Fixed:** reopening Develop or Fix reopens Review and Test after it, and Human review waits for them (test: `sending_back_develop_reruns_review_and_test_before_human_review`).
 - **Duplicate artifacts.** Each `task.complete` stores the agent's named artifact plus a "Summary" artifact holding the same summary. Later prompts carry both.
 - **A finishing process is outside the slot count** for up to 120 seconds after `task.complete`.
 - **Agents chain commands** (`cat …; npm test`), which makes Claude Code ask even for reads. A brief nudge toward Read and Grep would help.

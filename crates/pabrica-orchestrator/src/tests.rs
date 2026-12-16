@@ -2595,3 +2595,51 @@ async fn a_failed_push_is_recorded_and_notifies_me() {
             .any(|a| a.title == "Branch push" && a.content_md.contains("Could not push"))
     );
 }
+
+#[tokio::test]
+async fn sending_back_develop_reruns_review_and_test_before_human_review() {
+    let h = H::new();
+    h.feature("Export").await;
+    for n in 0..5 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    let tasks = h.tasks().await;
+    let human = tasks
+        .iter()
+        .find(|t| t.kind == TaskKind::HumanReview)
+        .unwrap()
+        .id
+        .clone();
+    h.status_is(&human, TaskStatus::Blocked).await;
+    let develop = h.driver.task_of(2);
+    h.call(Command::TaskReopen {
+        id: develop.clone(),
+        note: Some("handle empty input".into()),
+    })
+    .await;
+    assert_eq!(
+        h.task(&human).await.status,
+        TaskStatus::Waiting,
+        "not on me during the rerun"
+    );
+    let n = h.notifications().await;
+    assert!(
+        n.iter()
+            .all(|n| n.target != Some(EntityRef::Task(human.clone())) || n.resolved_at.is_some())
+    );
+    for n in 5..8 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    let kinds: Vec<TaskKind> = (5..8)
+        .map(|n| {
+            let id = h.driver.task_of(n);
+            tasks.iter().find(|t| t.id == id).unwrap().kind
+        })
+        .collect();
+    assert_eq!(kinds, [TaskKind::Develop, TaskKind::Review, TaskKind::Test]);
+    assert!(h.driver.spec(5).prompt.contains("handle empty input"));
+    h.status_is(&human, TaskStatus::Blocked).await;
+    assert_eq!(h.driver.count(), 8);
+}

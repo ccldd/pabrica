@@ -511,6 +511,40 @@ impl State {
         Ok(())
     }
 
+    /// Send back: the phases after `id` (review, test, human review) run again once it is done.
+    fn requeue_after(&mut self, id: &TaskId, now: Timestamp) {
+        let mut after: Vec<TaskId> = vec![id.clone()];
+        let mut k = 0;
+        while k < after.len() {
+            let next: Vec<TaskId> = self
+                .tasks
+                .iter()
+                .filter(|t| t.depends_on.contains(&after[k]) && !after.contains(&t.id))
+                .map(|t| t.id.clone())
+                .collect();
+            after.extend(next);
+            k += 1;
+        }
+        for t in after.into_iter().skip(1) {
+            let Ok(task) = self.task(&t).cloned() else {
+                continue;
+            };
+            let (to, why) = match task.status {
+                TaskStatus::Closed if task.resolution == Some(Resolution::Done) => {
+                    (TaskStatus::Waiting, TransitionCause::Reopen)
+                }
+                // Human review waiting on me goes back to the queue behind the rerun.
+                TaskStatus::Blocked if task.assignee.as_ref().is_some_and(|a| a.is_me()) => {
+                    (TaskStatus::Waiting, TransitionCause::Requeue)
+                }
+                _ => continue,
+            };
+            if let Err(e) = self.move_task(&t, to, why, now) {
+                tracing::warn!("could not requeue {t} after a send back: {e}");
+            }
+        }
+    }
+
     /// Moves tasks that now need me to Blocked, and tells me about them.
     pub fn settle_all(&mut self, now: Timestamp) {
         for id in settle(&mut self.tasks) {
@@ -936,6 +970,9 @@ impl State {
             }
             TaskReopen { id, note } => {
                 self.move_task(&id, TaskStatus::Waiting, TransitionCause::Reopen, now)?;
+                if matches!(self.task(&id)?.kind, TaskKind::Develop | TaskKind::Fix) {
+                    self.requeue_after(&id, now);
+                }
                 // "Send back": the agent picks the work up again with my note.
                 if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
                     self.pending_prompt
