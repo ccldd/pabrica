@@ -193,3 +193,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Keymap overrides from `config.keymap` (live on change), Ctrl+Shift+J new chat. Board keeps ≥480 px; side panels overlay the detail pane when space runs out. Window min 1100×600.
 - **Bug it found, fixed by me (Opus) in pabrica-config:** a one-entry map (e.g. a single keymap override) was written on the same line as its key, giving invalid YAML. `render` now decides block vs inline from the value type. New test `one_entry_map_is_written_as_a_block`; config 35 tests pass.
 - Running: engine follow-up.
+
+## 2026-12-17 — Engine follow-up done; test fixes; user asks for @claude mention tasks
+- **Engine follow-up (opus) done**, commits dcbf877, 98a37c0, d539745, 39e7b3f, 0cf784b. `integration.test/status`, `cache.clear`, `chat.*` backend (opus session, screen context, persisted chats, writes need Allow/Deny; merge/confirm/secret always ask), per-task model from `agents.models`, ContextMonitor compaction/handoff, mark-ready retry. 50 orchestrator tests.
+  - Left: a token saved in Settings needs a restart; chat sessions are not compacted; real-CLI tests not run.
+- Full workspace run (me): 432 passed, 2 failed. Fixed both:
+  - `docs/api.md` test failed only in workspace builds, because feature unification turns on serde_json `preserve_order`. The generator now sorts keys.
+  - `unknown_keys_are_kept_with_a_warning` was order-dependent and flaky under load. Now order-independent.
+- **User change U2:** `@claude` mentions become tasks; answered ones turn green. Recorded in DECISIONS. One opus agent will build it across core, integrations, orchestrator and ui (no other agent is running, so it owns all four).

@@ -17,13 +17,26 @@ fn example_line(cmd: &Command) -> String {
             if p.as_object().is_some_and(|o| o.is_empty()) {
                 return format!("pabrica api {name}");
             }
-            let json = serde_json::to_string(&p).expect("params serialize");
+            let json = serde_json::to_string(&sorted(p)).expect("params serialize");
             if json.contains('\'') {
                 format!("pabrica api {name} - <<'EOF'\n{json}\nEOF")
             } else {
                 format!("pabrica api {name} '{json}'")
             }
         }
+    }
+}
+
+/// Sorts object keys, so the page is the same whether or not serde_json keeps insertion order.
+fn sorted(v: serde_json::Value) -> serde_json::Value {
+    match v {
+        serde_json::Value::Object(m) => {
+            let mut entries: Vec<_> = m.into_iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            serde_json::Value::Object(entries.into_iter().map(|(k, v)| (k, sorted(v))).collect())
+        }
+        serde_json::Value::Array(a) => serde_json::Value::Array(a.into_iter().map(sorted).collect()),
+        other => other,
     }
 }
 
