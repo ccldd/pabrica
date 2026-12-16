@@ -132,3 +132,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - **INCIDENT:** two early `SendKeys` attempts by S7 went to the user's foreground window. They typed `dir /w crates` + Enter and a `powershell -nop -c "Write-Host ..."` line. Both read-only, but the user should check. Response: new "Never send synthetic input" section in `docs/AGENTS.md`, rule sent to the running S8, S12, S13, and saved as a memory.
 - Forwarded S7's engine needs to S8 (terminal commands, pause the headless driver first, buffer output until the first resize, kill PTYs on shutdown).
 - Running: S8, S12, S13.
+
+## 2026-12-17 03:40 — S13 settings + chat done
+- **S13 Settings + Ask Claude chat (opus) done** (two commits). Settings: nine sections, every edit via validated `config.patch`, tokens masked and stored via `secret.*` (only "Set"/"Not set" shown), roster picker offers fable/opus/dynamic. Chat panel: screen context with secrets stripped, streaming answers, Allow/Deny cards for writes, `pabrica://` links open in the app. 29 tests.
+- I checked its screenshot: the settings page and chat panel render. A banner says defaults are shown because FakeEngine has no `config.get` (expected until S8 lands). Chat now fits its slot.
+- Forwarded the engine commands it needs to S8 (`config.*`, `secret.*`, `integration.test`, `theme.*`, `autostart.*`, `cache.clear`, `chat.*`).
+- For S10-side follow-up in the integration pass: apply `config.keymap` overrides; bind Ctrl+Shift+J to new chat.
+- Left: no controls yet for `agents.models`, `pipelines`, `notifications`.
+- Running: S8 (engine), S12 (todo/history).
