@@ -403,10 +403,10 @@ mod tests {
         let me = Identity {
             provider: "github:github.com".into(),
             login: "ccldd".into(),
-            display_name: Some("Lindsen".into()),
+            display_name: Some("Alex Example".into()),
         };
         assert!(me.is("CCLDD"));
-        assert!(me.is("lindsen"));
+        assert!(me.is("alex example"));
         assert!(!me.is("sam"));
     }
 }

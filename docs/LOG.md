@@ -39,7 +39,7 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Next once S0 lands: spawn S1 store, S2 config, S3 GitHub, S6 Claude driver, S8 orchestrator, S9 API, S10 UI shell, S11 board in parallel (all opus). Later wave: S4 ADO, S5 GitLab, S7 terminal, S12 todo/history, S13 settings/chat.
 
 ## 2026-12-16 22:15 — Correction: no more `gh auth switch`
-- **User stop:** my `gh auth switch --user ccldd` at 21:00 changed the active gh account for every session on this PC. The user switched it back to lindsenC-gallagher. New rule in `docs/MISSION.md` (GitHub account section).
+- **User stop:** my `gh auth switch --user ccldd` at 21:00 changed the active gh account for every session on this PC. The user switched it back to their work account. New rule in `docs/MISSION.md` (GitHub account section).
 - Never run `gh auth switch` again. Use `GH_TOKEN=$(gh auth token --user ccldd)` per command, for `gh` and for `git push`/`pull` (the global git helper for github.com is `gh auth git-credential`, which honours `GH_TOKEN`).
 - Checked: without `GH_TOKEN`, the helper returns no credential for username ccldd, so a plain push fails rather than pushing as the work account.
 - Updated `docs/AGENTS.md` push step and messaged the running S0 agent.
@@ -100,3 +100,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Forwarded to S8: adapter for `SnapshotStore` over the store; call `act` only from `PrMarkReady` / `PrMerge`.
 - Spawned **S4 ADO (opus)** (work items only, per D21; on-prem + cloud; made-up hosts in fixtures because the repo is public) and **S5 GitLab (opus)** (same events as GitHub via `diff_pr`).
 - Running now: S4, S5, S7, S8, S10, S11, S12, S13.
+
+## 2026-12-17 02:00 — S4 ADO and S5 GitLab done
+- **S4 ADO (opus) done**, commit f26437a. `AdoProvider` (on-prem + cloud, PAT Basic auth, WIQL for assigned/followed/mentioned, changes by revision, mentions in comments, detail with HTML→markdown via htmd, read-only). Fixtures use `tfs.example.com`. 17 tests.
+  - Decisions (S4): its own default api-version is 7.0 but config defaults to 6.0 (safer on-prem; config wins); old servers fall back to "assigned to me".
+  - Left: inline images not downloaded; WIQL title search only; `WorkItemStore` is in-memory until S8 backs it with the store; core `WorkItemDetail` has no area/links yet.
+- **S5 GitLab (opus) done**, commit 6670a84. `GitlabProvider` (gitlab.com + self-hosted, REST v4, MRs mapped onto the shared `PrSnapshot` so `diff_pr` works unchanged; todos for mentions; mark-ready via GraphQL; merge pinned to the last seen head SHA). 22 tests.
+- Integrations crate: 77 tests pass (checked by me).
+- **Privacy scrub (public repo):** my scan found the user's first name in two test fixtures (core `integration.rs` test, GitHub `user.json`). I replaced it with "Alex Example". No internal hostnames anywhere. Also removed the work account name from this log.
