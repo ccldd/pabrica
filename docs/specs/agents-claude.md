@@ -1,0 +1,129 @@
+# Claude agents
+
+## What it does
+
+`pabrica-agents` runs Claude Code sessions for tasks. It spawns the `claude` CLI in stream-json mode, parses its events, remembers session ids so work survives a restart, spots when a session is waiting for you, keeps context small, and picks the model.
+
+## Behaviour the user sees
+
+- **Agents look like people.** Each has a name, a role and a model. Settings holds the roster.
+- **A running card shows live progress**: last action, context size, cost.
+- **A waiting session turns its task red** with the question or the permission request on the card.
+- **You answer in the task detail** with a reply box or Allow / Deny. You never have to leave the app.
+- **Restarting pabrica loses nothing.** Sessions resume from their stored id.
+
+## How a session runs
+
+The driver starts one process per session, in the row's workspace:
+
+```
+claude -p --input-format stream-json --output-format stream-json --verbose \
+  --model <model> [--resume <claude_session_id>] \
+  --permission-mode <mode> --permission-prompt-tool stdio \
+  --append-system-prompt <task rules>
+```
+
+The implementer must confirm each flag against the installed CLI (`claude --help`) and the Agent SDK source before relying on it, since no Rust SDK exists.
+
+- **Input**: user messages are written to stdin as JSON lines. The process stays open for follow-up turns.
+- **Output**: each stdout line is one event. The `system`/`init` event carries the session id, which is saved at once.
+- **Prompt**: built by `prompt.rs` from the row, the task, the row's artifacts and decisions, and the rules below.
+
+**Rules every agent gets** (appended system prompt):
+
+1. Finish by running `pabrica api task.complete '{"id":"<task>","summary":"...","artifacts":[...]}'`.
+2. If you need the human, run `pabrica api task.block '{"id":"<task>","question":"..."}'` and stop.
+3. Record choices with `pabrica api decision.add`. Read `pabrica api docs` to learn the API.
+4. Stay inside your working folder and branch.
+
+## Key types
+
+```rust
+#[async_trait]
+pub trait AgentDriver: Send + Sync {
+    async fn start(&self, spec: SessionSpec) -> Result<SessionHandle, AgentError>;
+}
+
+pub struct SessionSpec {
+    pub session: SessionId, pub resume: Option<String>, pub cwd: PathBuf,
+    pub model: String, pub prompt: String, pub system_append: String,
+    pub permission_mode: PermissionMode, pub env: Vec<(String, String)>,
+}
+
+pub struct SessionHandle {
+    pub events: flume::Receiver<AgentEvent>,
+    // send a user turn, answer a permission request, interrupt, or stop
+    pub control: flume::Sender<AgentControl>,
+}
+
+pub enum AgentEvent {
+    Started { claude_session_id: String },
+    AssistantText(String),
+    ToolUse { name: String, summary: String },
+    PermissionRequest { request_id: String, tool: String, input: serde_json::Value },
+    Usage { context_tokens: u64, context_limit: u64, cost_usd: f64 },
+    TurnEnded { is_error: bool, last_text: String },
+    Exited { code: Option<i32> },
+}
+
+pub enum AgentControl {
+    UserMessage(String),
+    PermissionReply { request_id: String, allow: bool, note: Option<String> },
+    Interrupt, Stop,
+}
+```
+
+A `FakeDriver` that replays scripted events ships in the crate for orchestrator tests.
+
+## Waiting for the human
+
+| Signal | Result |
+|---|---|
+| `can_use_tool` control request on stdout | `PermissionRequest`; the session pauses until a `PermissionReply` |
+| The agent calls `task.block` | Engine blocks the task with the question |
+| The agent uses its ask-the-user tool | Treated as a question |
+| Turn ends without `task.complete` | Engine blocks the task with the last message |
+
+## Context policy
+
+```rust
+pub struct ContextPolicy { pub compact_at: f32 /* 0.60 */, pub fresh_at: f32 /* 0.85 */ }
+pub enum ContextAction { None, Compact, FreshWithHandoff }
+pub fn decide(usage: f32, at_turn_boundary: bool, policy: &ContextPolicy) -> ContextAction;
+```
+
+- **Under 60%**: carry on.
+- **60% or more, between turns**: send `/compact`.
+- **85% or more**: ask the agent to write a handoff artifact, end the session and start a fresh one with that artifact.
+- **Every pipeline task starts a fresh session.** The previous phase's artifacts are the handoff.
+
+## Model policy
+
+Agents with `ModelPolicy::Fixed` always use their model. Dynamic agents use this table, which config can override:
+
+| Task kinds | Default model |
+|---|---|
+| Research, Plan, Split, Review, CodeReview, Investigate | fable |
+| Develop, Fix, Test, repair kinds, cleanup, PrSummary | opus |
+
+Default roster: Architect (fable), Developer (opus), Reviewer (fable), Tester (opus), and me (human).
+
+## Surviving restarts
+
+- The store saves `claude_session_id`, `cwd`, model and state on every change.
+- On startup, sessions left in `Running` or `Starting` become `Interrupted`. The orchestrator resumes them with `--resume` and the message "Continue where you stopped."
+- Sessions in `WaitingHuman` stay blocked and resume when you answer.
+
+## Acceptance criteria
+
+1. The stream parser handles every event kind from a recorded real transcript, and ignores unknown kinds without failing.
+2. The session id is stored before the first assistant message is processed.
+3. A permission request reaches the engine, and Allow or Deny reaches the CLI.
+4. `decide` is unit tested at each threshold.
+5. A killed process is resumed with `--resume` and the same working folder.
+6. The model table and roster are read from config, with the defaults above.
+7. An integration test, skipped when `claude` is not on PATH, runs one real turn.
+
+## Status
+
+Not started.

@@ -1,0 +1,87 @@
+# GitLab integration
+
+## What it does
+
+The GitLab provider does for merge requests (MRs) what the GitHub provider does for pull requests. It watches tracked MRs and your GitLab to-do items, emits the same normalized `IntegrationEvent`s, serves MR detail from cache, and can mark an MR ready or merge it when you say so.
+
+Inside pabrica an MR is a `PrRef` with a GitLab provider id. The board, the orchestrator and the dynamic task rules do not know the difference.
+
+## Behaviour the user sees
+
+- **MR chips, dynamic tasks and PR review rows** behave exactly as they do for GitHub.
+- **gitlab.com and self-hosted instances** both work. You can configure several.
+- **Opening an MR** shows title, description, pipeline status, approvals and discussion threads in the native pane. `o` opens it in the browser.
+
+## Polling design
+
+| Loop | Call (REST v4) | Interval |
+|---|---|---|
+| **Tracked MRs** | `GET /projects/:id/merge_requests/:iid` per MR | 60 s for rows in flight, 5 min for the rest |
+| **To-dos** | `GET /todos?state=pending` | 2 min |
+| **Discovery** | `GET /merge_requests?scope=all&reviewer_username=<me>&state=opened` and `scope=created_by_me` | 5 min |
+| **Detail** | discussions, pipelines, approvals for one MR | when `updated_at` changed, or on open |
+
+- **Conditional requests**: every call goes through `CachedClient` with `If-None-Match`. GitLab returns ETags on most GET endpoints.
+- **Rate limits**: the provider reads `RateLimit-Remaining` and `Retry-After` and applies the same slow-down rules as GitHub.
+- **Diffing** uses the same snapshot comparison as GitHub.
+
+## Field mapping
+
+| pabrica | GitLab source |
+|---|---|
+| `draft` | `draft` (or `work_in_progress` on old servers) |
+| `mergeable: Conflict` | `detailed_merge_status == "conflict"` or `has_conflicts` |
+| `BranchBehind` | `detailed_merge_status == "need_rebase"` |
+| `review: Approved` | approvals endpoint: `approved == true` |
+| `checks` | `head_pipeline.status` |
+| `CiFailed` / `TestsFailed` | failed jobs of the head pipeline, split by `test_check_pattern` on job name |
+| `ReviewThread` | unresolved, resolvable discussions not started by you |
+| `Mention` | to-do with `action_name` `mentioned` or `directly_addressed` |
+| `ReviewRequested` | to-do with `action_name` `review_requested` |
+| `PrMergeReady` | approved, pipeline success, `detailed_merge_status == "mergeable"`, not draft |
+
+## Key types
+
+```rust
+pub struct GitlabConfig {
+    pub id: String,              // "gitlab:gitlab.com"
+    pub base_url: String,        // https://gitlab.com
+    pub tls_ca_file: Option<PathBuf>,
+}
+
+pub struct GitlabProvider { /* CachedClient, GitlabConfig, token */ }
+impl Provider for GitlabProvider {
+    // poll, pr_detail, search, act(MarkReady | Merge); work_item_detail returns Unsupported
+}
+
+// core: a PR on any host
+pub struct PrRef {
+    pub provider: ProviderId,    // "github:github.com", "gitlab:gitlab.example.com"
+    pub repo: String,            // "group/sub/project" or "owner/repo"
+    pub number: u64,             // MR iid or PR number
+}
+```
+
+- **Auth**: a personal access token sent as `PRIVATE-TOKEN`, stored in the keyring. It needs `read_api`, plus `api` if you want mark-ready and merge from pabrica.
+- **URL parsing**: `https://host/group/sub/project/-/merge_requests/42` becomes a `PrRef`. Project paths are URL-encoded in API calls.
+- **MarkReady** removes the draft flag by updating the title through `PUT /projects/:id/merge_requests/:iid`. The implementer must check the current API for a dedicated field first.
+- **Merge** calls `PUT .../merge` and only runs from an explicit `Command`.
+- **GitLab issues are not work items** in version 1. A row can still link to an issue URL as a plain `EntityRef::Url`.
+
+## Build order
+
+This provider comes after GitHub. It reuses `provider.rs`, `http.rs` and `poller.rs` unchanged. If it needs a change in one of those files, it asks stream S3 for it.
+
+## Acceptance criteria
+
+1. Tests run against recorded fixtures from a mock server.
+2. Each row of the field mapping table has a test.
+3. Diffing yields the same events as GitHub for the same scenario: draft to ready, approval, failed pipeline, conflict, merge.
+4. A self-hosted base URL with a sub-path and a custom CA file works.
+5. A 304 response returns the cached body.
+6. A mention to-do produces one `Mention` event, and a second poll produces none.
+7. Nested group paths parse and encode correctly.
+
+## Status
+
+Not started.

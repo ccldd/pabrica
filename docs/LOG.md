@@ -1,0 +1,33 @@
+# pabrica work log
+
+Append-only. Newest entry at the bottom. Times are local (NZ).
+
+## 2026-12-16 20:40 — Session start
+- Read `docs/MISSION.md` and `docs/ORIGINAL-PROMPT.md`. No earlier log, so starting fresh.
+- Toolchain: cargo/rustc 1.99.1 (MSVC), gh 2.103 (ccldd logged in, but its token lacks the `workflow` scope — pushing CI files may be refused), node 26, claude 2.1.348.
+- Next: check GPUI / keyring / Claude Agent SDK docs, write `docs/PLAN.md`, init git + GitHub repo, build a vertical slice.
+
+## 2026-12-16 20:50 — New rule: models
+- User added a **Models** rule to `docs/MISSION.md`. Fable for planning and design only (PLAN.md, specs, architecture, orchestrator design, plan reviews). Opus for implementation, tests, CI and docs. Never Sonnet or Haiku.
+- How I apply it: every subagent gets an explicit `model` ("fable" for design, "opus" for everything else), including Explore agents, which might otherwise default to a cheaper model. Each subagent entry in this log names its model.
+- This main session runs on Opus 5.5.
+- Research so far: crates.io has `gpui = 0.3.0` and `gpui-component = 1.0.0`, `keyring = 4.2.0`, `claude-agent-sdk = 0.1.1`. Test-compiling gpui on Windows in the scratchpad.
+
+## 2026-12-16 21:00 — Plan agent started, repo init
+- Spawned **plan agent (model: fable)** in the background: writes `docs/PLAN.md`, `docs/specs/*.md`, `docs/DECISIONS.md`. Owns only those files.
+- Fixed crate layout given to it: core, store, config, integrations, agents, orchestrator, api, ui + root bin.
+- Decision: no Rust Claude Agent SDK exists, so `pabrica-agents` drives `claude -p --input-format/--output-format stream-json` directly (the same protocol the official SDKs use).
+- Decision: GPUI has no web view. PRs and work items get a native detail pane plus "open in browser".
+- `git init` on `main`, local credential username `ccldd`.
+
+## 2026-12-16 21:45 — M0 slice works; design done
+- Rust 1.100.1 is needed (gpui-macros uses `str::trim_prefix`). Installed it side by side and pinned it in `rust-toolchain.toml`. Global default untouched.
+- **M0 vertical slice built and run by me (Opus).** Window opens with sidebar (Board/Todo/History/Settings, Ctrl+1..4) and a board of fake rows. Screenshot checked by eye.
+- CI workflow `.github/workflows/ci.yml`: fmt, clippy, test, release build on Windows, Linux and macOS (public repo, so macOS minutes are free).
+- **Plan agent (fable) finished.** Wrote `docs/PLAN.md`, `docs/DECISIONS.md` (D1–D23) and 17 specs in `docs/specs/`. Key call: the four board columns are task statuses (Waiting, In progress, Blocked, Closed) and the phase is a stepper on each row (the user's later wording in the prompt wins over the earlier eight-column wording).
+- Next: commit + push, then start stream S0 (core + scaffold) as it gates the rest.
+
+## 2026-12-16 21:50 — BLOCKED: CI workflow push
+- GitHub refused `.github/workflows/ci.yml`: the `ccldd` token has no `workflow` scope.
+- Fix needs the user (interactive): `gh auth refresh -h github.com -s workflow --user ccldd`, then `git mv .github/ci.yml.pending .github/workflows/ci.yml` and push.
+- Until then the workflow lives at `.github/ci.yml.pending`, and I run fmt/clippy/test locally before every push.

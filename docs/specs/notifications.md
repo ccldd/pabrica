@@ -1,0 +1,124 @@
+# Notifications
+
+## What it does
+
+pabrica tells you when something needs you, so you do not have to watch the board. The main cases are a PR that is ready for you to merge, an agent that is waiting for your answer, an @mention, and a todo reminder. Notifications show in the app, as an operating system toast, and in a feed you can review later.
+
+## Behaviour the user sees
+
+**What triggers one**
+
+| Trigger | Level | Text example | Actions |
+|---|---|---|---|
+| PR approved, green and mergeable | Action | "Ready to merge: fix-login #482" | Open, Merge, Not yet |
+| Agent asks a question | Action | "Developer asks: which auth library?" | Open, Reply |
+| Agent needs permission | Action | "Tester wants to run `npm install`" | Allow, Deny, Open |
+| Human review ready | Action | "Ready for your review: export feature" | Open |
+| You are @mentioned | Action | "Sam mentioned you on #482" | Open, Open in browser |
+| Todo reminder | Action | "Reminder: Send KPIs (due 15:00)" | Open, Done, Snooze |
+| Agent failed twice | Warning | "Developer failed on 'Fix CI'" | Open |
+| Sign-in failed or rate limited | Warning | "GitHub token rejected" | Open settings |
+| Work item changed | Info | "1234 moved to Resolved" | Open |
+| Row closed after merge | Info | "Done: fix-login" | Open |
+
+**Where it shows**
+
+- **In-app toast**, bottom right, using gpui-component's notification. Action and Warning toasts stay until dismissed. Info toasts fade after 5 seconds.
+- **OS toast** for Action and Warning levels when the window is not focused. Clicking it focuses pabrica and opens the item.
+- **Bell in the sidebar footer** with an unread count. `Ctrl+Shift+N` opens the feed.
+- **Board badge**: the count of tasks blocked on you, in red, next to "Board". The same count goes on the taskbar or dock icon where the platform allows.
+
+**The feed**
+
+- A list, newest first, with unread items in bold.
+- `Enter` opens the item and marks it read. `x` dismisses. "Mark all read" clears the count.
+- An Action notification resolves by itself when its cause goes away. If you merge the PR on GitHub, the "Ready to merge" item is marked done.
+
+**Controlling the noise**
+
+- **Per kind**, in Settings: in-app, OS toast, or off.
+- **Do not disturb**: a toggle in the bell menu, with "for 1 hour" and "until tomorrow". Notifications still land in the feed.
+- **Quiet hours**: a daily time range in config.
+- **Grouping**: several notifications for one row within 30 seconds become one toast ("3 new review comments on #482").
+- **No repeats**: one cause produces one notification, even after a restart.
+
+## The merge-ready flow
+
+1. The provider emits `PrMergeReady` for a tracked PR.
+2. The engine creates a Merge task on the row, assigned to you. It lands in the Blocked column.
+3. The engine raises a "Ready to merge" notification.
+4. You press Merge on the toast, the task or the feed. pabrica asks the provider to merge.
+5. The provider reports `PrMerged`. The Merge task closes and a cleanup task is queued for an agent.
+
+If you press "Not yet", the task stays and the notification is snoozed until the PR changes again. pabrica never merges without your click (decision D11).
+
+## Key types
+
+```rust
+// core
+pub struct Notification {
+    pub id: NotificationId,
+    pub kind: NotificationKind,
+    pub level: Level,                 // Action | Warning | Info
+    pub title: String,
+    pub body: String,
+    pub target: Option<EntityRef>,
+    pub actions: Vec<NotificationAction>,
+    pub dedupe_key: String,           // e.g. "merge-ready:github:github.com/owner/repo#482@<sha>"
+    pub created_at: Timestamp,
+    pub read_at: Option<Timestamp>,
+    pub resolved_at: Option<Timestamp>,
+}
+
+pub enum NotificationKind {
+    MergeReady, AgentQuestion, AgentPermission, HumanReviewReady, Mention,
+    Reminder, AgentFailed, IntegrationProblem, WorkItemChanged, RowClosed, Custom,
+}
+
+pub struct NotificationAction { pub label: String, pub command: Command }
+
+/// Decides whether to toast, and where, from settings, do-not-disturb and focus state. Pure.
+pub fn route(n: &Notification, prefs: &NotifyPrefs, state: &NotifyState, now: Timestamp) -> Delivery;
+pub struct Delivery { pub in_app: bool, pub os_toast: bool }
+
+// protocol
+pub enum Command {
+    NotificationList { unread_only: bool, limit: u32 },
+    NotificationRead { ids: Vec<NotificationId> }, NotificationDismiss { id: NotificationId },
+    NotificationSnooze { id: NotificationId, until: Timestamp },
+    Notify { title: String, body: String, target: Option<EntityRef> },  // `pabrica api notify`
+    DndSet { until: Option<Timestamp> },
+    // ...
+}
+pub enum Event { Notified(Notification, Delivery), NotificationsChanged, /* ... */ }
+```
+
+```rust
+// pabrica-orchestrator
+pub trait OsNotifier: Send + Sync {
+    fn show(&self, n: &Notification) -> Result<(), NotifyError>;
+}
+```
+
+## Rules
+
+- **The engine raises notifications**, never the UI. That keeps them working for API clients and in headless tests.
+- **An action is a `Command`**, so a toast button does exactly what the same button on the board does.
+- **Dedupe** is by `dedupe_key`, checked in the store.
+- **`pabrica api notify`** lets an agent or a script raise a `Custom` notification.
+- **OS toasts** use a cross-platform notification crate behind `OsNotifier`. The implementer checks its Windows action-button support with context7; where buttons are not supported, a click opens the item.
+
+## Acceptance criteria
+
+1. Each trigger in the table produces one notification with the right level, target and actions (engine test with fakes).
+2. The same cause never notifies twice, including after a restart.
+3. `route` is tested for: per-kind off, do not disturb, quiet hours, focused window.
+4. Merge from a toast merges the PR, closes the Merge task and queues cleanup.
+5. A notification resolves by itself when its cause is gone.
+6. Three events on one row within 30 seconds produce one grouped toast.
+7. The sidebar badge equals the number of tasks blocked on you.
+8. A fake `OsNotifier` records calls, so no test shows a real toast.
+
+## Status
+
+Not started.

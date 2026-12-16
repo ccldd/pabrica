@@ -1,0 +1,113 @@
+# Theming
+
+## What it does
+
+pabrica's look comes from theme files. Each theme is one YAML file in `~/.config/pabrica/themes/`. You pick one in Settings, and a Claude session can write a new one through the API or by saving a file. Changes show immediately.
+
+## Behaviour the user sees
+
+- **Two built-in themes**, `pabrica-dark` and `pabrica-light`, are embedded in the executable and always available.
+- **Any `*.yaml` in the themes folder** appears in the theme picker by its `name`.
+- **Switch themes** in Settings, from the palette ("Theme: ..."), or with `pabrica api theme.set`.
+- **Live reload**: saving a theme file repaints the open window. A new file appears in the picker without a restart.
+- **A bad theme does no harm.** Missing colours fall back to the base theme. A file that does not parse is listed with its error and cannot be selected.
+- **Follow the system**: set `app.theme` to `{ light: pabrica-light, dark: pabrica-dark }` and the app follows the OS appearance.
+
+## Theme file
+
+```yaml
+name: Harbour Night
+appearance: dark          # dark | light
+extends: pabrica-dark     # optional; any missing key comes from here
+font:
+  ui: "Inter"
+  mono: "JetBrains Mono"
+  size: 14
+colors:
+  background: "#0f1419"
+  surface: "#161c24"
+  border: "#263040"
+  text: "#d6dde6"
+  text_muted: "#8a96a6"
+  accent: "#4aa8ff"
+  selection: "#1d3a5c"
+status:
+  waiting: "#8a96a6"
+  in_progress: "#4aa8ff"
+  blocked: "#ff5c5c"      # the red for "needs you"
+  closed: "#5fbf7a"
+pr:
+  draft: "#8a96a6"
+  open: "#5fbf7a"
+  approved: "#4aa8ff"
+  changes_requested: "#ffb454"
+  merged: "#b48cff"
+  checks_failed: "#ff5c5c"
+terminal:
+  foreground: "#d6dde6"
+  background: "#0f1419"
+  ansi: ["#1c2330", "#ff5c5c", "#5fbf7a", "#ffb454", "#4aa8ff", "#b48cff", "#56c8d8", "#d6dde6",
+         "#56627a", "#ff8080", "#8fdca4", "#ffd08a", "#86c5ff", "#cfb3ff", "#8ee3ee", "#ffffff"]
+```
+
+Colours are `#rrggbb` or `#rrggbbaa`. `docs/api.md` documents every key so an LLM can write a full theme.
+
+## Key types
+
+In `pabrica-config` (file format, loading, watching):
+
+```rust
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Theme {
+    pub name: String, pub appearance: Appearance, pub extends: Option<String>,
+    pub font: FontSpec, pub colors: BaseColors, pub status: StatusColors,
+    pub pr: PrColors, pub terminal: TerminalColors,
+}
+
+pub struct ThemeInfo { pub name: String, pub appearance: Appearance, pub source: ThemeSource,
+    pub error: Option<String> }
+pub enum ThemeSource { BuiltIn, File(PathBuf) }
+
+pub trait ThemeApi: Send + Sync {
+    fn list(&self) -> Vec<ThemeInfo>;
+    fn load(&self, name: &str) -> Result<Theme, ThemeError>;   // resolves `extends`
+    fn save(&self, theme: &Theme) -> Result<PathBuf, ThemeError>; // writes <slug>.yaml
+    fn watch(&self) -> flume::Receiver<ThemeChange>;
+}
+```
+
+In `pabrica-ui/src/theme.rs` (applying it):
+
+```rust
+/// Maps a pabrica Theme onto gpui-component's theme and stores the extra
+/// pabrica colours (status, pr, terminal) as a GPUI global.
+pub fn apply_theme(theme: &Theme, cx: &mut App);
+
+pub struct PabricaColors { pub status: StatusColors, pub pr: PrColors, pub terminal: TerminalColors }
+impl Global for PabricaColors {}
+```
+
+Protocol commands: `ThemeList`, `ThemeGet { name }`, `ThemeSet { name }`, `ThemeSave(Theme)`. The engine sends `Event::ThemeChanged(Theme)` when the active theme changes or its file is saved.
+
+## Rules
+
+- **Views never hard-code a colour.** They read gpui-component's theme or `PabricaColors`.
+- **`extends` resolves at load time**, at most four levels deep, and a cycle is an error.
+- **The mapping to gpui-component** is one function. The implementer checks the kit's current theme API with context7 and derives hover, active and disabled shades from the base colours when the file does not set them.
+- **Saving a built-in name** writes a file that shadows the built-in. Deleting the file restores it.
+- **Fonts** that are not installed fall back to the platform default, with a warning in Settings.
+
+## Acceptance criteria
+
+1. Both built-in themes load with no file on disk.
+2. A theme file with only `name`, `appearance` and one colour loads, with the rest from the base theme.
+3. Saving a theme file repaints the open window within one second.
+4. A file that does not parse is listed with an error and cannot be selected.
+5. An `extends` cycle is reported as an error.
+6. `theme.save` followed by `theme.set` from the CLI changes the running app.
+7. Blocked cards use `status.blocked` in every theme, and both built-in themes meet a 4.5:1 contrast ratio for text on background.
+8. A search of `pabrica-ui` finds no colour literal outside `theme.rs`.
+
+## Status
+
+Not started.

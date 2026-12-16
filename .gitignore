@@ -1,0 +1,4 @@
+/target
+*.db
+*.db-*
+.claude/settings.local.json

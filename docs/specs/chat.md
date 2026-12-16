@@ -1,0 +1,103 @@
+# Ask Claude chat
+
+## What it does
+
+A global "Ask Claude" button opens a chat with Claude that already knows what is on your screen. You can ask about the whole board ("what is blocked on me?") or about the thing in front of you ("why is this check failing?"). Claude answers by calling the pabrica API, and it can make changes when you ask.
+
+## Behaviour the user sees
+
+- **Open it** with the sidebar button or `Ctrl+J`, from any page. It slides in as a panel on the right and does not replace the page.
+- **A context chip** above the input shows what Claude will see: "Board, 3 filters", "PR #482 fix-login", "Todo: Send KPIs". Click the `x` on the chip to ask without context.
+- **Context follows you.** Each message you send carries the screen as it is at that moment, so you can move to another PR and ask a follow-up about it.
+- **Answers stream in** as markdown. Rows, tasks, PRs and todos that Claude mentions are links that open in pabrica.
+- **Tool use is visible.** A collapsed line shows each API call Claude made, such as `board.get {"filter":{"blocked":true}}`.
+- **Read actions run freely.** Changes (create, update, close, config and theme changes) show a confirm card with the exact call, unless you turn on "Allow changes without asking" for the chat.
+- **Chats are kept.** A list at the top of the panel shows past chats. `Ctrl+Shift+J` starts a new one. A chat resumes after an app restart.
+- **A chat does not use an agent slot**, so it works while every agent is busy.
+- **"Turn into row"** on any answer creates a row or a task from it.
+
+**Examples**
+
+| You are looking at | You ask | Claude does |
+|---|---|---|
+| Board | "What is blocking on me?" | Calls `board.get` with the blocked and assigned-to-me filters and lists the tasks with links |
+| A PR pane | "Summarise the open review threads" | Reads the PR detail from context, calls `pr.get` for the rest |
+| A feature row | "Split this into backend and frontend rows" | Proposes two `row.create` calls for you to confirm |
+| Todo page | "Remind me to follow up with Sam on Friday" | Calls `todo.create` and `reminder.set` |
+| Settings | "Make me a theme like Solarized" | Calls `theme.save` then `theme.set` |
+
+## How it works
+
+A chat is a Claude Code session run by the same driver as agent sessions (`agents-claude.md`), with `task_id: None`.
+
+1. The UI builds a `ScreenContext` from the current page.
+2. It sends `ChatSend { chat, text, context }`.
+3. The engine starts or resumes the chat's session in a scratch folder. For a row with a repo, the working folder is that row's workspace, read-only by instruction.
+4. The system prompt tells Claude it is the pabrica assistant, that `pabrica api docs` explains the API, and that changes need the human's confirmation unless allowed.
+5. The context goes in as a fenced JSON block at the top of the user message.
+6. Assistant text and tool calls stream back as `Event::ChatDelta`.
+
+The model for chat is `agents.chat_model` in config, default `opus`.
+
+## Key types
+
+```rust
+// core
+pub struct ScreenContext {
+    pub page: Page,                       // Board | Todo | History | Settings
+    pub focus: Option<EntityRef>,         // the open detail pane, if any
+    pub selection: Vec<EntityRef>,
+    pub board_filter: Option<BoardFilter>,
+    pub summary: String,                  // short text of what is visible, capped at 4,000 characters
+    pub detail: Option<serde_json::Value>,// the focused item's snapshot: row + tasks, PR detail, todo...
+}
+
+pub struct Chat { pub id: ChatId, pub title: String, pub session: SessionId,
+    pub allow_writes: bool, pub updated_at: Timestamp }
+
+pub struct ChatMessage { pub id: MessageId, pub chat: ChatId, pub role: ChatRole,
+    pub text_md: String, pub tool_calls: Vec<ToolCallView>, pub context_label: Option<String>,
+    pub at: Timestamp }
+
+// protocol
+pub enum Command {
+    ChatList, ChatCreate, ChatGet { id: ChatId },
+    ChatSend { chat: ChatId, text: String, context: Option<ScreenContext> },
+    ChatConfirm { chat: ChatId, call_id: String, allow: bool },
+    ChatStop { chat: ChatId }, ChatDelete { id: ChatId },
+    ChatSetAllowWrites { chat: ChatId, allow: bool },
+    AppScreen,                            // -> ScreenContext, also exposed as `app.screen`
+    // ...
+}
+pub enum Event { ChatDelta { chat: ChatId, delta: ChatDeltaKind }, /* ... */ }
+```
+
+```rust
+// pabrica-ui: every page says what it shows
+pub trait ProvidesContext {
+    fn screen_context(&self, cx: &App) -> ScreenContext;
+}
+```
+
+## Rules
+
+- **Confirmation uses the permission flow.** A write call from a chat session arrives as a permission request. The engine checks the method against a read-only list and auto-allows reads.
+- **Merging always asks**, even with "Allow changes without asking" on (decision D11).
+- **Context size**: the context policy from `agents-claude.md` applies. Only the newest `ScreenContext` is sent in full; older ones are dropped from the prompt.
+- **Privacy**: tokens and secret values are never part of a `ScreenContext`.
+- **Every page implements `ProvidesContext`.** A page that forgets falls back to its name only.
+
+## Acceptance criteria
+
+1. With the fake driver, sending a message produces a streamed answer in the panel.
+2. The `ScreenContext` for each page is tested: board with filters, row detail, PR pane, todo editor, settings.
+3. Asking "what is blocked on me" with the real CLI leads to a `board.get` call (opt-in test).
+4. A write call shows a confirm card, and Deny stops it.
+5. A chat resumes with its history after an app restart.
+6. A running chat does not reduce the number of agents the orchestrator starts.
+7. Links in answers open the right item.
+8. No secret value appears in any context payload.
+
+## Status
+
+Not started.

@@ -1,0 +1,110 @@
+# Orchestrator
+
+## What it does
+
+The orchestrator is the engine. It owns the command loop, decides which agent works on which task, prepares an isolated workspace, starts Claude sessions, and turns integration events into tasks. It is deterministic code and runs headless in tests.
+
+## Behaviour the user sees
+
+- **New rows are picked up without being told**, unless the row is on hold or the queue is paused.
+- **Agents finish the top row first.** They do not start a third row while two are in flight (`max_active_rows`).
+- **Never more than `max_parallel_agents` sessions run at once.**
+- **Two agents never edit the same checkout.** Each row has its own worktree and branch.
+- **A task that needs you turns red** and the agent's slot is freed for other work.
+- **After a restart**, interrupted sessions resume where they stopped.
+- **Pause / resume** the whole queue from the sidebar or with `orchestrator.pause`.
+
+## The scheduling pass
+
+The pass runs on every engine event and on a 5 second tick. It is a pure function so it can be unit tested.
+
+```rust
+pub struct SchedInput<'a> {
+    pub rows: &'a [Row], pub tasks: &'a [Task], pub agents: &'a [Agent],
+    pub sessions: &'a [Session], pub limits: Limits, pub paused: bool,
+}
+pub struct Limits { pub max_parallel_agents: usize, pub max_active_rows: usize }
+pub struct Assignment { pub task: TaskId, pub agent: AgentId, pub model: String, pub session: SessionPlan }
+pub enum SessionPlan { Fresh, Resume(SessionId) }
+
+pub fn plan(input: &SchedInput) -> Vec<Assignment>;
+```
+
+1. **Ready tasks**: status Waiting, all `depends_on` closed, row open and not on hold, row dependencies closed, assignee is not me.
+2. **Order**: (a) rows with a started task before untouched rows, (b) row rank, (c) repair kinds first: `ResolveConflict`, `UpdateBranch`, `FixCi`, `FixTests`, `AddressComment`, cleanup, then pipeline kinds, (d) oldest first.
+3. **Focus rule**: skip a task in an untouched row while the count of rows in flight is at `max_active_rows`. A row is in flight when it has a task In progress or Blocked on an agent question.
+4. **Row write lock**: skip a task where `writes_worktree(kind)` is true and another writing task in the row is In progress.
+5. **Capacity**: stop when running sessions plus new assignments reach `max_parallel_agents`.
+6. **Agent match**: the task's assignee if set and idle; otherwise the first idle enabled agent with `role_for(kind)`; otherwise an idle `Dynamic` agent.
+7. **Model**: the agent's fixed model, or the dynamic table in `agents-claude.md`.
+8. **Session plan**: `Resume` for repair tasks when the row's develop session is under the context threshold, and for interrupted sessions; otherwise `Fresh`.
+
+## Workspaces
+
+```rust
+#[async_trait]
+pub trait Workspaces: Send + Sync {
+    async fn ensure(&self, row: &Row, repo: &RepoConfig) -> Result<PathBuf, WorkspaceError>;
+    async fn remove(&self, row: &Row) -> Result<(), WorkspaceError>;
+}
+```
+
+| Isolation | What `ensure` does |
+|---|---|
+| `worktree` (default) | `git worktree add <data>/worktrees/<repo>/<row-slug> -b pabrica/<row-slug>` from the default branch |
+| `clone` | A full clone in the same place |
+| `in_place` | Uses the repo path as is; only one row per repo may be in flight |
+
+PR review rows check out the PR head in a detached worktree. Rows with no repo run in a scratch folder. The `CleanupMerged` task ends with `remove`.
+
+## Events to tasks
+
+The engine receives `IntegrationEvent`s from the poller, finds the row by `PrRef` or `WorkItemRef`, calls `core::tasks_for_event`, stores the new tasks and raises notifications. It also:
+
+- **Links a PR** to a row when a PR appears on the row's branch.
+- **Links a work item** when the PR title or body has `AB#<id>`.
+- **Creates a PR review row** for a new review request when `auto_track_review_requests` is on.
+- **Closes rows** when `core::row_should_close` is true. Open tasks on a merged PR review row are cancelled.
+- **Supersedes** stale repair tasks, for example a Fix CI task when a newer commit goes green.
+
+## Session outcomes
+
+| Driver event | Engine action |
+|---|---|
+| Agent calls `task.complete` | Close task, store artifacts, re-plan |
+| Agent calls `task.block` or asks a question | Task to Blocked with the question, assignee stays, slot freed |
+| Permission request | Task to Blocked with `PermissionRequest` |
+| Turn ends with no report | Task to Blocked, `Question` with the last message |
+| Process error | Retry once with `--resume`, then Blocked with `AgentFailed` |
+| You answer | Task back to In progress, session resumes when a slot is free |
+
+## Engine entry point
+
+```rust
+pub struct EngineDeps {
+    pub store: Arc<dyn StoreApi>, pub config: Arc<dyn ConfigApi>,
+    pub providers: Vec<Arc<dyn Provider>>, pub driver: Arc<dyn AgentDriver>,
+    pub workspaces: Arc<dyn Workspaces>, pub clock: Arc<dyn Clock>,
+}
+pub struct Engine;
+impl Engine {
+    /// Spawns the loop on the current tokio runtime and returns the handle.
+    pub fn start(deps: EngineDeps) -> EngineHandle;
+}
+```
+
+One task owns all mutable state and handles `Command`s in order, so there are no locks around the domain.
+
+## Acceptance criteria
+
+1. `plan` tests cover: priority order, started-row preference, the focus cap, the WIP cap, the row write lock, role matching, dynamic agents, hold and pause.
+2. With fake driver and store, a new feature row runs research to human review with no input, then stops Blocked on me.
+3. Two rows in one repo get two worktrees on two branches.
+4. A simulated `CiFailed` event produces one Fix CI task; a repeat of the same event produces none.
+5. A merged PR creates a cleanup task, then the row closes and the worktree is removed.
+6. Killing the engine mid-session and restarting resumes the session with the stored Claude session id.
+7. No test needs a window, a network or a real `claude` binary.
+
+## Status
+
+Not started.

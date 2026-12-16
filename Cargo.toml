@@ -1,0 +1,58 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+repository = "https://github.com/ccldd/pabrica"
+
+[workspace.dependencies]
+# GPUI moves fast: keep these three pinned together.
+gpui = "=0.3.0"
+gpui_platform = "=0.3.0"
+gpui-component = "=1.0.0"
+
+anyhow = "1"
+thiserror = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tokio = { version = "1", features = ["full"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+clap = { version = "4", features = ["derive"] }
+
+pabrica-core = { path = "crates/pabrica-core" }
+pabrica-store = { path = "crates/pabrica-store" }
+pabrica-config = { path = "crates/pabrica-config" }
+pabrica-integrations = { path = "crates/pabrica-integrations" }
+pabrica-agents = { path = "crates/pabrica-agents" }
+pabrica-orchestrator = { path = "crates/pabrica-orchestrator" }
+pabrica-api = { path = "crates/pabrica-api" }
+pabrica-ui = { path = "crates/pabrica-ui" }
+
+[package]
+name = "pabrica"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Keyboard-first desktop board for running Claude Code agents against GitHub, GitLab and Azure DevOps work"
+
+[[bin]]
+name = "pabrica"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+pabrica-ui.workspace = true
+pabrica-core.workspace = true
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true

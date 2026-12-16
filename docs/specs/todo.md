@@ -1,0 +1,107 @@
+# Todo page
+
+## What it does
+
+The Todo page is your personal list. A todo has a title, a markdown body that can hold images and mermaid diagrams, an optional due date, reminders, and links to anything else in pabrica. It is separate from the board: todos are quick notes to yourself, and rows are work with tasks (decision D17).
+
+## Behaviour the user sees
+
+**The list**
+
+- **Sections**: Overdue, Today, Upcoming, No date, Done (collapsed).
+- **Each line** shows a checkbox, the title, the due date, a bell when a reminder is set, and chips for its links.
+- **Quick add** (`n`): type a title and press `Enter`. Natural dates in the title set the due date: "Send KPIs fri 3pm" is due Friday at 15:00. The parsed date shows as a chip you can remove.
+- **Keys**: `x` done, `e` edit, `d` set due date, `r` add reminder, `s` snooze, `l` add link, `Delete` remove (with undo), `/` filter.
+- **The sidebar shows a count** of overdue and due-today todos next to "Todo".
+
+**The editor**
+
+- **Split view**: markdown source on the left, rendered preview on the right. `Ctrl+E` toggles source only, preview only, or both.
+- **Markdown**: headings, lists, task lists, tables, code blocks and links, rendered by gpui-component's markdown view.
+- **Images**: paste from the clipboard or drop a file. The image is copied to `<data>/attachments/<todo-id>/` and inserted as `![](attachment://<file>)`.
+- **Mermaid**: a fenced `mermaid` block renders as a diagram in the preview. If rendering fails, the code block shows with the error and an "Open rendered in browser" button (decision D23).
+- **Diagrams and images open in a lightbox** on click: drag to pan, wheel to zoom, `Esc` to close.
+
+**Links**
+
+- A todo can link to a row, a task, a PR, a work item, another todo or a URL.
+- **Add a link** with `l`, which opens the search palette in pick mode, or by pasting a PR or work item URL.
+- **Links work both ways**: a row's Overview tab lists the todos that link to it.
+- **"Promote to row"** turns a todo into a personal row and links the two.
+
+**Reminders**
+
+- A todo can have several reminders. Each is a date and time, or an offset before the due date ("1 hour before").
+- **When a reminder fires** you get an OS notification and an in-app one. Its actions are Open, Done and Snooze (10 minutes, 1 hour, tomorrow 9:00).
+- **Reminders missed while the app was closed** fire once at the next start, marked "missed".
+- **An overdue todo** is highlighted and counted in the sidebar until done or rescheduled.
+
+## Key types
+
+```rust
+// core
+pub struct Todo {
+    pub id: TodoId,
+    pub title: String,
+    pub body_md: String,
+    pub due_at: Option<Timestamp>,
+    pub done_at: Option<Timestamp>,
+    pub links: Vec<EntityRef>,
+    pub order: i64,
+    pub created_at: Timestamp,
+    pub updated_at: Timestamp,
+}
+
+pub struct Reminder {
+    pub id: ReminderId,
+    pub todo_id: TodoId,
+    pub when: ReminderWhen,
+    pub fired_at: Option<Timestamp>,
+    pub snoozed_until: Option<Timestamp>,
+}
+pub enum ReminderWhen { At(Timestamp), BeforeDue { minutes: u32 } }
+
+/// Reminders that should fire now. Pure, so it is easy to test with a fake clock.
+pub fn due_reminders(todos: &[Todo], reminders: &[Reminder], now: Timestamp) -> Vec<ReminderId>;
+
+/// Pulls a date out of quick-add text. Returns the cleaned title and the date.
+pub fn parse_quick_add(text: &str, now: Timestamp, tz: Tz) -> (String, Option<Timestamp>);
+
+// protocol
+pub enum Command {
+    TodoList { filter: TodoFilter }, TodoCreate(NewTodo), TodoUpdate { id: TodoId, patch: TodoPatch },
+    TodoDone { id: TodoId, done: bool }, TodoDelete { id: TodoId },
+    TodoPromote { id: TodoId },
+    ReminderSet { todo: TodoId, when: ReminderWhen }, ReminderSnooze { id: ReminderId, until: Timestamp },
+    ReminderDelete { id: ReminderId },
+    AttachmentAdd { todo: TodoId, name: String, bytes: Vec<u8> },
+    // ...
+}
+```
+
+```rust
+// pabrica-ui/src/markdown.rs
+pub trait MermaidRenderer: Send + Sync {
+    fn render_svg(&self, source: &str, theme: &Theme) -> Result<String, MermaidError>;
+}
+pub struct MarkdownPane { /* wraps gpui-component markdown; resolves attachment:// and mermaid blocks */ }
+```
+
+The engine checks `due_reminders` on a 30 second timer and after any todo change. A fired reminder becomes a `Notification` (see `notifications.md`). Todo titles and bodies are in the search index.
+
+`MarkdownPane` is shared: the board's detail pane, PR pane and chat use it too.
+
+## Acceptance criteria
+
+1. Create, edit, complete, reorder and delete work from the keyboard, and delete can be undone.
+2. `parse_quick_add` handles: "today", "tomorrow", weekday names, "fri 3pm", "in 2 days", an ISO date, and text with no date.
+3. A pasted image is stored under the attachments folder and shows in the preview after a restart.
+4. A valid mermaid flowchart renders; an invalid one shows the fallback without crashing.
+5. `due_reminders` is tested for: exact time, before-due offset, snooze, already fired, and missed while closed.
+6. A link to a row shows on the todo and on the row.
+7. `pabrica api todo.create` with a due date and reminder produces the same result as the UI.
+8. Deleting a todo deletes its reminders and attachments.
+
+## Status
+
+Not started.

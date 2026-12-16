@@ -1,0 +1,98 @@
+# Store and global search
+
+## What it does
+
+`pabrica-store` keeps everything in one SQLite file. It runs migrations, indexes text for global search with FTS5, and holds the HTTP cache the integrations use. Global search is the command palette: one box that finds rows, tasks, todos, agents, PRs, work items and commands.
+
+## Behaviour the user sees
+
+- **`Ctrl+K` opens the palette** from anywhere. Results appear as you type, with no wait, because they come from the local index.
+- **Results are grouped**: Board (rows and tasks), Todos, Agents and sessions, Pull requests, Work items, Artifacts and decisions, Commands.
+- **Remote results arrive after local ones.** GitHub, GitLab and ADO searches run in the background and append under "From GitHub" and so on. They are cached for 5 minutes.
+- **Prefixes narrow the search**: `>` commands, `#` PRs and work items by number, `@` agents, `t:` todos.
+- **`Enter` opens the result** and records a history entry. `Ctrl+Enter` opens a remote result in the browser.
+- **Commands** in the palette include every board action, page navigation, theme switch and "Ask Claude".
+- **Nothing is lost on restart**: rows, sessions, history, filters and cached remote data are all in the database.
+
+## Storage
+
+- **File**: `<data>/pabrica.db`, in WAL mode, with foreign keys on.
+- **Driver**: `rusqlite` with the `bundled` feature, so no system SQLite is needed and FTS5 is always present.
+- **Threading**: one writer connection on a dedicated thread, reached through a channel. Reads use a small pool. The async API never blocks the engine loop.
+- **Migrations**: numbered SQL files embedded in the binary, applied in order inside a transaction, tracked by `PRAGMA user_version`. A newer database than the binary makes the app refuse to start, with a clear message.
+
+| Table | Holds |
+|---|---|
+| `rows`, `tasks`, `task_deps`, `row_deps` | The board |
+| `agents`, `sessions`, `session_events` | Roster, sessions, transcript events |
+| `artifacts`, `decisions` | Row outputs |
+| `todos`, `reminders`, `links`, `attachments` | Todo page and links between entities |
+| `history` | Things you opened |
+| `notifications` | Notification feed |
+| `pr_snapshots`, `work_item_snapshots`, `remote_details` | Cached remote state |
+| `events_seen` | Integration event keys, for dedupe |
+| `http_cache` | URL, ETag, Last-Modified, body, fetched time |
+| `kv` | Small state: filters, window size, poll cursors |
+| `search_index` | FTS5 virtual table |
+
+## Key types
+
+```rust
+#[async_trait]
+pub trait StoreApi: Send + Sync {
+    async fn board(&self, filter: &BoardFilter) -> Result<Vec<(Row, Vec<Task>)>, StoreError>;
+    async fn upsert_row(&self, row: &Row) -> Result<(), StoreError>;
+    async fn upsert_task(&self, task: &Task) -> Result<(), StoreError>;
+    async fn upsert_session(&self, s: &Session) -> Result<(), StoreError>;
+    async fn append_session_event(&self, id: SessionId, ev: &AgentEventRecord) -> Result<(), StoreError>;
+    async fn mark_event_seen(&self, key: &str) -> Result<bool, StoreError>; // false if already seen
+    async fn search(&self, q: &SearchQuery) -> Result<Vec<SearchHit>, StoreError>;
+    // ...one small method group per table
+}
+
+pub trait HttpCache: Send + Sync {
+    fn get(&self, key: &str) -> Option<CacheEntry>;
+    fn put(&self, key: &str, entry: CacheEntry);
+}
+pub struct CacheEntry { pub etag: Option<String>, pub last_modified: Option<String>,
+    pub body: Vec<u8>, pub fetched_at: Timestamp }
+
+pub struct Store;
+impl Store {
+    pub fn open(path: &Path) -> Result<Store, StoreError>;      // runs migrations
+    pub fn open_in_memory() -> Result<Store, StoreError>;       // for tests
+}
+
+// core
+pub struct SearchQuery { pub text: String, pub kinds: Vec<SearchKind>, pub limit: u32 }
+pub struct SearchHit { pub target: EntityRef, pub kind: SearchKind, pub title: String,
+    pub snippet: String, pub score: f32 }
+```
+
+## Search index
+
+- **One FTS5 table**: `search_index(kind, ref_id UNINDEXED, title, body)` with the `unicode61` tokenizer and prefix indexes for 2 and 3 characters.
+- **Kept current by the store**: every upsert of an indexed entity rewrites its index line in the same transaction.
+- **Indexed**: rows, tasks, todos, artifacts, decisions, agents, cached PR titles and bodies, cached work item titles and descriptions.
+- **Ranking**: `bm25` with title weighted above body, then a boost for open items and recently viewed ones.
+- **Query handling**: user text is escaped and each word gets a prefix match, so `merg conf` finds "merge conflict".
+
+The palette calls `Command::Search` for local hits and `Command::SearchRemote` for provider hits. Remote hits are stored in `remote_details`, so the next search finds them locally.
+
+## Cache upkeep
+
+`http_cache` entries unused for 30 days are deleted at startup. Session events of closed rows older than 90 days are trimmed. Both limits are config values.
+
+## Acceptance criteria
+
+1. A new database migrates to the latest version; an old one upgrades without data loss (tested with a version 1 fixture).
+2. Every `StoreApi` method has a round-trip test on an in-memory database.
+3. Search over 10,000 indexed items returns in under 20 ms.
+4. Prefix, multi-word and quoted searches work, and odd input such as `"` or `*` never causes an SQL error.
+5. Updating or deleting an entity updates the index in the same transaction.
+6. `mark_event_seen` returns `false` on a repeat key.
+7. The palette is fully usable from the keyboard.
+
+## Status
+
+Not started.

@@ -1,0 +1,87 @@
+# Embedded terminal
+
+## What it does
+
+The task detail pane can show the task's Claude Code session in a real terminal. You take over the session, type to Claude directly, then hand it back to the agent. This removes the trip to a separate terminal window.
+
+## Behaviour the user sees
+
+- **Session tab (default)** shows the transcript of the headless session: assistant text, tool calls, a reply box, and Allow / Deny on permission requests.
+- **"Take over in terminal"** opens the Terminal tab. pabrica pauses the headless driver and runs `claude --resume <id>` in a pseudo-terminal (PTY) in the row's workspace.
+- **The terminal behaves like a normal one**: colours, cursor, scrollback, resize, copy with `Ctrl+Shift+C`, paste with `Ctrl+Shift+V`. All other keys go to Claude while the terminal has focus. `Ctrl+Shift+Esc` returns focus to the app.
+- **"Hand back to agent"**, or closing the tab, ends the PTY. The session goes back to the orchestrator, which resumes it headless when a slot is free.
+- **While you hold a session** its task shows In progress with your avatar next to the agent's, and it counts against the work-in-progress limit.
+- **A plain shell** can be opened in the row's workspace from the row detail (`Ctrl+T`), for a quick `git status`.
+
+Only one process drives a session at a time. That is why takeover pauses the headless driver first.
+
+## Key types and interfaces
+
+Engine side, in `pabrica-agents/src/pty.rs`:
+
+```rust
+pub struct PtySpec {
+    pub program: String,          // "claude" or the user's shell
+    pub args: Vec<String>,        // ["--resume", "<id>"]
+    pub cwd: PathBuf,
+    pub size: PtySize,            // rows, cols
+    pub env: Vec<(String, String)>,
+}
+
+pub struct PtyHandle {
+    pub output: flume::Receiver<Vec<u8>>,
+    pub input: flume::Sender<PtyInput>,
+}
+pub enum PtyInput { Bytes(Vec<u8>), Resize(PtySize), Kill }
+
+pub fn spawn_pty(spec: PtySpec) -> Result<PtyHandle, PtyError>;  // portable-pty
+```
+
+Protocol, in `core::protocol`:
+
+```rust
+pub enum Command {
+    TerminalOpen { target: TerminalTarget, size: PtySize },  // -> Reply::Terminal(TerminalId)
+    TerminalInput { id: TerminalId, bytes: Vec<u8> },
+    TerminalResize { id: TerminalId, size: PtySize },
+    TerminalClose { id: TerminalId },
+    // ...
+}
+pub enum TerminalTarget { Session(SessionId), Shell { row: RowId } }
+pub enum Event { TerminalOutput { id: TerminalId, bytes: Vec<u8> }, TerminalExited { id: TerminalId }, /* ... */ }
+```
+
+UI side, in `pabrica-ui/src/terminal/`:
+
+```rust
+pub struct TerminalView { /* engine, id, parser: vt100::Parser, focus */ }
+impl TerminalView {
+    pub fn open(engine: EngineHandle, target: TerminalTarget, cx: &mut Context<Self>) -> Self;
+}
+```
+
+- The view feeds `TerminalOutput` bytes to a `vt100::Parser` and paints the screen grid with a monospace font and the theme's terminal colours.
+- Key events are encoded to bytes (including arrows, function keys and bracketed paste) and sent as `TerminalInput`.
+- A size change of the pane sends `TerminalResize`.
+- Subscribers ask for `Topics::terminal(id)`, so terminal bytes are not sent to anyone else.
+
+## Takeover sequence
+
+1. The UI sends `TerminalOpen { target: Session(id) }`.
+2. The engine interrupts the headless driver at the next safe point and waits for it to exit, up to 5 seconds, then stops it.
+3. The engine sets the session state to `Interactive` and spawns the PTY.
+4. On `TerminalClose` or PTY exit, the session becomes `Idle`. If its task is still open, the scheduler resumes it with "The human took over for a while. Check the current state and continue."
+
+## Acceptance criteria
+
+1. Opening a terminal on a shell target shows a prompt, and typed commands run on Windows and Linux.
+2. Colours, cursor movement and a full-screen program (for example `vim` or Claude's own UI) render correctly.
+3. Resizing the pane resizes the PTY.
+4. Takeover never leaves two processes on one session; a test asserts the driver has exited before the PTY starts.
+5. Handing back resumes the headless session with the same Claude session id.
+6. Closing the app kills every PTY child process.
+7. Scrollback keeps at least 5,000 lines.
+
+## Status
+
+Not started.

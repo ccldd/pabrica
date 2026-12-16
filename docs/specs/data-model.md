@@ -1,0 +1,146 @@
+# Data model
+
+## What it does
+
+`pabrica-core` defines every domain type and the pure rules over them. It does no IO. Every other crate builds on it, and only stream S0 edits it.
+
+## Behaviour the user sees
+
+- **Rows** are the horizontal lanes on the board. Each is one unit of work.
+- **Tasks** are the cards. Each sits in one of four columns and has one assignee.
+- **Agents** appear as people: "Architect", "Developer 1", "me".
+- **Links** let any item point at a PR, a work item, a todo or another row.
+
+## Key types
+
+```rust
+pub struct Row {
+    pub id: RowId,
+    pub kind: RowKind,            // Feature | Bug | PrReview | WorkItem | Personal
+    pub title: String,
+    pub body_md: String,
+    pub state: RowState,          // Open | Closed
+    pub rank: i64,                // lower = higher on the board = higher priority
+    pub hold: bool,               // true: agents must not start it
+    pub parent: Option<RowId>,    // groups rows split from one feature
+    pub depends_on: Vec<RowId>,
+    pub repo: Option<RepoId>,
+    pub branch: Option<String>,
+    pub pr: Option<PrRef>,        // at most one PR per row
+    pub work_item: Option<WorkItemRef>,
+    pub created_at: Timestamp,
+    pub closed_at: Option<Timestamp>,
+}
+
+pub struct Task {
+    pub id: TaskId,
+    pub row_id: RowId,
+    pub kind: TaskKind,
+    pub title: String,
+    pub body_md: String,
+    pub status: TaskStatus,       // Waiting | InProgress | Blocked | Closed
+    pub block: Option<BlockReason>,
+    pub resolution: Option<Resolution>, // Done | Cancelled | Superseded
+    pub assignee: Option<AgentId>,
+    pub depends_on: Vec<TaskId>,
+    pub origin: TaskOrigin,       // Pipeline | Event { key } | Manual | Agent
+    pub session: Option<SessionId>,
+    pub order: i64,
+}
+
+pub enum TaskKind {
+    Research, Plan, Develop, Review, Test, HumanReview,   // feature pipeline
+    Investigate, Fix,                                     // bug pipeline
+    Split, PrSummary, CodeReview,
+    AddressComment, FixCi, FixTests, ResolveConflict, UpdateBranch,
+    Mention, Merge, CleanupReady, CleanupMerged,
+    Manual,
+}
+
+pub enum BlockReason {
+    PermissionRequest { tool: String, detail: String },
+    Question { text: String },
+    HumanReview, MergeDecision, Mention { url: String },
+    AgentFailed { error: String },
+    Manual,
+}
+
+pub struct Agent {
+    pub id: AgentId,
+    pub name: String,
+    pub role: AgentRole,          // Architect | Developer | Reviewer | Tester | Dynamic | Human
+    pub model: ModelPolicy,       // Fixed(String) | Dynamic
+    pub enabled: bool,
+}
+
+pub struct Session {
+    pub id: SessionId,
+    pub claude_session_id: Option<String>,
+    pub task_id: Option<TaskId>,  // None for chat sessions
+    pub agent_id: AgentId,
+    pub cwd: PathBuf,
+    pub model: String,
+    pub state: SessionState,      // Starting | Running | WaitingHuman | Idle | Interactive | Interrupted | Ended
+    pub context_tokens: u64,
+    pub context_limit: u64,
+}
+
+pub enum EntityRef {
+    Row(RowId), Task(TaskId), Todo(TodoId),
+    Pr(PrRef), WorkItem(WorkItemRef), Url(String),
+}
+
+pub struct Artifact { pub id: ArtifactId, pub row_id: RowId, pub task_id: Option<TaskId>,
+    pub kind: ArtifactKind /* Research | Plan | Summary | ReviewReport | File | Link */,
+    pub title: String, pub content_md: String, pub path: Option<PathBuf> }
+
+pub struct Decision { pub id: DecisionId, pub row_id: RowId, pub question: String,
+    pub choice: String, pub why: String, pub made_by: AgentId, pub at: Timestamp }
+```
+
+`Todo`, `Reminder`, `HistoryEntry`, `Notification` and `IntegrationEvent` are defined in their own specs and live in core too.
+
+## Pure rules
+
+```rust
+/// Tasks a new row starts with, each depending on the one before.
+pub fn pipeline_for(kind: RowKind, templates: &PipelineTemplates) -> Vec<NewTask>;
+
+/// The stepper position: phase of the first open pipeline task.
+pub fn derive_phase(row: &Row, tasks: &[Task]) -> Phase;
+
+/// Dynamic tasks for an event, skipping any whose origin key already exists.
+pub fn tasks_for_event(row: &Row, tasks: &[Task], ev: &IntegrationEvent, me: &Identity) -> Vec<NewTask>;
+
+/// Allowed status changes. Rejects e.g. Closed -> InProgress without a reopen.
+pub fn transition(task: &Task, to: TaskStatus, why: TransitionCause) -> Result<Task, RuleError>;
+
+/// True when the row should close: PR merged (or no PR) and no open tasks.
+pub fn row_should_close(row: &Row, tasks: &[Task], pr: Option<&PrSnapshot>) -> bool;
+
+/// Which role a task kind needs, and whether it writes to the worktree.
+pub fn role_for(kind: TaskKind) -> AgentRole;
+pub fn writes_worktree(kind: TaskKind) -> bool;
+```
+
+A task is **Blocked** in exactly two cases: its session is waiting on the human, or it is assigned to me, ready, and its kind is `HumanReview`, `Merge` or `Mention`. `Manual` tasks assigned to me stay in Waiting until I start them, so a personal row is not a wall of red.
+
+Phase mapping: `Research`/`Investigate` show as research, `Plan` as plan, `Develop`/`Fix` as development, `Review` as review, `Test` as test, `HumanReview` as human review. A row with nothing started is proposed. A closed row is complete.
+
+## Protocol
+
+`Command`, `Reply`, `Event`, `Topics` and `EngineHandle` live in `core::protocol`. `Command` is `#[serde(tag = "method", content = "params")]`, so its variant names are the API method names (see `api-cli.md`). `core::fixtures` (feature `fixtures`) provides `FakeEngine` and sample data.
+
+## Acceptance criteria
+
+1. Every type derives `Serialize`, `Deserialize`, `Clone`, `Debug`, `PartialEq`.
+2. `pipeline_for` returns the pipelines in `PLAN.md` and honours template overrides.
+3. `derive_phase` is covered for every row kind, including a reopened task.
+4. `tasks_for_event` creates one task per origin key and never a duplicate.
+5. `transition` rejects illegal moves with a typed error.
+6. The crate has no dependency on tokio, rusqlite, reqwest or gpui.
+7. `FakeEngine` answers `BoardGet` with at least five rows covering every row kind and task status.
+
+## Status
+
+Not started.

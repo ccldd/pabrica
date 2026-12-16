@@ -1,0 +1,115 @@
+# History and the sidebar
+
+## What it does
+
+History remembers what you opened, so you can go back and forth between a board task, a PR and an ADO work item without hunting for them. It feeds two places: the "Recent" list in the left sidebar and the full History page.
+
+This spec also covers the sidebar, because recent items live there.
+
+## Behaviour the user sees
+
+**Sidebar** (modelled on the cc-workspaces sidebar)
+
+- **Pages** at the top: Board, Todo, History, Settings. Each has a shortcut: `Ctrl+1` to `Ctrl+4`.
+- **Badges**: Board shows the count of tasks blocked on you, in red. Todo shows overdue plus due today.
+- **Recent** below the pages: the last 15 distinct things you opened, newest first. Each line has an icon for its kind (row, task, PR, work item, todo), a short title and, for PRs and work items, a state dot.
+- **Pinned** above Recent: right-click a recent item, or press `p`, to pin it. Pinned items stay until unpinned.
+- **Footer**: queue state (running or paused, with a toggle), agents busy out of the limit ("2 / 3"), the "Ask Claude" button and the search button.
+- **Collapse** the sidebar to icons with `Ctrl+B`.
+- **Keyboard**: `Ctrl+0` focuses the sidebar. Arrow keys move, `Enter` opens.
+
+**Back and forward**
+
+- `Alt+Left` and `Alt+Right` move through what you opened in this run, like a browser.
+- `Ctrl+Tab` switches to the previous item, and holding `Ctrl` while pressing `Tab` walks further back.
+
+**History page**
+
+- **A list grouped by day**: Today, Yesterday, then dates.
+- **Each line**: time, kind icon, title, and where it came from (repo, project).
+- **Filter** by kind with chips and by text with `/`.
+- **`Enter` opens** the item in pabrica. `o` opens PRs and work items in the browser.
+- **Clear history** removes everything, or everything older than a date. Pinned items are kept.
+
+**What counts as a visit**
+
+- Opening the detail pane for a row or task.
+- Opening a PR or work item pane, from a row, from search or from a pasted URL.
+- Opening a todo in the editor.
+- A PR or work item you opened without tracking it still appears. From history you can turn it into a row.
+
+Moving the selection across the board with the arrow keys is not a visit. The item has to be opened.
+
+## Key types
+
+```rust
+// core
+pub struct HistoryEntry {
+    pub id: HistoryId,
+    pub target: EntityRef,
+    pub title: String,          // stored, so the entry still reads well if the target is deleted
+    pub subtitle: Option<String>,
+    pub visited_at: Timestamp,
+}
+
+pub struct RecentItem {
+    pub target: EntityRef,
+    pub title: String,
+    pub state: Option<RemoteState>,   // PR or work item state for the dot
+    pub last_visited: Timestamp,
+    pub pinned: bool,
+}
+
+pub struct HistoryFilter { pub kinds: Vec<EntityKind>, pub text: Option<String>,
+    pub before: Option<Timestamp>, pub limit: u32 }
+
+// protocol
+pub enum Command {
+    HistoryRecord { target: EntityRef },
+    HistoryList { filter: HistoryFilter },       // -> Vec<HistoryEntry>, paged by `before`
+    HistoryRecent { limit: u32 },                // -> Vec<RecentItem>, distinct targets, pinned first
+    HistoryPin { target: EntityRef, pinned: bool },
+    HistoryClear { before: Option<Timestamp> },
+    // ...
+}
+```
+
+```rust
+// pabrica-ui
+pub struct Sidebar { /* engine, recent: Vec<RecentItem>, badges, collapsed */ }
+pub struct HistoryPage { /* engine, entries, filter */ }
+
+/// In-memory back/forward stack for this run. Lives in the app shell.
+pub struct NavStack { /* entries: Vec<Route>, cursor: usize */ }
+impl NavStack {
+    pub fn push(&mut self, route: Route);
+    pub fn back(&mut self) -> Option<&Route>;
+    pub fn forward(&mut self) -> Option<&Route>;
+}
+pub enum Route { Board, Todo, History, Settings(Option<SettingsSection>), Entity(EntityRef) }
+```
+
+## Rules
+
+- **The engine resolves the title** when it records a visit, so the UI only sends the `EntityRef`.
+- **Repeat visits within 60 seconds** update the existing entry and do not add a new one.
+- **Recent is distinct by target.** History keeps every visit.
+- **Retention**: entries older than 180 days are deleted at startup. The limit is a config value.
+- **A deleted target** stays in history with its stored title, greyed out, and opening it explains that it is gone.
+- **History entries boost search ranking**, so things you opened lately come first in the palette.
+- **Agent activity is not history.** What agents did is on each row's Timeline tab (decision D20).
+
+## Acceptance criteria
+
+1. Opening a row, a task, a PR, a work item and a todo each adds one entry with the right kind and title.
+2. Reopening the same item within 60 seconds does not add a second entry.
+3. The sidebar's Recent list shows distinct items, newest first, with pinned items on top, and survives a restart.
+4. Back and forward walk the navigation stack correctly, including after opening a new item from the middle of the stack.
+5. An untracked work item opened from search appears in history and can be turned into a row.
+6. The History page pages through 10,000 entries without loading them all at once.
+7. Clear history keeps pinned items.
+8. Every sidebar action works from the keyboard.
+
+## Status
+
+Not started.

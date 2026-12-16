@@ -1,0 +1,106 @@
+# Config and secrets
+
+## What it does
+
+`pabrica-config` loads and saves the YAML config file, watches it for changes, resolves the app's folders, and stores secrets in the operating system keystore. The file is plain YAML so that you, or a Claude session, can edit it by hand.
+
+## Behaviour the user sees
+
+- **Config file**: `$XDG_CONFIG_HOME/pabrica/config.yaml`. When the variable is not set, that is `~/.config/pabrica/config.yaml` on Windows, macOS and Linux alike.
+- **First run** writes a commented default file.
+- **Edits apply live.** Save the file and the app reloads it within a second. The Settings page and the file always agree.
+- **A broken file never crashes the app.** The last good config stays active and a banner shows the line and the error.
+- **Secrets never touch the file.** Tokens go to Windows Credential Manager, macOS Keychain or the Linux Secret Service.
+- **Unknown keys are kept** with a warning, so a newer config still loads in an older build.
+
+## Folders
+
+| Purpose | Path | Override |
+|---|---|---|
+| Config and themes | `$XDG_CONFIG_HOME/pabrica` or `~/.config/pabrica` | `PABRICA_CONFIG_DIR` |
+| Database, worktrees, attachments, logs | `$XDG_DATA_HOME/pabrica` or `~/.local/share/pabrica` | `PABRICA_DATA_DIR` |
+| Socket (Unix) | `$XDG_RUNTIME_DIR/pabrica.sock`, else the data folder | `PABRICA_SOCKET` |
+
+## Example file
+
+```yaml
+app:
+  launch_at_login: false
+  theme: pabrica-dark
+orchestrator:
+  auto_start: true
+  max_parallel_agents: 3
+  max_active_rows: 2
+agents:
+  roster:
+    - { name: Architect, role: architect, model: fable }
+    - { name: Developer, role: developer, model: opus }
+    - { name: Reviewer,  role: reviewer,  model: fable }
+    - { name: Tester,    role: tester,    model: opus }
+  context: { compact_at: 0.60, fresh_at: 0.85 }
+  permission_mode: acceptEdits
+repos:
+  - { id: pabrica, path: C:/Dev/pabrica, default_branch: main, isolation: worktree }
+integrations:
+  github:
+    - { id: "github:github.com", host: github.com, user: ccldd, auto_track_review_requests: true }
+  ado:
+    - { id: "ado:work", base_url: "https://tfs.example.com/tfs/DefaultCollection", project: MyProject, api_version: "6.0" }
+  gitlab: []
+pipelines: {}        # override the default task list per row kind
+keymap: {}           # override shortcuts: action -> keystroke
+```
+
+## Key types
+
+```rust
+pub struct Paths { pub config_dir: PathBuf, pub data_dir: PathBuf, pub socket: SocketName }
+impl Paths { pub fn resolve(env: &dyn Env) -> Paths; }
+
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+pub struct Config {
+    pub app: AppConfig, pub orchestrator: OrchestratorConfig, pub agents: AgentsConfig,
+    pub repos: Vec<RepoConfig>, pub integrations: IntegrationsConfig,
+    pub pipelines: PipelineTemplates, pub keymap: BTreeMap<String, String>,
+}
+
+#[async_trait]
+pub trait ConfigApi: Send + Sync {
+    fn current(&self) -> Arc<Config>;
+    /// Applies a JSON merge patch, validates, writes the file atomically.
+    async fn patch(&self, patch: serde_json::Value) -> Result<Arc<Config>, ConfigError>;
+    fn watch(&self) -> flume::Receiver<ConfigChange>;   // file edits and patches
+    fn problems(&self) -> Vec<ConfigProblem>;           // path, line, message
+}
+
+pub trait SecretStore: Send + Sync {
+    fn get(&self, key: &SecretKey) -> Result<Option<String>, SecretError>;
+    fn set(&self, key: &SecretKey, value: &str) -> Result<(), SecretError>;
+    fn delete(&self, key: &SecretKey) -> Result<(), SecretError>;
+}
+pub struct SecretKey(pub String);   // the integration id, e.g. "github:github.com"
+```
+
+## Rules
+
+- **YAML library**: a maintained serde YAML crate. `serde_yaml` is archived, so the implementer picks its current successor after checking docs with context7.
+- **Atomic writes**: write to a temp file in the same folder, then rename. The watcher ignores the app's own writes.
+- **Validation**: limits must be at least 1, repo paths must exist, integration ids must be unique, model names must be non-empty. Each failure is a `ConfigProblem`, never a panic.
+- **Comments**: a patch from the Settings page or the API rewrites the file and drops hand-written comments. The default file's comments are re-added from the template.
+- **Keyring**: the `keyring` crate, service name `pabrica`, account name is the `SecretKey`. The implementer checks the crate's current API and platform features with context7.
+- **Fallback for headless use**: if the keystore is unavailable, an environment variable is read instead: `PABRICA_SECRET_<ID>` with the id upper-cased and non-alphanumerics as `_`. The app never writes secrets to disk.
+- **Secrets through the API**: `secret.set` exists; `secret.get` does not. The API reports only whether a secret is set.
+
+## Acceptance criteria
+
+1. With `XDG_CONFIG_HOME` unset on Windows, the path is `%USERPROFILE%\.config\pabrica\config.yaml`.
+2. A missing file is created with defaults that load cleanly.
+3. A patch round-trips: patch, reload from disk, equal config.
+4. An invalid edit keeps the previous config active and reports the line.
+5. A file edit reaches `watch()` subscribers within one second.
+6. Secret tests run against an in-memory `SecretStore`; one opt-in test uses the real keystore.
+7. No token appears in the config file, the logs or any API reply.
+
+## Status
+
+Not started.

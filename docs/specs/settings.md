@@ -1,0 +1,118 @@
+# Settings page
+
+## What it does
+
+The Settings page is a form over `config.yaml` and the keystore. You connect services, set how many agents run at once, manage the agent roster and choose a theme. Everything it changes can also be changed by editing the file or calling the API.
+
+## Behaviour the user sees
+
+The page has a section list on the left and a form on the right. `Ctrl+4` opens it. `/` filters settings by name.
+
+| Section | What you set |
+|---|---|
+| **General** | Launch at login. Start the queue on launch (`auto_start`). Default page. |
+| **Agents** | Max parallel agents. Max active rows. The roster. Context thresholds. Permission mode. Path to the `claude` executable. |
+| **Repositories** | Local repos agents may work in: path, default branch, isolation mode. |
+| **GitHub** | Accounts: host, user, token. Auto-track review requests. Ignore bot comments. Test-check pattern. |
+| **Azure DevOps** | Servers: base URL, project, API version, CA file, token. |
+| **GitLab** | Instances: base URL, CA file, token. |
+| **Appearance** | Theme picker with preview. Follow system. Open themes folder. |
+| **Keyboard** | Every action and its shortcut. Click to rebind. Reset to default. |
+| **Data** | Folder paths. Cache size and "Clear cache". History retention. Open config file. Open logs. |
+
+**Connecting a service**
+
+1. You press "Add account" in the service's section.
+2. You fill in the host or URL and paste a token.
+3. You press "Test". pabrica calls the service and shows who you are signed in as, or the error.
+4. You press "Save". The token goes to the keystore, and the rest goes to `config.yaml`.
+
+- **A token field never shows a stored token.** It shows "Set" with Replace and Remove buttons.
+- **Each account shows its health**: connected, sign-in failed, rate limited (with reset time), or unreachable, plus the last poll time.
+
+**The agent roster**
+
+- A table of agents: name, role, model, enabled.
+- **Model** is a fixed model name or "Dynamic", which uses the model table per task kind.
+- **Add, edit, disable, remove.** Removing an agent with a running session asks first.
+- **"Me"** is always present and cannot be removed.
+- **Max parallel agents** can be lower than the roster size. Lowering it does not stop running sessions; it stops new ones from starting until the count drops.
+
+**Saving**
+
+- **Changes save as you make them.** There is no Apply button. Text fields save on blur or `Enter`.
+- **An invalid value** shows an inline error and is not written.
+- **External edits** to `config.yaml` update the open form within a second. If the file is broken, a banner shows the line and error, and the form shows the last good values.
+
+**Launch at login**
+
+- On: pabrica registers itself to start when you sign in (Run key on Windows, a login item on macOS, an XDG autostart file on Linux). It starts minimised to the tray if `app.start_minimised` is on.
+- Off: the registration is removed.
+- The switch reads the real OS state, so it stays right if you change it elsewhere.
+
+## Key types
+
+```rust
+// protocol
+pub enum Command {
+    ConfigGet,                                   // -> Config
+    ConfigPatch { patch: serde_json::Value },    // JSON merge patch -> Config
+    ConfigProblems,                              // -> Vec<ConfigProblem>
+    SecretSet { key: SecretKey, value: String },
+    SecretDelete { key: SecretKey },
+    SecretStatus { keys: Vec<SecretKey> },       // -> which are set; never the values
+    IntegrationTest { draft: IntegrationDraft }, // -> Identity or error, without saving
+    IntegrationStatus,                           // -> Vec<IntegrationHealth>
+    AutostartGet, AutostartSet { enabled: bool },
+    CacheClear,
+    // ...
+}
+
+pub struct IntegrationHealth {
+    pub id: ProviderId, pub state: HealthState,  // Connected | AuthFailed | RateLimited | Unreachable
+    pub identity: Option<String>, pub last_poll: Option<Timestamp>,
+    pub rate: Option<RateState>, pub message: Option<String>,
+}
+
+pub enum IntegrationDraft {
+    Github { host: String, token: String },
+    Ado { base_url: String, project: String, api_version: String, token: String },
+    Gitlab { base_url: String, token: String },
+}
+```
+
+```rust
+// pabrica-ui/src/settings/
+pub struct SettingsPage { /* engine, config: Arc<Config>, section, problems */ }
+pub trait SettingsSection { fn title(&self) -> &'static str; fn render(&mut self, cx: &mut Context<SettingsPage>) -> AnyElement; }
+```
+
+Autostart sits behind a trait in the orchestrator crate so tests can fake it:
+
+```rust
+pub trait Autostart: Send + Sync {
+    fn is_enabled(&self) -> Result<bool, AutostartError>;
+    fn set_enabled(&self, on: bool) -> Result<(), AutostartError>;
+}
+```
+
+## Rules
+
+- **The page holds no config state of its own.** It renders the engine's `Config` and sends patches.
+- **Applying changes live**: the engine reacts to `ConfigChange`. Limits apply on the next scheduling pass. A changed integration restarts only that provider's poller.
+- **Dangerous changes ask first**: removing a repo with open rows, removing an account with tracked PRs.
+
+## Acceptance criteria
+
+1. Every control maps to one config key, and a test lists any config key with no control.
+2. Changing max parallel agents from 3 to 1 stops new sessions starting while two are running.
+3. "Test" reports the signed-in identity for a good token and a readable error for a bad one, without saving either.
+4. A saved token is in the keystore and nowhere in `config.yaml` or the logs.
+5. Editing `config.yaml` by hand updates the open form.
+6. Launch at login creates and removes the OS registration on Windows and Linux.
+7. A rebound shortcut works at once and is written to `keymap`.
+8. The whole page works from the keyboard.
+
+## Status
+
+Not started.

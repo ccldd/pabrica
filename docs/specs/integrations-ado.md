@@ -1,0 +1,85 @@
+# Azure DevOps integration
+
+## What it does
+
+The Azure DevOps (ADO) provider connects pabrica to an on-premises ADO / TFS server. You subscribe to a work item and it becomes a row. You link a work item to any other row. The provider watches for changes, serves a native detail view and feeds global search.
+
+Version 1 covers work items only. ADO-hosted pull requests are out of scope (decision D21).
+
+## Behaviour the user sees
+
+- **Subscribe to a work item**: paste its URL or id in "New row". You get a work item row titled `<id> <title>`, with no pipeline. You add your own tasks, such as "Follow up with Sam in Teams" or "Attend the design meeting", and assign them to yourself or an agent.
+- **Link a work item to a feature, bug or PR review row**: the row header shows a chip with id, type and state. A PR whose title or body has `AB#1234` links itself.
+- **Open the work item** in the detail pane: title, type, state, assignee, iteration, description, acceptance criteria and comments, rendered as markdown. `o` opens it in the browser.
+- **Changes show up**: when the state, assignee or comment count changes, the chip updates and you get a quiet notification. A comment that mentions you creates a Mention task assigned to you.
+- **"Assigned to me" import**: the New row dialog lists your active work items so you can subscribe with one key.
+- **Viewed work items appear in history** and in the sidebar's recent list.
+
+## Polling design
+
+| Loop | Call | Interval |
+|---|---|---|
+| **Tracked items** | `GET {base}/_apis/wit/workitems?ids=<up to 200>&$expand=relations` | 2 min |
+| **Comments** | `GET .../workItems/{id}/comments` only for items whose `rev` changed | on change |
+| **My items** | WIQL: assigned to me and not closed | 10 min, and when the dialog opens |
+| **Search** | Work item search API when present, else WIQL `[System.Title] CONTAINS` | on demand, cached 5 min |
+
+- **Change detection**: the store keeps the last `rev` per item. A higher `rev` means a `WorkItemChanged` event listing the changed fields.
+- **Caching**: detail responses go through `CachedClient`. Opening an item shows the cached copy first.
+- **On-prem care**: no public rate limit applies, but the poller still batches ids and never runs more than two requests at once.
+
+## Key types
+
+```rust
+pub struct AdoConfig {
+    pub id: String,                 // "ado:work"
+    pub base_url: String,           // https://tfs.example.com/tfs/DefaultCollection
+    pub project: String,
+    pub api_version: String,        // default "6.0"; older servers need "5.0"
+    pub tls_ca_file: Option<PathBuf>, // for a private certificate authority
+}
+
+pub struct AdoProvider { /* CachedClient, AdoConfig, token */ }
+impl Provider for AdoProvider { /* poll, work_item_detail, search; pr_detail returns Unsupported */ }
+
+// core
+pub struct WorkItemRef { pub provider: ProviderId, pub project: String, pub id: u64 }
+
+pub struct WorkItemSnapshot {
+    pub wi: WorkItemRef, pub rev: u32, pub title: String, pub kind: String,   // Bug, Task, Feature Backlog...
+    pub state: String, pub assigned_to: Option<String>, pub iteration: Option<String>,
+    pub url: String, pub updated_at: Timestamp,
+}
+
+pub struct WorkItemDetail {
+    pub snapshot: WorkItemSnapshot,
+    pub description_md: String, pub acceptance_md: String,
+    pub comments: Vec<Comment>, pub parent: Option<WorkItemRef>, pub children: Vec<WorkItemRef>,
+}
+```
+
+- **Auth**: a personal access token (PAT) sent as HTTP Basic with an empty user name. It lives in the keyring. It needs work item read scope.
+- **HTML to markdown**: ADO stores rich text as HTML. The provider converts it once and caches the markdown. Inline images are downloaded to the attachments folder with the PAT, because the UI cannot fetch them.
+- **Identity**: `identity()` reads the connection data endpoint so "assigned to me" and mention detection know who you are.
+- **Read-only**: the provider writes nothing to ADO in version 1. Agents that need to update a work item use their own tools.
+
+## Row behaviour
+
+- A work item row stays open until you close it. It does not close when the work item closes, because your follow-up tasks may outlive it. A notification offers to close it.
+- Manual tasks assigned to you sit in Waiting, not Blocked (see `data-model.md`).
+- Removing the subscription keeps the row and drops the link.
+
+## Acceptance criteria
+
+1. Tests run against recorded fixtures from a mock server. None need a real ADO server.
+2. Pasting `https://host/tfs/Collection/Project/_workitems/edit/1234` or `1234` resolves the same work item.
+3. A raised `rev` produces one `WorkItemChanged` event naming the changed fields; an unchanged `rev` produces none.
+4. A comment mentioning the configured identity produces one `Mention` event.
+5. `AB#1234` in a PR title links the row to work item 1234.
+6. Description HTML with a table, a list and an image converts to readable markdown.
+7. A wrong PAT gives a clear "sign-in failed" state in Settings, and polling stops until it is fixed.
+8. `api_version` and a custom CA file are honoured.
+
+## Status
+
+Not started.

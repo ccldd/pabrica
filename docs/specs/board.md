@@ -1,0 +1,104 @@
+# Board
+
+## What it does
+
+The board is the main page. It shows every open row as a lane and every task as a card in one of four columns. You see what agents are doing and what waits on you, and you unblock it from the task detail pane.
+
+## Behaviour the user sees
+
+**Layout**
+
+- **Rows** run top to bottom in priority order. Drag a row, or press `Alt+Up` / `Alt+Down`, to change its rank.
+- **Columns**: Waiting, In progress, Blocked, Closed. Blocked cards and the Blocked column header are red.
+- **Row header** shows: kind icon, title, phase stepper, PR chip (draft / open / approved / merged, check status), work item chip, hold toggle, and avatars of agents working on it.
+- **Cards** show: task title, kind, assignee avatar, a spinner while a session runs, context size as a thin bar, and the block reason when blocked.
+- **Closed column** collapses to a count per row. Click to expand.
+- **Backlog**: rows with nothing started carry a "proposed" stepper and sit in rank order with the rest. A row on hold is dimmed.
+
+**Filters** (toolbar chips, combinable, saved between runs)
+
+| Filter | Shows rows that |
+|---|---|
+| Assigned to me | have an open task assigned to me |
+| Blocked | have a Blocked task |
+| Has PR | link to a PR |
+| Draft PR | link to a draft PR |
+| Has Claude session | have a live or resumable session |
+| Reviewing | are PR review rows |
+| Kind | match the chosen row kinds |
+| Text | match the typed text in title or task titles |
+
+**Actions**
+
+- **New row** (`n`): pick kind, title, repo, optional PR or work item URL. Pasting a PR URL makes a PR review row or links the PR. Pasting an ADO URL makes a work item row.
+- **New task** (`t`) on the selected row: title, assignee (any agent or me).
+- **Split** on a feature row: queues a Split task for the architect, which creates child rows.
+- **Open** (`Enter`) a card or row: the detail pane slides in on the right.
+- **Close task** (`c`), **reassign** (`a`), **hold row** (`h`), **reopen**.
+- Arrow keys or `h j k l` move the selection between cards and rows.
+
+**Detail pane**
+
+- **Row detail** tabs: Overview (markdown body, links), Tasks, Artifacts, Decisions, PR, Work item, Timeline.
+- **Task detail** tabs: Overview, Session (transcript, reply box, Allow / Deny, "Take over in terminal"), Terminal.
+- **PR tab** is native: title, body as markdown, checks, review state, comment threads, and "Open in browser" (`o`). The work item tab is the same idea for ADO.
+- **Human review task**: "Approve and mark ready" closes it and marks the PR ready for review. "Send back" reopens Develop with your note.
+- **Merge task**: "Merge" merges the PR. "Not yet" snoozes the task.
+
+Opening any detail records a history entry.
+
+## Key types and interfaces
+
+```rust
+// core::protocol
+pub enum Command {
+    BoardGet { filter: BoardFilter },
+    RowCreate(NewRow), RowUpdate { id: RowId, patch: RowPatch },
+    RowMove { id: RowId, before: Option<RowId> }, RowClose { id: RowId },
+    TaskCreate(NewTask), TaskUpdate { id: TaskId, patch: TaskPatch },
+    TaskClose { id: TaskId, resolution: Resolution, note: Option<String> },
+    TaskReopen { id: TaskId, note: Option<String> },
+    RowDetailGet { id: RowId }, TaskDetailGet { id: TaskId },
+    // ...other pages add their own variants
+}
+
+pub struct BoardFilter {
+    pub assigned_to_me: bool, pub blocked: bool, pub has_pr: bool, pub draft_pr: bool,
+    pub has_session: bool, pub reviewing: bool,
+    pub kinds: Vec<RowKind>, pub text: Option<String>, pub include_closed: bool,
+}
+
+pub struct BoardSnapshot { pub rows: Vec<RowView>, pub counts: BoardCounts }
+
+pub struct RowView {
+    pub row: Row, pub phase: Phase, pub tasks: Vec<TaskView>,
+    pub pr: Option<PrSnapshot>, pub work_item: Option<WorkItemSnapshot>,
+    pub agents: Vec<AgentId>,
+}
+pub struct TaskView { pub task: Task, pub assignee_name: Option<String>, pub session: Option<SessionSummary> }
+```
+
+```rust
+// pabrica-ui/src/board/
+pub struct BoardView { /* engine: EngineHandle, snapshot, selection, filter */ }
+impl BoardView { pub fn new(engine: EngineHandle, cx: &mut Context<Self>) -> Self; }
+impl Render for BoardView { /* lanes x columns grid */ }
+```
+
+The view subscribes to `Topics::BOARD`. On `Event::Changed` it refetches `BoardGet`, debounced to 100 ms. Filtering runs in the engine so the API returns the same result.
+
+## Acceptance criteria
+
+1. With `FakeEngine`, the board renders five rows and four columns, and blocked cards are red.
+2. Each filter narrows the rows as in the table, and filters combine with AND.
+3. Reordering a row persists and changes what the orchestrator picks next.
+4. Every action above has a keyboard shortcut and works without a mouse.
+5. A task that moves to Blocked in the engine turns red on screen within one second.
+6. The phase stepper matches `derive_phase` for every row kind.
+7. Closing a human review task calls the provider's "mark ready" and the PR chip changes from draft to open.
+8. The PR tab shows checks and comments from cache instantly, then refreshes.
+9. The board stays responsive with 200 rows and 2,000 tasks.
+
+## Status
+
+Not started.
