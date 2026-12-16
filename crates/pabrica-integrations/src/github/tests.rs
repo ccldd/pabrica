@@ -19,6 +19,7 @@ const GQL: &str = "https://api.github.com/graphql";
 const NOTIFS: &str = "https://api.github.com/notifications?participating=true";
 const REVIEW: &str = "https://api.github.com/search/issues?q=is%3Aopen+is%3Apr+archived%3Afalse+review-requested%3A%40me&per_page=50";
 const AUTHORED: &str = "https://api.github.com/search/issues?q=is%3Aopen+is%3Apr+archived%3Afalse+author%3A%40me&per_page=50";
+const ISSUES: &str = "https://api.github.com/search/issues?q=is%3Aissue+is%3Aopen+archived%3Afalse+commenter%3A%40me&per_page=20&sort=updated&order=desc";
 
 fn fixture(name: &str) -> &'static str {
     match name {
@@ -62,7 +63,8 @@ fn quiet(fake: &FakeTransport) {
     fake.on(Method::Get, &format!("{API}/user"), ok("user"))
         .on(Method::Get, NOTIFS, json(200, "[]"))
         .on(Method::Get, REVIEW, json(200, r#"{"items":[]}"#))
-        .on(Method::Get, AUTHORED, json(200, r#"{"items":[]}"#));
+        .on(Method::Get, AUTHORED, json(200, r#"{"items":[]}"#))
+        .on(Method::Get, ISSUES, json(200, r#"{"items":[]}"#));
 }
 
 fn tracked() -> Tracked {
@@ -70,6 +72,7 @@ fn tracked() -> Tracked {
         hot_prs: vec![pr("acme/web", 12)],
         cold_prs: vec![pr("acme/api", 3), pr("acme/gone", 1)],
         work_items: vec![],
+        issues: vec![],
     }
 }
 
@@ -119,7 +122,8 @@ async fn first_poll_reports_conditions_threads_mentions_and_discovery() {
             ok("comment_333"),
         )
         .on(Method::Get, REVIEW, ok("search_review_requested"))
-        .on(Method::Get, AUTHORED, ok("search_authored"));
+        .on(Method::Get, AUTHORED, ok("search_authored"))
+        .on(Method::Get, ISSUES, json(200, r#"{"items":[]}"#));
     let gh = provider(&fake);
 
     let evs = gh.poll(&tracked()).await.unwrap();
@@ -427,7 +431,8 @@ async fn events_survive_a_round_that_fails_later() {
         .on(Method::Get, NOTIFS, json(502, "bad gateway"))
         .on(Method::Get, NOTIFS, json(200, "[]"))
         .on(Method::Get, REVIEW, json(200, r#"{"items":[]}"#))
-        .on(Method::Get, AUTHORED, json(200, r#"{"items":[]}"#));
+        .on(Method::Get, AUTHORED, json(200, r#"{"items":[]}"#))
+        .on(Method::Get, ISSUES, json(200, r#"{"items":[]}"#));
     let gh = provider(&fake);
     let err = gh.poll(&tracked()).await.unwrap_err();
     assert!(matches!(err, ProviderError::Http(_)));
@@ -625,4 +630,86 @@ fn excerpts_are_short_and_flat() {
     assert_eq!(excerpt("a\n\n b"), "a b");
     let long = "x".repeat(300);
     assert_eq!(excerpt(&long).chars().count(), 203);
+}
+
+fn issue_comment(id: u64, login: &str, body: &str, at: &str) -> Value {
+    serde_json::json!({
+        "id": id,
+        "user": {"login": login},
+        "body": body,
+        "html_url": format!("https://github.com/acme/web/issues/5#issuecomment-{id}"),
+        "created_at": at,
+    })
+}
+
+#[tokio::test]
+async fn my_claude_mentions_on_issues_then_the_bot_reply_become_events() {
+    const ISSUE: &str = "https://github.com/acme/web/issues/5";
+    let comments = format!("{API}/repos/acme/web/issues/5/comments?per_page=100");
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, &format!("{API}/user"), ok("user"))
+        .on(Method::Get, NOTIFS, json(200, "[]"))
+        .on(Method::Get, REVIEW, json(200, r#"{"items":[]}"#))
+        .on(Method::Get, AUTHORED, json(200, r#"{"items":[]}"#));
+    let search = serde_json::json!({"items": [
+        {"number": 5, "title": "Login loops", "html_url": ISSUE,
+         "repository_url": "https://api.github.com/repos/acme/web", "state": "open",
+         "updated_at": "2026-12-16T09:05:00Z"},
+        {"number": 12, "title": "A PR", "html_url": "https://github.com/acme/web/pull/12",
+         "repository_url": "https://api.github.com/repos/acme/web", "state": "open",
+         "updated_at": "2026-12-16T09:05:00Z", "pull_request": {}},
+    ]});
+    fake.on(Method::Get, ISSUES, json(200, &search.to_string()));
+    let old = [
+        issue_comment(10, "ccldd", "@claude old question", "2026-12-16T08:00:00Z"),
+        issue_comment(11, "claude[bot]", "Old answer", "2026-12-16T08:01:00Z"),
+    ];
+    let mine = issue_comment(
+        12,
+        "ccldd",
+        "@claude why does it loop?",
+        "2026-12-16T09:00:00Z",
+    );
+    let theirs = issue_comment(13, "sam", "@claude me too", "2026-12-16T09:01:00Z");
+    let answer = issue_comment(
+        14,
+        "claude[bot]",
+        "The redirect drops state.",
+        "2026-12-16T09:03:00Z",
+    );
+    let first = serde_json::json!([old[0], old[1], mine, theirs]);
+    let second = serde_json::json!([old[0], old[1], mine, theirs, answer]);
+    fake.on(Method::Get, &comments, json(200, &first.to_string()))
+        .on(Method::Get, &comments, json(200, &second.to_string()));
+    let gh = provider(&fake);
+
+    let evs = gh.poll(&Tracked::default()).await.unwrap();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(evs[0].target, EntityRef::Url(ISSUE.into()));
+    assert!(
+        matches!(&evs[0].kind, EventKind::ClaudeMention { comment_id, .. } if comment_id == "12"),
+        "only my open mention; the answered one is history and sam's is not mine"
+    );
+
+    // The row now follows the issue, so it is read without a search.
+    let t = Tracked {
+        issues: vec![ISSUE.into()],
+        ..Default::default()
+    };
+    let evs = gh.poll(&t).await.unwrap();
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert!(matches!(
+        &evs[0].kind,
+        EventKind::ClaudeAnswered { comment_id, excerpt, .. }
+            if comment_id == "12" && excerpt == "The redirect drops state."
+    ));
+    assert_eq!(
+        fake.count(Method::Get, ISSUES),
+        1,
+        "the search waits for discovery"
+    );
+    assert!(
+        gh.poll(&t).await.unwrap().is_empty(),
+        "nothing is sent twice"
+    );
 }

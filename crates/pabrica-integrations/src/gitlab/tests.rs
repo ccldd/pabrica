@@ -135,6 +135,7 @@ async fn first_poll_reports_conditions_threads_mentions_and_discovery() {
         hot_prs: vec![web42()],
         cold_prs: vec![pr("acme/api", 7)],
         work_items: vec![],
+        issues: vec![],
     };
 
     let evs = gl.poll(&tracked).await.unwrap();

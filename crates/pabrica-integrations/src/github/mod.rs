@@ -20,7 +20,7 @@ use pabrica_core::{
 use regex::Regex;
 use tokio::time::Instant;
 
-use crate::diff::{claude_events, default_test_pattern, diff_pr, excerpt};
+use crate::diff::{Remark, claude_events, default_test_pattern, diff_pr, excerpt};
 use crate::http::{
     Auth, CachedClient, CachedRequest, HttpCache, Method, ReqwestTransport, TransportOptions,
 };
@@ -47,16 +47,22 @@ pub struct GithubConfig {
     pub batch_size: usize,
     /// The Claude app's login; its reply after my `@claude` comment answers it.
     pub claude_bot: String,
+    /// The browser root, e.g. `https://github.com`; issue URLs on the board start with it.
+    pub web_base: String,
+    /// Watch issues I commented on for my `@claude` mentions and the bot's answers.
+    pub track_claude_issues: bool,
 }
 
 impl GithubConfig {
     /// Settings for `host` (`github.com` or an Enterprise host name).
     pub fn new(id: impl Into<ProviderId>, host: &str) -> Self {
         let host = host.trim_end_matches('/');
-        let (api_base, graphql_url) = if host == "github.com" || host == "api.github.com" {
+        let (api_base, graphql_url, web_base) = if host == "github.com" || host == "api.github.com"
+        {
             (
                 "https://api.github.com".to_owned(),
                 "https://api.github.com/graphql".to_owned(),
+                "https://github.com".to_owned(),
             )
         } else {
             let root = if host.contains("://") {
@@ -64,12 +70,18 @@ impl GithubConfig {
             } else {
                 format!("https://{host}")
             };
-            (format!("{root}/api/v3"), format!("{root}/api/graphql"))
+            (
+                format!("{root}/api/v3"),
+                format!("{root}/api/graphql"),
+                root,
+            )
         };
         Self {
             id: id.into(),
             api_base,
             graphql_url,
+            web_base,
+            track_claude_issues: true,
             test_check_pattern: default_test_pattern(),
             track_review_requests: true,
             cold_interval: Duration::from_secs(5 * 60),
@@ -90,6 +102,10 @@ struct State {
     last_cold: Option<Instant>,
     last_discovery: Option<Instant>,
     next_notifications: Option<Instant>,
+    /// Issues read at least once by this process; before that, answered mentions are history.
+    issues_seen: HashSet<String>,
+    /// Each searched issue's `updated_at`; an unchanged issue's comments are not fetched again.
+    issue_updates: HashMap<String, pabrica_core::Timestamp>,
 }
 
 pub struct GithubProvider {
@@ -245,14 +261,104 @@ impl GithubProvider {
                 })
                 .collect();
             evs.extend(self.fresh(threads)?);
-            let claude = claude_events(
-                &target,
-                &node.remarks(),
-                me,
-                &self.cfg.claude_bot,
-                prev.is_none(),
-            );
-            evs.extend(self.fresh(claude)?);
+            evs.extend(self.claude_fresh(&target, &node.remarks(), me, prev.is_none())?);
+        }
+        Ok(evs)
+    }
+
+    /// New `@claude` events. On first sight, answered mentions are history: they are marked
+    /// sent, so a later poll does not raise them either.
+    fn claude_fresh(
+        &self,
+        target: &EntityRef,
+        remarks: &[Remark],
+        me: &Identity,
+        first_sight: bool,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let bot = &self.cfg.claude_bot;
+        if first_sight {
+            let history = claude_events(target, remarks, me, bot, false);
+            let kept = claude_events(target, remarks, me, bot, true);
+            let mut st = state!(self);
+            for e in history
+                .iter()
+                .filter(|e| !kept.iter().any(|k| k.key == e.key))
+            {
+                st.seen.insert(e.key.clone());
+            }
+            drop(st);
+            return self.fresh(kept);
+        }
+        self.fresh(claude_events(target, remarks, me, bot, false))
+    }
+
+    /// `https://github.com/o/r/issues/5` as `(o/r, 5)`, if it is an issue on this host.
+    fn issue_of(&self, url: &str) -> Option<(String, u64)> {
+        let rest = url.strip_prefix(&self.cfg.web_base)?.strip_prefix('/')?;
+        let parts: Vec<&str> = rest.split('/').collect();
+        match parts.as_slice() {
+            [owner, repo, "issues", n] => Some((format!("{owner}/{repo}"), n.parse().ok()?)),
+            _ => None,
+        }
+    }
+
+    /// My `@claude` comments on issues and the bot's answers. Issues on the board are read
+    /// every round; when `search` is set, open issues I commented on lately are found too,
+    /// and read only when they changed since the last search.
+    async fn poll_issues(
+        &self,
+        tracked: &Tracked,
+        me: &Identity,
+        search: bool,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        if !self.cfg.track_claude_issues {
+            return Ok(Vec::new());
+        }
+        let mut urls: Vec<String> = tracked
+            .issues
+            .iter()
+            .filter(|u| self.issue_of(u).is_some())
+            .cloned()
+            .collect();
+        if search {
+            let q = "is:issue is:open archived:false commenter:@me";
+            for item in self.search_items(q, 20, true).await? {
+                if item.pull_request.is_some() {
+                    continue;
+                }
+                let before = state!(self)
+                    .issue_updates
+                    .insert(item.html_url.clone(), item.updated_at);
+                if before != Some(item.updated_at) && !urls.contains(&item.html_url) {
+                    urls.push(item.html_url);
+                }
+            }
+        }
+        let mut evs = Vec::new();
+        for url in urls {
+            let Some((repo, n)) = self.issue_of(&url) else {
+                continue;
+            };
+            let api = self.api(&format!("/repos/{repo}/issues/{n}/comments?per_page=100"));
+            let comments = self
+                .client
+                .get_json::<Vec<rest::IssueComment>>(CachedRequest::new(api))
+                .await?
+                .value;
+            let remarks: Vec<Remark> = comments
+                .into_iter()
+                .map(|c| Remark {
+                    id: c.id.to_string(),
+                    author: c.user.map(|u| u.login).unwrap_or_default(),
+                    body: c.body.unwrap_or_default(),
+                    url: c.html_url,
+                    at: c.created_at,
+                })
+                .collect();
+            let first =
+                !tracked.issues.contains(&url) && state!(self).issues_seen.insert(url.clone());
+            let target = EntityRef::Url(url);
+            evs.extend(self.claude_fresh(&target, &remarks, me, first)?);
         }
         Ok(evs)
     }
@@ -347,18 +453,32 @@ impl GithubProvider {
         q: &str,
         per_page: u32,
     ) -> Result<Vec<rest::SearchItem>, ProviderError> {
+        let items = self.search_items(q, per_page, false).await?;
+        Ok(items
+            .into_iter()
+            .filter(|i| i.pull_request.is_some())
+            .collect())
+    }
+
+    /// One page of the issue search; `recent` puts the last updated first.
+    async fn search_items(
+        &self,
+        q: &str,
+        per_page: u32,
+        recent: bool,
+    ) -> Result<Vec<rest::SearchItem>, ProviderError> {
         let q: String = url::form_urlencoded::byte_serialize(q.as_bytes()).collect();
-        let url = self.api(&format!("/search/issues?q={q}&per_page={per_page}"));
+        let sort = if recent {
+            "&sort=updated&order=desc"
+        } else {
+            ""
+        };
+        let url = self.api(&format!("/search/issues?q={q}&per_page={per_page}{sort}"));
         let got = self
             .client
             .get_json::<rest::SearchResult>(CachedRequest::new(url))
             .await?;
-        Ok(got
-            .value
-            .items
-            .into_iter()
-            .filter(|i| i.pull_request.is_some())
-            .collect())
+        Ok(got.value.items)
     }
 
     fn item_pr(&self, item: &rest::SearchItem) -> Option<PrRef> {
@@ -439,6 +559,9 @@ impl GithubProvider {
             }
             if discovery_due {
                 evs.extend(self.discover(tracked).await?);
+            }
+            evs.extend(self.poll_issues(tracked, &me, discovery_due).await?);
+            if discovery_due {
                 state!(self).last_discovery = Some(now);
             }
             Ok::<(), ProviderError>(())

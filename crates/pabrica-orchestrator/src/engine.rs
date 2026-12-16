@@ -412,6 +412,8 @@ impl Core {
                             .into_iter()
                             .filter(|r| r.provider == id)
                             .collect(),
+                        // Issue URLs name no account; each provider keeps its own host.
+                        issues: all.issues,
                     };
                     let (r, evs) = match p.poll(&t).await {
                         Ok(evs) => (Ok(()), evs),
@@ -1127,6 +1129,19 @@ fn tracked(s: &State) -> Tracked {
         }
         if let Some(wi) = &r.work_item {
             t.work_items.push(wi.clone());
+        }
+    }
+    let open: std::collections::HashSet<&RowId> = s
+        .rows
+        .iter()
+        .filter(|r| r.is_open())
+        .map(|r| &r.id)
+        .collect();
+    for task in s.tasks.iter().filter(|k| open.contains(&k.row_id)) {
+        if let Some(url) = crate::events::issue_url_of(task)
+            && !t.issues.iter().any(|u| u == url)
+        {
+            t.issues.push(url.to_owned());
         }
     }
     t

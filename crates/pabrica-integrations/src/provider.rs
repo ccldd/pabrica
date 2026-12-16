@@ -13,6 +13,8 @@ pub struct Tracked {
     pub hot_prs: Vec<PrRef>,
     pub cold_prs: Vec<PrRef>,
     pub work_items: Vec<WorkItemRef>,
+    /// Web pages of issues on the board (rows following an `@claude` mention on an issue).
+    pub issues: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq)]

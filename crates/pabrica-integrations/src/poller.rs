@@ -262,6 +262,7 @@ mod tests {
             hot_prs: vec![pr(1)],
             cold_prs: vec![pr(2)],
             work_items: vec![],
+            issues: vec![],
         };
         assert_eq!(scope(&t, &rate(4000, 5000)), t);
         let s = scope(&t, &rate(100, 5000));

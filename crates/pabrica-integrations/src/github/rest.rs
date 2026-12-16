@@ -45,6 +45,18 @@ pub struct Authored {
     pub html_url: String,
 }
 
+/// One comment from `GET /repos/{o}/{r}/issues/{n}/comments`.
+#[derive(Debug, Deserialize)]
+pub struct IssueComment {
+    pub id: u64,
+    #[serde(default)]
+    pub user: Option<User>,
+    #[serde(default)]
+    pub body: Option<String>,
+    pub html_url: String,
+    pub created_at: Timestamp,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct SearchResult {
     #[serde(default)]

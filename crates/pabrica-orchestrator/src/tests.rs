@@ -844,6 +844,62 @@ async fn my_claude_mention_runs_on_github_then_turns_answered_for_me() {
 }
 
 #[tokio::test]
+async fn my_claude_mention_on_an_issue_opens_a_row_that_closes_when_read() {
+    const ISSUE: &str = "https://github.com/acme/web/issues/5";
+    let h = H::new();
+    let on_issue = |kind: EventKind| {
+        let ev = IntegrationEvent::new(EntityRef::Url(ISSUE.into()), kind, h.clock.now());
+        h.events_in.send(vec![ev]).unwrap();
+    };
+    let issue_rows = || async {
+        h.board()
+            .await
+            .rows
+            .into_iter()
+            .filter(|r| r.row.title == "Issue acme/web#5")
+            .collect::<Vec<_>>()
+    };
+    h.until(|| async {
+        on_issue(claude_mention("1", "sam"));
+        on_issue(claude_mention("2", "ccldd"));
+        !issue_rows().await.is_empty()
+    })
+    .await;
+    let rows = issue_rows().await;
+    assert_eq!(rows.len(), 1, "one row per issue");
+    assert_eq!(rows[0].row.kind, RowKind::Personal);
+    assert_eq!(rows[0].row.body_md, ISSUE);
+    let tasks: Vec<Task> = rows[0].tasks.iter().map(|t| t.task.clone()).collect();
+    assert_eq!(
+        tasks.len(),
+        1,
+        "only my own @claude makes a task: {tasks:?}"
+    );
+    let id = tasks[0].id.clone();
+
+    on_issue(EventKind::ClaudeAnswered {
+        comment_id: "2".into(),
+        author: "claude[bot]".into(),
+        excerpt: "It loops on the redirect.".into(),
+        url: format!("{ISSUE}#issuecomment-3"),
+    });
+    h.status_is(&id, TaskStatus::Answered).await;
+
+    h.call(Command::TaskClose {
+        id: id.clone(),
+        resolution: Resolution::Done,
+        note: None,
+    })
+    .await;
+    h.until(|| async { !issue_rows().await[0].row.is_open() })
+        .await;
+    // A repeat of the handled mention does not open the row again.
+    on_issue(claude_mention("2", "ccldd"));
+    h.feature("barrier").await;
+    assert_eq!(issue_rows().await.len(), 1);
+}
+
+#[tokio::test]
 async fn merge_waits_for_confirm_then_cleanup_closes_the_row() {
     let h = H::new();
     let row = h.feature("merge me").await;

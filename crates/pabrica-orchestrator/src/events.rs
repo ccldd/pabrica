@@ -38,8 +38,41 @@ impl State {
                     self.out.effects.push(Effect::FetchWorkItem(wi));
                 }
             }
+            EntityRef::Url(url) => self.on_issue_event(&url, ev, now),
             _ => {}
         }
+    }
+
+    /// An `@claude` mention on an issue. The issue's open row takes it; my new mention on an
+    /// issue without one opens a Personal row for it, which closes once its tasks are done.
+    fn on_issue_event(&mut self, url: &str, ev: IntegrationEvent, now: Timestamp) {
+        if !matches!(
+            ev.kind,
+            EventKind::ClaudeMention { .. } | EventKind::ClaudeAnswered { .. }
+        ) {
+            return;
+        }
+        let row = issue_row(&self.rows, &self.tasks, url);
+        let row = match row {
+            Some(r) => r,
+            None => {
+                let handled = self
+                    .tasks
+                    .iter()
+                    .any(|t| matches!(&t.origin, TaskOrigin::Event { key } if key == &ev.key));
+                let EventKind::ClaudeMention { author, .. } = &ev.kind else {
+                    return;
+                };
+                let mine = self.identities.iter().any(|i| i.is(author));
+                if handled || !mine {
+                    return;
+                }
+                let mut new = NewRow::new(RowKind::Personal, issue_title(url));
+                new.body_md = url.to_owned();
+                self.create_row(new, now)
+            }
+        };
+        self.apply_to_row(&row, &ev, now);
     }
 
     fn on_pr_event(&mut self, pr: PrRef, ev: IntegrationEvent, now: Timestamp) {
@@ -90,11 +123,18 @@ impl State {
         let Ok(row) = self.row(row_id).cloned() else {
             return;
         };
-        let provider = match &ev.target {
-            EntityRef::Pr(p) => p.provider.clone(),
+        let me = match (&ev.target, &ev.kind) {
+            (EntityRef::Pr(p), _) => self.me_on(&p.provider),
+            // An issue URL names no account: the mention is mine if its author is one of my logins.
+            (EntityRef::Url(_), EventKind::ClaudeMention { author, .. }) => self
+                .identities
+                .iter()
+                .find(|i| i.is(author))
+                .cloned()
+                .unwrap_or_else(|| self.me_on(&ProviderId(String::new()))),
+            (EntityRef::Url(_), _) => self.me_on(&ProviderId(String::new())),
             _ => return,
         };
-        let me = self.me_on(&provider);
         // Add follow-ups first: closing the merge task may otherwise close the row before cleanup exists.
         let new = tasks_for_event(&row, &self.tasks, ev, &me);
         self.add_tasks(new, now);
@@ -665,6 +705,37 @@ pub fn parse_url(url: &str, prefs: &IntegrationPrefs) -> Option<EntityRef> {
         }));
     }
     None
+}
+
+/// The issue web page a task follows, read from its `@claude` origin key.
+pub(crate) fn issue_url_of(task: &Task) -> Option<&str> {
+    let TaskOrigin::Event { key } = &task.origin else {
+        return None;
+    };
+    let (target, _) = key.split_once(":claude_mention:")?;
+    target.starts_with("http").then_some(target)
+}
+
+/// The open row that follows the issue at `url`.
+fn issue_row(rows: &[Row], tasks: &[Task], url: &str) -> Option<RowId> {
+    rows.iter()
+        .filter(|r| r.is_open())
+        .find(|r| {
+            tasks
+                .iter()
+                .any(|t| t.row_id == r.id && issue_url_of(t) == Some(url))
+        })
+        .map(|r| r.id.clone())
+}
+
+/// `https://github.com/o/r/issues/5` as `Issue o/r#5`.
+fn issue_title(url: &str) -> String {
+    let path = url.split_once("://").map_or(url, |(_, p)| p);
+    let parts: Vec<&str> = path.split('/').skip(1).collect();
+    match parts.as_slice() {
+        [owner, repo, "issues", n, ..] => format!("Issue {owner}/{repo}#{n}"),
+        _ => format!("Issue {url}"),
+    }
 }
 
 #[cfg(test)]
