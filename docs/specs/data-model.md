@@ -143,4 +143,22 @@ Phase mapping: `Research`/`Investigate` show as research, `Plan` as plan, `Devel
 
 ## Status
 
-Not started.
+**Done (S0, 2026-12-16).** All seven acceptance criteria hold, with 66 unit tests in `pabrica-core`.
+
+- **Types**: every type above, plus todo, reminder, history, notification, chat, screen context, theme and integration types. All derive `Serialize`, `Deserialize`, `Clone`, `Debug` and `PartialEq`.
+- **Rules** (`rules.rs`): `pipeline_for`, `build_tasks`, `settle`, `needs_me`, `derive_phase`, `transition`, `tasks_for_event`, `row_should_close`, `role_for`, `role_fits`, `writes_worktree` and `default_model`.
+- **Other pure rules**: `due_reminders`, `parse_quick_add` and `todo_section` (todo spec), and `route` (notifications spec).
+- **Protocol**: `Command` with all 90 API methods, `Command::METHODS` (help and a writes flag), `Command::from_method`, `Reply::to_result_value`, `Event`, `Topics`, `EngineHandle` and `EventBus`.
+- **Fixtures** (feature `fixtures`): `FakeEngine`, a six-row sample board, and `examples()`, which gives one sample of every command.
+
+**Where this differs from the spec**
+
+- `pipeline_for` takes `&Row`, not `RowKind`, so new tasks know their row. `NewTask.after_previous` chains a batch.
+- `Task` has two more fields, `url` and `created_at`. `Session` adds `cost_usd`, `last_action` and `updated_at`. `Artifact` adds `created_at`.
+- `MergeConflict`, `BranchBehind` and `PrMergeReady` carry `head_sha`, and `WorkItemChanged` carries `rev`, so each new occurrence gets a fresh dedupe key.
+- Only feature and bug rows get repair, merge and cleanup tasks. Every row kind gets mention tasks. A kind like Fix CI keeps at most one open copy per row.
+- Time uses `chrono` rather than `time`, and the time zone in `parse_quick_add` is a `FixedOffset`.
+- `Theme` lives in core because the protocol carries it. `pabrica-config` re-exports it.
+- `Reply::Config` carries JSON, because pabrica-config owns the config schema.
+
+**Left for later**: nothing in core. Other streams can ask S0 for new types or commands.

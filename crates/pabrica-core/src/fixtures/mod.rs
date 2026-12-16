@@ -1,0 +1,880 @@
+//! Sample data and an in-memory `FakeEngine`, for UI work and tests before the real engine.
+//!
+//! Enabled with the `fixtures` feature.
+
+mod examples;
+pub mod sample;
+
+use std::thread;
+
+use chrono::Utc;
+
+use crate::board::*;
+use crate::history::*;
+use crate::ids::*;
+use crate::integration::*;
+use crate::model::*;
+use crate::notify::*;
+use crate::protocol::*;
+use crate::refs::*;
+use crate::rules::*;
+use crate::screen::*;
+use crate::search::*;
+use crate::todo::*;
+
+pub use examples::examples;
+
+/// Everything the fake engine holds. Public so tests can arrange and inspect it.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FakeState {
+    pub rows: Vec<Row>,
+    pub tasks: Vec<Task>,
+    pub agents: Vec<Agent>,
+    pub sessions: Vec<Session>,
+    pub artifacts: Vec<Artifact>,
+    pub decisions: Vec<Decision>,
+    pub todos: Vec<Todo>,
+    pub reminders: Vec<Reminder>,
+    pub history: Vec<HistoryEntry>,
+    pub pinned: Vec<EntityRef>,
+    pub notifications: Vec<Notification>,
+    pub prs: Vec<PrSnapshot>,
+    pub work_items: Vec<WorkItemSnapshot>,
+    pub templates: PipelineTemplates,
+    pub paused: bool,
+    pub screen: Option<ScreenContext>,
+    pub started_at: Timestamp,
+}
+
+impl FakeState {
+    pub fn empty(now: Timestamp) -> Self {
+        Self {
+            rows: Vec::new(),
+            tasks: Vec::new(),
+            agents: sample::agents(),
+            sessions: Vec::new(),
+            artifacts: Vec::new(),
+            decisions: Vec::new(),
+            todos: Vec::new(),
+            reminders: Vec::new(),
+            history: Vec::new(),
+            pinned: Vec::new(),
+            notifications: Vec::new(),
+            prs: Vec::new(),
+            work_items: Vec::new(),
+            templates: PipelineTemplates::default(),
+            paused: false,
+            screen: None,
+            started_at: now,
+        }
+    }
+
+    /// The sample board: six rows covering every row kind and task status.
+    pub fn sample() -> Self {
+        sample::state(Utc::now())
+    }
+
+    fn source(&self) -> BoardSource<'_> {
+        BoardSource {
+            rows: &self.rows,
+            tasks: &self.tasks,
+            agents: &self.agents,
+            sessions: &self.sessions,
+            prs: &self.prs,
+            work_items: &self.work_items,
+        }
+    }
+
+    pub fn board(&self, filter: &BoardFilter) -> BoardSnapshot {
+        self.source().snapshot(filter)
+    }
+
+    fn row(&self, id: &RowId) -> Result<&Row, EngineError> {
+        self.rows
+            .iter()
+            .find(|r| &r.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("row {id}")))
+    }
+
+    fn row_mut(&mut self, id: &RowId) -> Result<&mut Row, EngineError> {
+        self.rows
+            .iter_mut()
+            .find(|r| &r.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("row {id}")))
+    }
+
+    fn task_index(&self, id: &TaskId) -> Result<usize, EngineError> {
+        self.tasks
+            .iter()
+            .position(|t| &t.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("task {id}")))
+    }
+
+    fn todo_mut(&mut self, id: &TodoId) -> Result<&mut Todo, EngineError> {
+        self.todos
+            .iter_mut()
+            .find(|t| &t.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("todo {id}")))
+    }
+
+    fn move_task(
+        &mut self,
+        id: &TaskId,
+        to: TaskStatus,
+        why: TransitionCause,
+    ) -> Result<(), EngineError> {
+        let i = self.task_index(id)?;
+        self.tasks[i] = transition(&self.tasks[i], to, why)?;
+        settle(&mut self.tasks);
+        Ok(())
+    }
+
+    fn add_tasks(&mut self, new: Vec<NewTask>) -> Vec<TaskId> {
+        let mut built = build_tasks(new, &self.tasks, Utc::now(), TaskId::new);
+        let ids = built.iter().map(|t| t.id.clone()).collect();
+        self.tasks.append(&mut built);
+        settle(&mut self.tasks);
+        ids
+    }
+
+    fn create_row(&mut self, new: NewRow) -> RowId {
+        let rank = match &new.before {
+            Some(b) => self.rows.iter().find(|r| &r.id == b).map_or(0, |r| r.rank),
+            None => self.rows.iter().map(|r| r.rank).max().unwrap_or(0) + 1,
+        };
+        if new.before.is_some() {
+            for r in self.rows.iter_mut().filter(|r| r.rank >= rank) {
+                r.rank += 1;
+            }
+        }
+        let row = Row {
+            id: RowId::new(),
+            kind: new.kind,
+            title: new.title,
+            body_md: new.body_md,
+            state: RowState::Open,
+            rank,
+            hold: new.hold,
+            parent: new.parent,
+            depends_on: new.depends_on,
+            repo: new.repo,
+            branch: None,
+            pr: new.pr,
+            work_item: new.work_item,
+            created_at: Utc::now(),
+            closed_at: None,
+        };
+        let id = row.id.clone();
+        let tasks = pipeline_for(&row, &self.templates);
+        self.rows.push(row);
+        self.add_tasks(tasks);
+        id
+    }
+
+    /// Answers one command. Commands that need real IO return `Unsupported`.
+    pub fn handle(&mut self, cmd: Command) -> Result<(Reply, Vec<Event>), EngineError> {
+        use Command::*;
+        let board = |refs: Vec<EntityRef>| vec![Event::changed(Topic::Board, refs)];
+        let now = Utc::now();
+        Ok(match cmd {
+            BoardGet { filter } => (Reply::Board(self.board(&filter)), vec![]),
+            RowGet { id } => {
+                let row = self.row(&id)?;
+                let detail = RowDetail {
+                    view: self.source().row_view(row),
+                    artifacts: self
+                        .artifacts
+                        .iter()
+                        .filter(|a| a.row_id == id)
+                        .cloned()
+                        .collect(),
+                    decisions: self
+                        .decisions
+                        .iter()
+                        .filter(|d| d.row_id == id)
+                        .cloned()
+                        .collect(),
+                    todos: self
+                        .todos
+                        .iter()
+                        .filter(|t| t.links.contains(&EntityRef::Row(id.clone())))
+                        .cloned()
+                        .collect(),
+                    children: self
+                        .rows
+                        .iter()
+                        .filter(|r| r.parent.as_ref() == Some(&id))
+                        .map(|r| r.id.clone())
+                        .collect(),
+                };
+                (Reply::Row(Box::new(detail)), vec![])
+            }
+            RowCreate(new) => {
+                let id = self.create_row(new);
+                (
+                    Reply::Created { id: id.0.clone() },
+                    board(vec![EntityRef::Row(id)]),
+                )
+            }
+            RowUpdate { id, patch } => {
+                patch.apply(self.row_mut(&id)?);
+                (Reply::Ok, board(vec![EntityRef::Row(id)]))
+            }
+            RowMove { id, before } => {
+                self.row(&id)?;
+                let mut order: Vec<RowId> = {
+                    let mut rows: Vec<&Row> = self.rows.iter().filter(|r| r.id != id).collect();
+                    rows.sort_by_key(|r| r.rank);
+                    rows.into_iter().map(|r| r.id.clone()).collect()
+                };
+                let at = before
+                    .as_ref()
+                    .and_then(|b| order.iter().position(|r| r == b))
+                    .unwrap_or(order.len());
+                order.insert(at, id.clone());
+                for (rank, rid) in order.iter().enumerate() {
+                    self.row_mut(rid)?.rank = rank as i64 + 1;
+                }
+                (Reply::Ok, board(vec![EntityRef::Row(id)]))
+            }
+            RowClose { id } => {
+                let row = self.row_mut(&id)?;
+                row.state = RowState::Closed;
+                row.closed_at = Some(now);
+                for t in self
+                    .tasks
+                    .iter_mut()
+                    .filter(|t| t.row_id == id && t.is_open())
+                {
+                    *t = transition(
+                        t,
+                        TaskStatus::Closed,
+                        TransitionCause::Close {
+                            resolution: Resolution::Cancelled,
+                        },
+                    )?;
+                }
+                (Reply::Ok, board(vec![EntityRef::Row(id)]))
+            }
+            RowReopen { id } => {
+                let row = self.row_mut(&id)?;
+                row.state = RowState::Open;
+                row.closed_at = None;
+                (Reply::Ok, board(vec![EntityRef::Row(id)]))
+            }
+            RowSplit { id } => {
+                self.row(&id)?;
+                let mut t = NewTask::manual(id.clone(), "Split into rows");
+                t.kind = TaskKind::Split;
+                t.origin = TaskOrigin::Manual;
+                let ids = self.add_tasks(vec![t]);
+                (
+                    Reply::Created {
+                        id: ids.first().map(|i| i.0.clone()).unwrap_or_default(),
+                    },
+                    board(vec![EntityRef::Row(id)]),
+                )
+            }
+            TaskGet { id } => {
+                let task = self.tasks[self.task_index(&id)?].clone();
+                let row = self.row(&task.row_id)?.clone();
+                let session = task
+                    .session
+                    .as_ref()
+                    .and_then(|s| self.sessions.iter().find(|x| &x.id == s))
+                    .cloned();
+                let artifacts = self
+                    .artifacts
+                    .iter()
+                    .filter(|a| a.task_id.as_ref() == Some(&id))
+                    .cloned()
+                    .collect();
+                let detail = TaskDetail {
+                    view: self.source().task_view(task),
+                    row,
+                    session,
+                    artifacts,
+                };
+                (Reply::Task(Box::new(detail)), vec![])
+            }
+            TaskCreate(new) => {
+                let row = new.row_id.clone();
+                self.row(&row)?;
+                let ids = self.add_tasks(vec![new]);
+                (
+                    Reply::Created {
+                        id: ids.first().map(|i| i.0.clone()).unwrap_or_default(),
+                    },
+                    board(vec![EntityRef::Row(row)]),
+                )
+            }
+            TaskUpdate { id, patch } => {
+                let i = self.task_index(&id)?;
+                patch.apply(&mut self.tasks[i]);
+                settle(&mut self.tasks);
+                (Reply::Ok, board(vec![EntityRef::Task(id)]))
+            }
+            TaskClose { id, resolution, .. } => {
+                self.move_task(
+                    &id,
+                    TaskStatus::Closed,
+                    TransitionCause::Close { resolution },
+                )?;
+                (Reply::Ok, board(vec![EntityRef::Task(id)]))
+            }
+            TaskReopen { id, .. } => {
+                self.move_task(&id, TaskStatus::Waiting, TransitionCause::Reopen)?;
+                (Reply::Ok, board(vec![EntityRef::Task(id)]))
+            }
+            TaskComplete {
+                id,
+                summary,
+                artifacts,
+            } => {
+                let row_id = self.tasks[self.task_index(&id)?].row_id.clone();
+                self.move_task(
+                    &id,
+                    TaskStatus::Closed,
+                    TransitionCause::Close {
+                        resolution: Resolution::Done,
+                    },
+                )?;
+                let summary_artifact = NewArtifact {
+                    row_id: None,
+                    task_id: None,
+                    kind: ArtifactKind::Summary,
+                    title: "Summary".into(),
+                    content_md: summary,
+                    path: None,
+                };
+                for a in std::iter::once(summary_artifact).chain(artifacts) {
+                    self.artifacts.push(Artifact {
+                        id: ArtifactId::new(),
+                        row_id: row_id.clone(),
+                        task_id: Some(id.clone()),
+                        kind: a.kind,
+                        title: a.title,
+                        content_md: a.content_md,
+                        path: a.path,
+                        created_at: now,
+                    });
+                }
+                (Reply::Ok, board(vec![EntityRef::Task(id)]))
+            }
+            TaskBlock { id, question } => {
+                self.move_task(
+                    &id,
+                    TaskStatus::Blocked,
+                    TransitionCause::Block {
+                        reason: BlockReason::Question { text: question },
+                    },
+                )?;
+                (Reply::Ok, board(vec![EntityRef::Task(id)]))
+            }
+            TaskReply { id, .. } => {
+                let i = self.task_index(&id)?;
+                // Agent tasks carry on; my own tasks (merge, review) just stay mine.
+                let to = if self.tasks[i].is_assigned_to_me() {
+                    (TaskStatus::Waiting, TransitionCause::Requeue)
+                } else {
+                    (TaskStatus::InProgress, TransitionCause::Resume)
+                };
+                self.move_task(&id, to.0, to.1)?;
+                (Reply::Ok, board(vec![EntityRef::Task(id)]))
+            }
+            TaskStart { id } => {
+                self.move_task(
+                    &id,
+                    TaskStatus::InProgress,
+                    TransitionCause::Start { session: None },
+                )?;
+                (Reply::Ok, board(vec![EntityRef::Task(id)]))
+            }
+            AgentList => (Reply::Agents(self.agents.clone()), vec![]),
+            SessionList { task } => (
+                Reply::Sessions(
+                    self.sessions
+                        .iter()
+                        .filter(|s| task.is_none() || s.task_id == task)
+                        .cloned()
+                        .collect(),
+                ),
+                vec![],
+            ),
+            SessionTranscript { .. } => (Reply::Transcript(Vec::new()), vec![]),
+            ArtifactAdd(a) => {
+                let row_id = match (&a.row_id, &a.task_id) {
+                    (Some(r), _) => r.clone(),
+                    (None, Some(t)) => self.tasks[self.task_index(t)?].row_id.clone(),
+                    (None, None) => {
+                        return Err(EngineError::new(
+                            ErrorCode::InvalidParams,
+                            "artifact.add needs row_id or task_id",
+                        ));
+                    }
+                };
+                let id = ArtifactId::new();
+                self.artifacts.push(Artifact {
+                    id: id.clone(),
+                    row_id: row_id.clone(),
+                    task_id: a.task_id,
+                    kind: a.kind,
+                    title: a.title,
+                    content_md: a.content_md,
+                    path: a.path,
+                    created_at: now,
+                });
+                (
+                    Reply::Created { id: id.0 },
+                    board(vec![EntityRef::Row(row_id)]),
+                )
+            }
+            ArtifactList { row } => (
+                Reply::Artifacts(
+                    self.artifacts
+                        .iter()
+                        .filter(|a| a.row_id == row)
+                        .cloned()
+                        .collect(),
+                ),
+                vec![],
+            ),
+            DecisionAdd(d) => {
+                self.row(&d.row_id)?;
+                let id = DecisionId::new();
+                self.decisions.push(Decision {
+                    id: id.clone(),
+                    row_id: d.row_id.clone(),
+                    question: d.question,
+                    choice: d.choice,
+                    why: d.why,
+                    made_by: d.made_by.unwrap_or_else(AgentId::me),
+                    at: now,
+                });
+                (
+                    Reply::Created { id: id.0 },
+                    board(vec![EntityRef::Row(d.row_id)]),
+                )
+            }
+            DecisionList { row } => (
+                Reply::Decisions(
+                    self.decisions
+                        .iter()
+                        .filter(|d| d.row_id == row)
+                        .cloned()
+                        .collect(),
+                ),
+                vec![],
+            ),
+            TodoList { filter } => {
+                let mut todos: Vec<&Todo> = self
+                    .todos
+                    .iter()
+                    .filter(|t| filter.include_done || !t.is_done())
+                    .filter(|t| {
+                        filter
+                            .text
+                            .as_deref()
+                            .is_none_or(|q| t.title.to_lowercase().contains(&q.to_lowercase()))
+                    })
+                    .filter(|t| {
+                        filter
+                            .linked_to
+                            .as_ref()
+                            .is_none_or(|l| t.links.contains(l))
+                    })
+                    .collect();
+                todos.sort_by_key(|t| t.order);
+                let views = todos
+                    .into_iter()
+                    .map(|t| TodoView {
+                        todo: t.clone(),
+                        reminders: self
+                            .reminders
+                            .iter()
+                            .filter(|r| r.todo_id == t.id)
+                            .cloned()
+                            .collect(),
+                    })
+                    .collect();
+                (Reply::Todos(views), vec![])
+            }
+            TodoCreate(new) => {
+                let id = TodoId::new();
+                let order = self.todos.iter().map(|t| t.order).max().unwrap_or(0) + 1;
+                for when in new.reminders {
+                    self.reminders.push(Reminder {
+                        id: ReminderId::new(),
+                        todo_id: id.clone(),
+                        when,
+                        fired_at: None,
+                        snoozed_until: None,
+                    });
+                }
+                self.todos.push(Todo {
+                    id: id.clone(),
+                    title: new.title,
+                    body_md: new.body_md,
+                    due_at: new.due_at,
+                    done_at: None,
+                    links: new.links,
+                    order,
+                    created_at: now,
+                    updated_at: now,
+                });
+                (Reply::Created { id: id.0.clone() }, todo_changed(id))
+            }
+            TodoUpdate { id, patch } => {
+                let t = self.todo_mut(&id)?;
+                patch.apply(t);
+                t.updated_at = now;
+                (Reply::Ok, todo_changed(id))
+            }
+            TodoDone { id, done } => {
+                let t = self.todo_mut(&id)?;
+                t.done_at = done.then_some(now);
+                t.updated_at = now;
+                (Reply::Ok, todo_changed(id))
+            }
+            TodoDelete { id } => {
+                self.todo_mut(&id)?;
+                self.todos.retain(|t| t.id != id);
+                self.reminders.retain(|r| r.todo_id != id);
+                (Reply::Ok, todo_changed(id))
+            }
+            TodoPromote { id } => {
+                let todo = self.todo_mut(&id)?.clone();
+                let mut new = NewRow::new(RowKind::Personal, todo.title.clone());
+                new.body_md = todo.body_md.clone();
+                let row = self.create_row(new);
+                self.todo_mut(&id)?.links.push(EntityRef::Row(row.clone()));
+                let mut events = todo_changed(id);
+                events.extend(board(vec![EntityRef::Row(row.clone())]));
+                (Reply::RowCreated { id: row }, events)
+            }
+            ReminderSet { todo, when } => {
+                self.todo_mut(&todo)?;
+                let id = ReminderId::new();
+                self.reminders.push(Reminder {
+                    id: id.clone(),
+                    todo_id: todo.clone(),
+                    when,
+                    fired_at: None,
+                    snoozed_until: None,
+                });
+                (Reply::Created { id: id.0 }, todo_changed(todo))
+            }
+            ReminderSnooze { id, until } => {
+                let r = self
+                    .reminders
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| EngineError::not_found(format!("reminder {id}")))?;
+                r.fired_at = None;
+                r.snoozed_until = Some(until);
+                let todo = r.todo_id.clone();
+                (Reply::Ok, todo_changed(todo))
+            }
+            ReminderDelete { id } => {
+                self.reminders.retain(|r| r.id != id);
+                (Reply::Ok, vec![Event::changed(Topic::Todo, vec![])])
+            }
+            Search(q) => (Reply::SearchHits(self.search(&q)), vec![]),
+            HistoryRecord { target } => {
+                let title = self.title_of(&target);
+                let recent = self
+                    .history
+                    .iter_mut()
+                    .filter(|h| h.target == target)
+                    .find(|h| (now - h.visited_at).num_seconds() < REVISIT_WINDOW_SECS);
+                match recent {
+                    Some(h) => h.visited_at = now,
+                    None => self.history.push(HistoryEntry {
+                        id: HistoryId::new(),
+                        target: target.clone(),
+                        title,
+                        subtitle: None,
+                        visited_at: now,
+                    }),
+                }
+                (
+                    Reply::Ok,
+                    vec![Event::changed(Topic::History, vec![target])],
+                )
+            }
+            HistoryList { filter } => {
+                let mut list: Vec<HistoryEntry> = self
+                    .history
+                    .iter()
+                    .filter(|h| filter.matches(h))
+                    .cloned()
+                    .collect();
+                list.sort_by_key(|h| std::cmp::Reverse(h.visited_at));
+                list.truncate(filter.limit as usize);
+                (Reply::History(list), vec![])
+            }
+            HistoryRecent { limit } => (Reply::Recent(self.recent(limit)), vec![]),
+            HistoryPin { target, pinned } => {
+                self.pinned.retain(|p| p != &target);
+                if pinned {
+                    self.pinned.push(target.clone());
+                }
+                (
+                    Reply::Ok,
+                    vec![Event::changed(Topic::History, vec![target])],
+                )
+            }
+            HistoryClear { before } => {
+                self.history.retain(|h| {
+                    self.pinned.contains(&h.target) || before.is_some_and(|b| h.visited_at >= b)
+                });
+                (Reply::Ok, vec![Event::changed(Topic::History, vec![])])
+            }
+            OrchestratorStatus => (Reply::Orchestrator(self.orchestrator()), vec![]),
+            OrchestratorPause | OrchestratorResume => {
+                self.paused = matches!(cmd, OrchestratorPause);
+                let state = self.orchestrator();
+                (Reply::Ok, vec![Event::OrchestratorChanged { state }])
+            }
+            NotificationList { unread_only, limit } => {
+                let mut list: Vec<Notification> = self
+                    .notifications
+                    .iter()
+                    .filter(|n| !unread_only || n.read_at.is_none())
+                    .cloned()
+                    .collect();
+                list.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+                list.truncate(limit as usize);
+                (Reply::Notifications(list), vec![])
+            }
+            NotificationRead { ids } => {
+                for n in self
+                    .notifications
+                    .iter_mut()
+                    .filter(|n| ids.contains(&n.id))
+                {
+                    n.read_at = Some(now);
+                }
+                (Reply::Ok, vec![Event::NotificationsChanged])
+            }
+            NotificationDismiss { id } => {
+                self.notifications.retain(|n| n.id != id);
+                (Reply::Ok, vec![Event::NotificationsChanged])
+            }
+            Notify {
+                title,
+                body,
+                target,
+            } => {
+                let n = Notification {
+                    id: NotificationId::new(),
+                    kind: NotificationKind::Custom,
+                    level: Level::Action,
+                    title,
+                    body,
+                    target,
+                    actions: vec![],
+                    dedupe_key: format!("custom:{}", now.timestamp_micros()),
+                    created_at: now,
+                    read_at: None,
+                    resolved_at: None,
+                };
+                self.notifications.push(n.clone());
+                let delivery = Delivery {
+                    in_app: true,
+                    os_toast: false,
+                };
+                (
+                    Reply::Created { id: n.id.0.clone() },
+                    vec![Event::Notified {
+                        notification: Box::new(n),
+                        delivery,
+                    }],
+                )
+            }
+            AppNavigate { route } => (Reply::Ok, vec![Event::Navigate { route }]),
+            AppFocus => (Reply::Ok, vec![Event::Focus]),
+            AppScreen => (
+                Reply::Screen(Box::new(
+                    self.screen
+                        .clone()
+                        .unwrap_or_else(|| ScreenContext::page_only(Page::Board)),
+                )),
+                vec![],
+            ),
+            AppScreenSet { context } => {
+                self.screen = Some(context);
+                (Reply::Ok, vec![])
+            }
+            Version => (
+                Reply::Version(VersionInfo {
+                    version: env!("CARGO_PKG_VERSION").into(),
+                    protocol: PROTOCOL_VERSION,
+                }),
+                vec![],
+            ),
+            other => return Err(EngineError::unsupported(other.method())),
+        })
+    }
+
+    fn orchestrator(&self) -> OrchestratorState {
+        let running = self
+            .sessions
+            .iter()
+            .filter(|s| matches!(s.state, SessionState::Running | SessionState::Starting))
+            .count() as u32;
+        let active = self
+            .rows
+            .iter()
+            .filter(|r| {
+                self.tasks
+                    .iter()
+                    .any(|t| t.row_id == r.id && t.status == TaskStatus::InProgress)
+            })
+            .count() as u32;
+        OrchestratorState {
+            paused: self.paused,
+            running_sessions: running,
+            max_parallel_agents: 3,
+            active_rows: active,
+            max_active_rows: 2,
+        }
+    }
+
+    fn title_of(&self, target: &EntityRef) -> String {
+        match target {
+            EntityRef::Row(id) => self
+                .rows
+                .iter()
+                .find(|r| &r.id == id)
+                .map(|r| r.title.clone()),
+            EntityRef::Task(id) => self
+                .tasks
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| t.title.clone()),
+            EntityRef::Todo(id) => self
+                .todos
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| t.title.clone()),
+            EntityRef::Pr(pr) => self
+                .prs
+                .iter()
+                .find(|p| &p.pr == pr)
+                .map(|p| format!("#{} {}", pr.number, p.title)),
+            EntityRef::WorkItem(wi) => self
+                .work_items
+                .iter()
+                .find(|w| &w.wi == wi)
+                .map(|w| format!("{} {}", wi.id, w.title)),
+            EntityRef::Url(u) => Some(u.clone()),
+        }
+        .unwrap_or_else(|| target.key())
+    }
+
+    fn recent(&self, limit: u32) -> Vec<RecentItem> {
+        let mut entries: Vec<&HistoryEntry> = self.history.iter().collect();
+        entries.sort_by_key(|h| std::cmp::Reverse(h.visited_at));
+        let mut out: Vec<RecentItem> = Vec::new();
+        for h in entries {
+            if out.iter().any(|r| r.target == h.target) {
+                continue;
+            }
+            out.push(RecentItem {
+                target: h.target.clone(),
+                title: h.title.clone(),
+                state: match &h.target {
+                    EntityRef::Pr(pr) => self
+                        .prs
+                        .iter()
+                        .find(|p| &p.pr == pr)
+                        .map(PrSnapshot::remote_state),
+                    _ => None,
+                },
+                last_visited: h.visited_at,
+                pinned: self.pinned.contains(&h.target),
+            });
+        }
+        out.sort_by_key(|r| !r.pinned);
+        out.truncate(limit as usize);
+        out
+    }
+
+    fn search(&self, q: &SearchQuery) -> Vec<SearchHit> {
+        let text = q.text.to_lowercase();
+        let wants = |k: SearchKind| q.kinds.is_empty() || q.kinds.contains(&k);
+        let hit = |target, kind, title: &str| SearchHit {
+            target,
+            kind,
+            title: title.to_owned(),
+            snippet: String::new(),
+            score: 1.0,
+        };
+        let mut out = Vec::new();
+        if wants(SearchKind::Row) {
+            out.extend(
+                self.rows
+                    .iter()
+                    .filter(|r| r.title.to_lowercase().contains(&text))
+                    .map(|r| hit(EntityRef::Row(r.id.clone()), SearchKind::Row, &r.title)),
+            );
+        }
+        if wants(SearchKind::Task) {
+            out.extend(
+                self.tasks
+                    .iter()
+                    .filter(|t| t.title.to_lowercase().contains(&text))
+                    .map(|t| hit(EntityRef::Task(t.id.clone()), SearchKind::Task, &t.title)),
+            );
+        }
+        if wants(SearchKind::Todo) {
+            out.extend(
+                self.todos
+                    .iter()
+                    .filter(|t| t.title.to_lowercase().contains(&text))
+                    .map(|t| hit(EntityRef::Todo(t.id.clone()), SearchKind::Todo, &t.title)),
+            );
+        }
+        out.truncate(q.limit as usize);
+        out
+    }
+}
+
+fn todo_changed(id: TodoId) -> Vec<Event> {
+    vec![Event::changed(Topic::Todo, vec![EntityRef::Todo(id)])]
+}
+
+/// An engine backed by [`FakeState`], running on its own thread. No IO.
+pub struct FakeEngine;
+
+impl FakeEngine {
+    /// Starts with the sample board.
+    pub fn start() -> EngineHandle {
+        Self::start_with(FakeState::sample())
+    }
+
+    /// Starts with the given state. The thread ends when every handle is dropped.
+    pub fn start_with(mut state: FakeState) -> EngineHandle {
+        let (handle, inbox) = EngineHandle::channel();
+        let spawned = thread::Builder::new()
+            .name("pabrica-fake-engine".into())
+            .spawn(move || {
+                while let Ok(env) = inbox.requests.recv() {
+                    let result = state.handle(env.command).map(|(reply, events)| {
+                        for ev in events {
+                            inbox.bus.publish(ev);
+                        }
+                        reply
+                    });
+                    let _ = env.reply.send(result);
+                }
+            });
+        // If the thread cannot start, calls fail with `Stopped`, which callers already handle.
+        drop(spawned);
+        handle
+    }
+}
+
+#[cfg(test)]
+mod tests;

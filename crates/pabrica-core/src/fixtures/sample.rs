@@ -1,0 +1,519 @@
+//! Realistic sample data: every row kind and every task status.
+
+use chrono::Duration;
+
+use crate::history::*;
+use crate::ids::*;
+use crate::integration::*;
+use crate::model::*;
+use crate::notify::*;
+use crate::refs::*;
+use crate::todo::*;
+
+use super::FakeState;
+
+pub fn github() -> ProviderId {
+    ProviderId::from("github:github.com")
+}
+
+pub fn ado() -> ProviderId {
+    ProviderId::from("ado:work")
+}
+
+pub fn pr(number: u64) -> PrRef {
+    PrRef {
+        provider: github(),
+        repo: "example/doors".into(),
+        number,
+    }
+}
+
+pub fn work_item(id: u64) -> WorkItemRef {
+    WorkItemRef {
+        provider: ado(),
+        project: "Doors".into(),
+        id,
+    }
+}
+
+/// Architect, Developer, Reviewer and me.
+pub fn agents() -> Vec<Agent> {
+    let a = |id: &str, name: &str, role, model: &str| Agent {
+        id: AgentId::from(id),
+        name: name.into(),
+        role,
+        model: ModelPolicy::from(model.to_owned()),
+        enabled: true,
+    };
+    vec![
+        a("architect", "Architect", AgentRole::Architect, "fable"),
+        a("developer", "Developer", AgentRole::Developer, "opus"),
+        a("reviewer", "Reviewer", AgentRole::Reviewer, "fable"),
+        a("me", "Me", AgentRole::Human, "dynamic"),
+    ]
+}
+
+/// Builds tasks in order, chaining pipeline tasks within a row.
+struct Builder {
+    now: Timestamp,
+    tasks: Vec<Task>,
+}
+
+impl Builder {
+    fn add(
+        &mut self,
+        row: &str,
+        kind: TaskKind,
+        title: &str,
+        status: TaskStatus,
+        who: Option<&str>,
+        origin: TaskOrigin,
+    ) -> TaskId {
+        let n = self.tasks.len() as i64 + 1;
+        let id = TaskId(format!("task_{n}"));
+        let row_id = RowId::from(row);
+        let pipeline = origin == TaskOrigin::Pipeline;
+        let depends_on = self
+            .tasks
+            .iter()
+            .rev()
+            .find(|t| t.row_id == row_id && t.origin == TaskOrigin::Pipeline)
+            .filter(|_| pipeline && kind != TaskKind::CodeReview)
+            .map(|t| vec![t.id.clone()])
+            .unwrap_or_default();
+        let order = self.tasks.iter().filter(|t| t.row_id == row_id).count() as i64 + 1;
+        self.tasks.push(Task {
+            id: id.clone(),
+            row_id,
+            kind,
+            title: title.into(),
+            body_md: String::new(),
+            status,
+            block: None,
+            resolution: (status == TaskStatus::Closed).then_some(Resolution::Done),
+            assignee: who.map(AgentId::from),
+            depends_on,
+            origin,
+            session: None,
+            order,
+            url: None,
+            created_at: self.now - Duration::hours(48) + Duration::minutes(n),
+        });
+        id
+    }
+
+    fn pipe(&mut self, row: &str, kind: TaskKind, status: TaskStatus, who: Option<&str>) -> TaskId {
+        self.add(row, kind, kind.label(), status, who, TaskOrigin::Pipeline)
+    }
+
+    fn manual(&mut self, row: &str, title: &str, status: TaskStatus, who: &str) -> TaskId {
+        self.add(
+            row,
+            TaskKind::Manual,
+            title,
+            status,
+            Some(who),
+            TaskOrigin::Manual,
+        )
+    }
+
+    fn get(&mut self, id: &TaskId) -> &mut Task {
+        let i = self.tasks.iter().position(|t| &t.id == id).unwrap_or(0);
+        &mut self.tasks[i]
+    }
+}
+
+fn row(id: &str, kind: RowKind, title: &str, rank: i64, now: Timestamp) -> Row {
+    Row {
+        id: RowId::from(id),
+        kind,
+        title: title.into(),
+        body_md: String::new(),
+        state: RowState::Open,
+        rank,
+        hold: false,
+        parent: None,
+        depends_on: vec![],
+        repo: None,
+        branch: None,
+        pr: None,
+        work_item: None,
+        created_at: now - Duration::days(3) + Duration::minutes(rank),
+        closed_at: None,
+    }
+}
+
+struct SessionSpec<'a> {
+    id: &'a str,
+    task: &'a TaskId,
+    agent: &'a str,
+    model: &'a str,
+    state: SessionState,
+    tokens: u64,
+    action: &'a str,
+}
+
+fn session(s: SessionSpec<'_>, now: Timestamp) -> Session {
+    Session {
+        id: SessionId::from(s.id),
+        claude_session_id: Some(format!("claude-{}", s.id)),
+        task_id: Some(s.task.clone()),
+        agent_id: AgentId::from(s.agent),
+        cwd: "worktrees/doors".into(),
+        model: s.model.into(),
+        state: s.state,
+        context_tokens: s.tokens,
+        context_limit: 200_000,
+        cost_usd: s.tokens as f64 / 100_000.0,
+        last_action: Some(s.action.into()),
+        updated_at: now,
+    }
+}
+
+/// The sample board, timed relative to `now`.
+pub fn state(now: Timestamp) -> FakeState {
+    use TaskKind::*;
+    use TaskStatus::*;
+    let mut b = Builder {
+        now,
+        tasks: Vec::new(),
+    };
+
+    // 1. A feature mid-development, with a blocked review-comment task.
+    let mut feature = row(
+        "row_feature",
+        RowKind::Feature,
+        "Door schedule editor",
+        1,
+        now,
+    );
+    feature.body_md = "Let operators edit door schedules from the web client.".into();
+    feature.repo = Some(RepoId::from("doors"));
+    feature.branch = Some("pabrica/door-schedule-editor".into());
+    feature.pr = Some(pr(42));
+    feature.work_item = Some(work_item(1234));
+    b.pipe("row_feature", Research, Closed, Some("architect"));
+    b.pipe("row_feature", Plan, Closed, Some("architect"));
+    let develop = b.pipe("row_feature", Develop, InProgress, Some("developer"));
+    b.pipe("row_feature", Review, Waiting, None);
+    b.pipe("row_feature", Test, Waiting, None);
+    b.pipe("row_feature", HumanReview, Waiting, Some("me"));
+    let comment = b.add(
+        "row_feature",
+        AddressComment,
+        "Address comment from sam: Should this return 404 or an empty list?",
+        Blocked,
+        Some("developer"),
+        TaskOrigin::Event {
+            key: "github:github.com/example/doors#42:thread:PRRT_1".into(),
+        },
+    );
+    {
+        let t = b.get(&comment);
+        t.url = Some("https://github.com/example/doors/pull/42#discussion_r1".into());
+        t.block = Some(BlockReason::Question {
+            text: "Sam asks whether GET /schedules/{id} should return 404 or an empty list. Which do you want?".into(),
+        });
+        t.session = Some(SessionId::from("ses_comment"));
+    }
+    b.get(&develop).session = Some(SessionId::from("ses_develop"));
+
+    // 2. A bug being investigated.
+    let bug = row(
+        "row_bug",
+        RowKind::Bug,
+        "Login fails after token refresh",
+        2,
+        now,
+    );
+    let investigate = b.pipe("row_bug", Investigate, InProgress, Some("architect"));
+    b.get(&investigate).session = Some(SessionId::from("ses_investigate"));
+    b.pipe("row_bug", Fix, Waiting, None);
+    b.pipe("row_bug", Review, Waiting, None);
+    b.pipe("row_bug", Test, Waiting, None);
+    b.pipe("row_bug", HumanReview, Waiting, Some("me"));
+
+    // 3. Reviewing someone else's PR, with a mention for me.
+    let mut review = row(
+        "row_review",
+        RowKind::PrReview,
+        "Review: add retry policy (#57)",
+        3,
+        now,
+    );
+    review.pr = Some(pr(57));
+    review.repo = Some(RepoId::from("doors"));
+    b.pipe("row_review", PrSummary, Closed, Some("reviewer"));
+    let code_review = b.pipe("row_review", CodeReview, InProgress, Some("reviewer"));
+    b.get(&code_review).session = Some(SessionId::from("ses_review"));
+    let mention_url = "https://github.com/example/doors/pull/57#issuecomment-9";
+    let mention = b.add(
+        "row_review",
+        Mention,
+        "sam mentioned you: @ccldd can you check the backoff numbers?",
+        Blocked,
+        Some("me"),
+        TaskOrigin::Event {
+            key: format!("github:github.com/example/doors#57:mention:{mention_url}"),
+        },
+    );
+    {
+        let t = b.get(&mention);
+        t.url = Some(mention_url.into());
+        t.block = Some(BlockReason::Mention {
+            url: mention_url.into(),
+        });
+    }
+
+    // 4. An ADO work item with my own follow-ups.
+    let mut wi_row = row(
+        "row_workitem",
+        RowKind::WorkItem,
+        "5678 Update controller firmware notes",
+        4,
+        now,
+    );
+    wi_row.work_item = Some(work_item(5678));
+    b.manual("row_workitem", "Attend the design meeting", Closed, "me");
+    b.manual("row_workitem", "Follow up with Sam in Teams", Waiting, "me");
+    b.manual("row_workitem", "Draft release notes", Waiting, "developer");
+
+    // 5. A personal row.
+    let personal = row(
+        "row_personal",
+        RowKind::Personal,
+        "Write the KPI doc",
+        5,
+        now,
+    );
+    b.manual(
+        "row_personal",
+        "Collect last quarter's numbers",
+        Closed,
+        "me",
+    );
+    b.manual("row_personal", "Draft the outline", Waiting, "me");
+
+    // 6. A held feature that has not started.
+    let mut held = row(
+        "row_backlog",
+        RowKind::Feature,
+        "Dark mode for the board",
+        6,
+        now,
+    );
+    held.hold = true;
+    for k in [Research, Plan, Develop, Review, Test] {
+        b.pipe("row_backlog", k, Waiting, None);
+    }
+    b.pipe("row_backlog", HumanReview, Waiting, Some("me"));
+
+    let sessions = vec![
+        session(
+            SessionSpec {
+                id: "ses_develop",
+                task: &develop,
+                agent: "developer",
+                model: "opus",
+                state: SessionState::Running,
+                tokens: 92_000,
+                action: "Edit src/schedule/editor.rs",
+            },
+            now,
+        ),
+        session(
+            SessionSpec {
+                id: "ses_comment",
+                task: &comment,
+                agent: "developer",
+                model: "opus",
+                state: SessionState::WaitingHuman,
+                tokens: 31_000,
+                action: "Asked a question",
+            },
+            now,
+        ),
+        session(
+            SessionSpec {
+                id: "ses_investigate",
+                task: &investigate,
+                agent: "architect",
+                model: "fable",
+                state: SessionState::Running,
+                tokens: 54_000,
+                action: "Read auth/refresh.rs",
+            },
+            now,
+        ),
+        session(
+            SessionSpec {
+                id: "ses_review",
+                task: &code_review,
+                agent: "reviewer",
+                model: "fable",
+                state: SessionState::Running,
+                tokens: 120_000,
+                action: "Read src/retry.rs",
+            },
+            now,
+        ),
+    ];
+
+    let prs = vec![
+        PrSnapshot {
+            pr: pr(42),
+            title: "Door schedule editor".into(),
+            state: PrState::Open,
+            draft: true,
+            mergeable: Mergeable::Mergeable,
+            review: ReviewDecision::ReviewRequired,
+            checks: CheckRollup::Pending,
+            head_sha: "a1b2c3d".into(),
+            head_branch: "pabrica/door-schedule-editor".into(),
+            base_branch: "main".into(),
+            open_threads: 1,
+            updated_at: now - Duration::minutes(20),
+            url: "https://github.com/example/doors/pull/42".into(),
+        },
+        PrSnapshot {
+            pr: pr(57),
+            title: "Add retry policy".into(),
+            state: PrState::Open,
+            draft: false,
+            mergeable: Mergeable::Mergeable,
+            review: ReviewDecision::ReviewRequired,
+            checks: CheckRollup::Success,
+            head_sha: "9f8e7d6".into(),
+            head_branch: "sam/retry".into(),
+            base_branch: "main".into(),
+            open_threads: 3,
+            updated_at: now - Duration::hours(2),
+            url: "https://github.com/example/doors/pull/57".into(),
+        },
+    ];
+
+    let wi = |id: u64, title: &str, kind: &str| WorkItemSnapshot {
+        wi: work_item(id),
+        rev: 7,
+        title: title.into(),
+        kind: kind.into(),
+        state: "Active".into(),
+        assigned_to: Some("Me".into()),
+        iteration: Some("Doors\\Sprint 42".into()),
+        url: format!("https://tfs.example.com/tfs/DefaultCollection/Doors/_workitems/edit/{id}"),
+        updated_at: now - Duration::days(1),
+    };
+    let work_items = vec![
+        wi(1234, "Door schedule editor", "Feature Backlog"),
+        wi(5678, "Update controller firmware notes", "Task"),
+    ];
+
+    let todo = |id: &str, title: &str, due: Option<Timestamp>, done: bool, order: i64| Todo {
+        id: TodoId::from(id),
+        title: title.into(),
+        body_md: String::new(),
+        due_at: due,
+        done_at: done.then_some(now - Duration::hours(3)),
+        links: vec![],
+        order,
+        created_at: now - Duration::days(2),
+        updated_at: now - Duration::days(1),
+    };
+    let mut kpis = todo(
+        "todo_kpis",
+        "Send KPIs",
+        Some(now + Duration::hours(4)),
+        false,
+        1,
+    );
+    kpis.links = vec![EntityRef::Row(RowId::from("row_personal"))];
+    let todos = vec![
+        kpis,
+        todo(
+            "todo_cert",
+            "Renew the test certificate",
+            Some(now - Duration::days(1)),
+            false,
+            2,
+        ),
+        todo(
+            "todo_flights",
+            "Book flights for the offsite",
+            None,
+            false,
+            3,
+        ),
+        todo("todo_done", "Reply to Sam", None, true, 4),
+    ];
+    let reminders = vec![Reminder {
+        id: ReminderId::from("rem_kpis"),
+        todo_id: TodoId::from("todo_kpis"),
+        when: ReminderWhen::BeforeDue { minutes: 60 },
+        fired_at: None,
+        snoozed_until: None,
+    }];
+
+    let history = vec![
+        HistoryEntry {
+            id: HistoryId::from("hist_1"),
+            target: EntityRef::Row(RowId::from("row_feature")),
+            title: "Door schedule editor".into(),
+            subtitle: Some("doors".into()),
+            visited_at: now - Duration::minutes(5),
+        },
+        HistoryEntry {
+            id: HistoryId::from("hist_2"),
+            target: EntityRef::Pr(pr(57)),
+            title: "#57 Add retry policy".into(),
+            subtitle: Some("example/doors".into()),
+            visited_at: now - Duration::minutes(30),
+        },
+    ];
+
+    let notifications = vec![Notification {
+        id: NotificationId::from("ntf_mention"),
+        kind: NotificationKind::Mention,
+        level: Level::Action,
+        title: "sam mentioned you on #57".into(),
+        body: "@ccldd can you check the backoff numbers?".into(),
+        target: Some(EntityRef::Task(mention.clone())),
+        actions: vec![],
+        dedupe_key: format!("mention:{mention}"),
+        created_at: now - Duration::minutes(10),
+        read_at: None,
+        resolved_at: None,
+    }];
+
+    FakeState {
+        rows: vec![feature, bug, review, wi_row, personal, held],
+        tasks: b.tasks,
+        agents: agents(),
+        sessions,
+        artifacts: vec![Artifact {
+            id: ArtifactId::from("art_plan"),
+            row_id: RowId::from("row_feature"),
+            task_id: None,
+            kind: ArtifactKind::Plan,
+            title: "Plan".into(),
+            content_md: "1. Contracts\n2. Backend\n3. Frontend".into(),
+            path: None,
+            created_at: now - Duration::days(1),
+        }],
+        decisions: vec![Decision {
+            id: DecisionId::from("dec_1"),
+            row_id: RowId::from("row_feature"),
+            question: "Store schedules as RRULE or explicit slots?".into(),
+            choice: "Explicit slots".into(),
+            why: "The controller firmware only understands slots.".into(),
+            made_by: AgentId::from("architect"),
+            at: now - Duration::days(1),
+        }],
+        todos,
+        reminders,
+        history,
+        notifications,
+        prs,
+        work_items,
+        ..FakeState::empty(now)
+    }
+}

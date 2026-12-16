@@ -1,0 +1,412 @@
+//! Normalized remote state from GitHub, GitLab and Azure DevOps.
+
+use serde::{Deserialize, Serialize};
+
+use crate::ids::*;
+use crate::refs::*;
+
+/// A change seen by a provider, normalized so the rules do not care which host it came from.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntegrationEvent {
+    /// Stable dedupe key; a repeat poll or a restart yields the same key.
+    pub key: String,
+    pub at: Timestamp,
+    pub target: EntityRef,
+    pub kind: EventKind,
+}
+
+impl IntegrationEvent {
+    /// Builds an event with the standard key `<target>:<kind suffix>`.
+    pub fn new(target: EntityRef, kind: EventKind, at: Timestamp) -> Self {
+        let key = format!("{}:{}", target.key(), kind.key_suffix(at));
+        Self {
+            key,
+            at,
+            target,
+            kind,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EventKind {
+    PrOpened {
+        draft: bool,
+    },
+    PrDraft,
+    PrReady,
+    PrApproved,
+    PrChangesRequested,
+    /// Approved, green, mergeable and not a draft.
+    PrMergeReady {
+        head_sha: String,
+    },
+    PrMerged,
+    PrClosed,
+    ReviewThread {
+        thread_id: String,
+        author: String,
+        is_bot: bool,
+        excerpt: String,
+        url: String,
+    },
+    CiFailed {
+        head_sha: String,
+        checks: Vec<String>,
+    },
+    TestsFailed {
+        head_sha: String,
+        checks: Vec<String>,
+    },
+    CiPassed {
+        head_sha: String,
+    },
+    MergeConflict {
+        head_sha: String,
+    },
+    BranchBehind {
+        head_sha: String,
+    },
+    Mention {
+        author: String,
+        excerpt: String,
+        url: String,
+    },
+    ReviewRequested,
+    WorkItemChanged {
+        rev: u32,
+        fields: Vec<String>,
+    },
+}
+
+impl EventKind {
+    /// The per-occurrence part of a dedupe key. Sha-scoped kinds fire again for a new commit.
+    pub fn key_suffix(&self, at: Timestamp) -> String {
+        match self {
+            EventKind::PrOpened { .. } => "opened".into(),
+            EventKind::PrDraft => "draft".into(),
+            EventKind::PrReady => "ready".into(),
+            EventKind::PrApproved => "approved".into(),
+            EventKind::PrChangesRequested => format!("changes_requested@{}", at.timestamp()),
+            EventKind::PrMergeReady { head_sha } => format!("merge_ready@{head_sha}"),
+            EventKind::PrMerged => "merged".into(),
+            EventKind::PrClosed => "closed".into(),
+            EventKind::ReviewThread { thread_id, .. } => format!("thread:{thread_id}"),
+            EventKind::CiFailed { head_sha, .. } => format!("ci_failed@{head_sha}"),
+            EventKind::TestsFailed { head_sha, .. } => format!("tests_failed@{head_sha}"),
+            EventKind::CiPassed { head_sha } => format!("ci_passed@{head_sha}"),
+            EventKind::MergeConflict { head_sha } => format!("conflict@{head_sha}"),
+            EventKind::BranchBehind { head_sha } => format!("behind@{head_sha}"),
+            EventKind::Mention { url, .. } => format!("mention:{url}"),
+            EventKind::ReviewRequested => "review_requested".into(),
+            EventKind::WorkItemChanged { rev, .. } => format!("rev:{rev}"),
+        }
+    }
+}
+
+/// Who you are on a provider, so mentions and "not by me" rules work.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Identity {
+    pub provider: ProviderId,
+    pub login: String,
+    #[serde(default)]
+    pub display_name: Option<String>,
+}
+
+impl Identity {
+    pub fn is(&self, who: &str) -> bool {
+        self.login.eq_ignore_ascii_case(who)
+            || self
+                .display_name
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(who))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrState {
+    Open,
+    Merged,
+    Closed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mergeable {
+    Mergeable,
+    Conflict,
+    Behind,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewDecision {
+    None,
+    ReviewRequired,
+    Approved,
+    ChangesRequested,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckRollup {
+    None,
+    Pending,
+    Success,
+    Failure,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MergeMethod {
+    Merge,
+    Squash,
+    Rebase,
+}
+
+/// What the poller keeps per PR and diffs against.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrSnapshot {
+    pub pr: PrRef,
+    pub title: String,
+    pub state: PrState,
+    pub draft: bool,
+    pub mergeable: Mergeable,
+    pub review: ReviewDecision,
+    pub checks: CheckRollup,
+    pub head_sha: String,
+    pub head_branch: String,
+    pub base_branch: String,
+    pub open_threads: u32,
+    pub updated_at: Timestamp,
+    pub url: String,
+}
+
+impl PrSnapshot {
+    pub fn is_done(&self) -> bool {
+        matches!(self.state, PrState::Merged | PrState::Closed)
+    }
+
+    /// The board chip state.
+    pub fn remote_state(&self) -> RemoteState {
+        match (self.state, self.draft, self.review) {
+            (PrState::Merged, _, _) => RemoteState::Merged,
+            (PrState::Closed, _, _) => RemoteState::Closed,
+            (PrState::Open, true, _) => RemoteState::Draft,
+            (PrState::Open, false, ReviewDecision::Approved) => RemoteState::Approved,
+            (PrState::Open, false, ReviewDecision::ChangesRequested) => {
+                RemoteState::ChangesRequested
+            }
+            (PrState::Open, false, _) => RemoteState::Open,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Comment {
+    pub id: String,
+    pub author: String,
+    #[serde(default)]
+    pub is_bot: bool,
+    pub body_md: String,
+    pub created_at: Timestamp,
+    #[serde(default)]
+    pub url: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ReviewThreadView {
+    pub id: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub line: Option<u32>,
+    pub resolved: bool,
+    pub comments: Vec<Comment>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CheckRun {
+    pub name: String,
+    pub state: CheckRollup,
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub summary: Option<String>,
+}
+
+/// Everything the native PR pane shows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PrDetail {
+    pub snapshot: PrSnapshot,
+    pub author: String,
+    pub body_md: String,
+    pub checks: Vec<CheckRun>,
+    pub threads: Vec<ReviewThreadView>,
+    pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub labels: Vec<String>,
+    /// True when served from cache and a refresh is pending.
+    #[serde(default)]
+    pub from_cache: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkItemSnapshot {
+    pub wi: WorkItemRef,
+    pub rev: u32,
+    pub title: String,
+    /// Bug, Task, Feature Backlog...
+    pub kind: String,
+    pub state: String,
+    #[serde(default)]
+    pub assigned_to: Option<String>,
+    #[serde(default)]
+    pub iteration: Option<String>,
+    pub url: String,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkItemDetail {
+    pub snapshot: WorkItemSnapshot,
+    pub description_md: String,
+    pub acceptance_md: String,
+    pub comments: Vec<Comment>,
+    #[serde(default)]
+    pub parent: Option<WorkItemRef>,
+    #[serde(default)]
+    pub children: Vec<WorkItemRef>,
+    #[serde(default)]
+    pub from_cache: bool,
+}
+
+/// The state dot on recent items and remote search hits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteState {
+    Draft,
+    Open,
+    Approved,
+    ChangesRequested,
+    Merged,
+    Closed,
+}
+
+/// A result from a provider's own search.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RemoteHit {
+    pub provider: ProviderId,
+    pub target: EntityRef,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    #[serde(default)]
+    pub state: Option<RemoteState>,
+    pub url: String,
+}
+
+/// Rate limit state from the provider's response headers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct RateState {
+    pub remaining: Option<u32>,
+    pub limit: Option<u32>,
+    pub reset_at: Option<Timestamp>,
+    /// Set after a 403/429 with `retry-after`.
+    pub paused_until: Option<Timestamp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HealthState {
+    Connected,
+    AuthFailed,
+    RateLimited,
+    Unreachable,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct IntegrationHealth {
+    pub id: ProviderId,
+    pub state: HealthState,
+    #[serde(default)]
+    pub identity: Option<String>,
+    #[serde(default)]
+    pub last_poll: Option<Timestamp>,
+    #[serde(default)]
+    pub rate: Option<RateState>,
+    #[serde(default)]
+    pub message: Option<String>,
+}
+
+/// An account being set up in Settings, tested before it is saved.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IntegrationDraft {
+    Github {
+        host: String,
+        token: String,
+    },
+    Ado {
+        base_url: String,
+        project: String,
+        api_version: String,
+        token: String,
+    },
+    Gitlab {
+        base_url: String,
+        token: String,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pr() -> EntityRef {
+        EntityRef::Pr(PrRef {
+            provider: "github:github.com".into(),
+            repo: "o/r".into(),
+            number: 7,
+        })
+    }
+
+    #[test]
+    fn event_keys_are_stable_and_sha_scoped() {
+        let at = chrono::DateTime::from_timestamp(1_800_000_000, 0).unwrap();
+        let later = chrono::DateTime::from_timestamp(1_800_000_600, 0).unwrap();
+        let kind = EventKind::CiFailed {
+            head_sha: "abc".into(),
+            checks: vec!["build".into()],
+        };
+        let a = IntegrationEvent::new(pr(), kind.clone(), at);
+        let b = IntegrationEvent::new(pr(), kind, later);
+        assert_eq!(a.key, b.key);
+        assert_eq!(a.key, "github:github.com/o/r#7:ci_failed@abc");
+
+        let c = IntegrationEvent::new(
+            pr(),
+            EventKind::CiFailed {
+                head_sha: "def".into(),
+                checks: vec![],
+            },
+            at,
+        );
+        assert_ne!(a.key, c.key);
+    }
+
+    #[test]
+    fn identity_matches_case_insensitively() {
+        let me = Identity {
+            provider: "github:github.com".into(),
+            login: "ccldd".into(),
+            display_name: Some("Lindsen".into()),
+        };
+        assert!(me.is("CCLDD"));
+        assert!(me.is("lindsen"));
+        assert!(!me.is("sam"));
+    }
+}

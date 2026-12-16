@@ -4,8 +4,17 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Sample data and FakeEngine, for UI work and tests before the real engine exists.
+fixtures = []
+
 [dependencies]
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 uuid.workspace = true
+flume.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+futures = { workspace = true, features = ["executor"] }

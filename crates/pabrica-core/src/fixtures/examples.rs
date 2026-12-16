@@ -1,0 +1,337 @@
+//! One example of every command, for docs and round-trip tests.
+
+use chrono::{TimeZone, Utc};
+
+use crate::board::BoardFilter;
+use crate::history::HistoryFilter;
+use crate::ids::*;
+use crate::integration::*;
+use crate::model::*;
+use crate::protocol::*;
+use crate::refs::*;
+use crate::screen::*;
+use crate::search::SearchQuery;
+use crate::todo::*;
+
+use super::sample;
+
+/// Every `Command` variant once, in `Command::METHODS` order.
+pub fn examples() -> Vec<Command> {
+    use Command::*;
+    let at = Utc
+        .with_ymd_and_hms(2026, 12, 18, 15, 0, 0)
+        .single()
+        .unwrap_or_default();
+    let row = || RowId::from("row_feature");
+    let task = || TaskId::from("task_3");
+    let todo = || TodoId::from("todo_kpis");
+    let ses = || SessionId::from("ses_develop");
+    let chat = || ChatId::from("chat_1");
+    let term = TerminalId(1);
+    let size = PtySize {
+        rows: 40,
+        cols: 120,
+    };
+    vec![
+        BoardGet {
+            filter: BoardFilter {
+                blocked: true,
+                ..Default::default()
+            },
+        },
+        RowGet { id: row() },
+        RowCreate(NewRow::new(RowKind::Bug, "Crash on empty config")),
+        RowUpdate {
+            id: row(),
+            patch: RowPatch {
+                hold: Some(true),
+                ..Default::default()
+            },
+        },
+        RowMove {
+            id: row(),
+            before: Some(RowId::from("row_bug")),
+        },
+        RowClose { id: row() },
+        RowReopen { id: row() },
+        RowSplit { id: row() },
+        TaskGet { id: task() },
+        TaskCreate(NewTask::manual(row(), "Check the docs")),
+        TaskUpdate {
+            id: task(),
+            patch: TaskPatch {
+                assignee: Some(Some(AgentId::me())),
+                ..Default::default()
+            },
+        },
+        TaskClose {
+            id: task(),
+            resolution: Resolution::Done,
+            note: None,
+        },
+        TaskReopen {
+            id: task(),
+            note: Some("Tests fail on Linux".into()),
+        },
+        TaskComplete {
+            id: task(),
+            summary: "Added the editor".into(),
+            artifacts: vec![NewArtifact {
+                row_id: None,
+                task_id: None,
+                kind: ArtifactKind::Plan,
+                title: "Plan".into(),
+                content_md: "1. Do it".into(),
+                path: None,
+            }],
+        },
+        TaskBlock {
+            id: task(),
+            question: "Which auth library?".into(),
+        },
+        TaskReply {
+            id: task(),
+            text: "Use the existing one".into(),
+        },
+        TaskStart { id: task() },
+        AgentList,
+        SessionList { task: Some(task()) },
+        SessionTranscript {
+            id: ses(),
+            after: Some(10),
+        },
+        SessionPermission {
+            id: ses(),
+            request_id: "req_1".into(),
+            allow: true,
+            note: None,
+        },
+        ArtifactAdd(NewArtifact {
+            row_id: Some(row()),
+            task_id: None,
+            kind: ArtifactKind::Link,
+            title: "Design doc".into(),
+            content_md: "https://example.com/doc".into(),
+            path: None,
+        }),
+        ArtifactList { row: row() },
+        DecisionAdd(NewDecision {
+            row_id: row(),
+            question: "RRULE or slots?".into(),
+            choice: "Slots".into(),
+            why: "Firmware".into(),
+            made_by: None,
+        }),
+        DecisionList { row: row() },
+        TodoList {
+            filter: TodoFilter::default(),
+        },
+        TodoCreate(NewTodo {
+            title: "Send KPIs".into(),
+            body_md: String::new(),
+            due_at: Some(at),
+            links: vec![],
+            reminders: vec![ReminderWhen::BeforeDue { minutes: 60 }],
+        }),
+        TodoUpdate {
+            id: todo(),
+            patch: TodoPatch {
+                due_at: Some(None),
+                ..Default::default()
+            },
+        },
+        TodoDone {
+            id: todo(),
+            done: true,
+        },
+        TodoDelete { id: todo() },
+        TodoPromote { id: todo() },
+        ReminderSet {
+            todo: todo(),
+            when: ReminderWhen::At { at },
+        },
+        ReminderSnooze {
+            id: ReminderId::from("rem_kpis"),
+            until: at,
+        },
+        ReminderDelete {
+            id: ReminderId::from("rem_kpis"),
+        },
+        AttachmentAdd {
+            todo: todo(),
+            name: "chart.png".into(),
+            bytes: vec![137, 80, 78, 71],
+        },
+        Search(SearchQuery {
+            text: "merg conf".into(),
+            kinds: vec![],
+            limit: 20,
+        }),
+        SearchRemote {
+            text: "retry".into(),
+            providers: vec![],
+        },
+        HistoryRecord {
+            target: EntityRef::Pr(sample::pr(57)),
+        },
+        HistoryList {
+            filter: HistoryFilter::default(),
+        },
+        HistoryRecent { limit: 15 },
+        HistoryPin {
+            target: EntityRef::Row(row()),
+            pinned: true,
+        },
+        HistoryClear { before: Some(at) },
+        PrGet {
+            pr: sample::pr(42),
+            fresh: false,
+        },
+        PrRefresh { pr: sample::pr(42) },
+        PrMarkReady { pr: sample::pr(42) },
+        PrMerge {
+            pr: sample::pr(42),
+            method: MergeMethod::Squash,
+        },
+        WorkItemGet {
+            wi: sample::work_item(1234),
+            fresh: true,
+        },
+        IntegrationStatus,
+        IntegrationTest {
+            draft: IntegrationDraft::Github {
+                host: "github.com".into(),
+                token: "ghp_example".into(),
+            },
+        },
+        ConfigGet,
+        ConfigPatch {
+            patch: serde_json::json!({"orchestrator": {"max_parallel_agents": 2}}),
+        },
+        ConfigProblems,
+        SecretSet {
+            key: SecretKey::from("github:github.com"),
+            value: "ghp_example".into(),
+        },
+        SecretDelete {
+            key: SecretKey::from("github:github.com"),
+        },
+        SecretStatus {
+            keys: vec![SecretKey::from("github:github.com")],
+        },
+        ThemeList,
+        ThemeGet { name: None },
+        ThemeSet {
+            name: "Harbour Night".into(),
+        },
+        ThemeSave(Box::new(crate::theme::Theme {
+            name: "Harbour Night".into(),
+            appearance: crate::theme::Appearance::Dark,
+            extends: Some("pabrica-dark".into()),
+            font: crate::theme::FontSpec {
+                ui: "Inter".into(),
+                mono: "JetBrains Mono".into(),
+                size: 14.0,
+            },
+            colors: crate::theme::BaseColors {
+                background: "#0f1419".into(),
+                surface: "#161c24".into(),
+                border: "#263040".into(),
+                text: "#d6dde6".into(),
+                text_muted: "#8a96a6".into(),
+                accent: "#4aa8ff".into(),
+                selection: "#1d3a5c".into(),
+            },
+            status: crate::theme::StatusColors {
+                waiting: "#8a96a6".into(),
+                in_progress: "#4aa8ff".into(),
+                blocked: "#ff5c5c".into(),
+                closed: "#5fbf7a".into(),
+            },
+            pr: crate::theme::PrColors {
+                draft: "#8a96a6".into(),
+                open: "#5fbf7a".into(),
+                approved: "#4aa8ff".into(),
+                changes_requested: "#ffb454".into(),
+                merged: "#b48cff".into(),
+                checks_failed: "#ff5c5c".into(),
+            },
+            terminal: crate::theme::TerminalColors {
+                foreground: "#d6dde6".into(),
+                background: "#0f1419".into(),
+                ansi: vec![],
+            },
+        })),
+        AutostartGet,
+        AutostartSet { enabled: true },
+        CacheClear,
+        OrchestratorStatus,
+        OrchestratorPause,
+        OrchestratorResume,
+        NotificationList {
+            unread_only: true,
+            limit: 50,
+        },
+        NotificationRead {
+            ids: vec![NotificationId::from("ntf_mention")],
+        },
+        NotificationDismiss {
+            id: NotificationId::from("ntf_mention"),
+        },
+        NotificationSnooze {
+            id: NotificationId::from("ntf_mention"),
+            until: at,
+        },
+        Notify {
+            title: "Build finished".into(),
+            body: String::new(),
+            target: None,
+        },
+        DndSet { until: Some(at) },
+        ChatList,
+        ChatCreate,
+        ChatGet { id: chat() },
+        ChatSend {
+            chat: chat(),
+            text: "What is blocked on me?".into(),
+            context: Some(ScreenContext::page_only(Page::Board)),
+        },
+        ChatConfirm {
+            chat: chat(),
+            call_id: "call_1".into(),
+            allow: false,
+        },
+        ChatStop { chat: chat() },
+        ChatDelete { id: chat() },
+        ChatSetAllowWrites {
+            chat: chat(),
+            allow: true,
+        },
+        TerminalOpen {
+            target: TerminalTarget::Shell { row: row() },
+            size,
+        },
+        TerminalInput {
+            id: term,
+            bytes: b"git status\r".to_vec(),
+        },
+        TerminalResize { id: term, size },
+        TerminalClose { id: term },
+        AppFocus,
+        AppNavigate {
+            route: Route::Entity(EntityRef::Row(row())),
+        },
+        AppScreen,
+        AppScreenSet {
+            context: ScreenContext::page_only(Page::Todo),
+        },
+        AppConfirm {
+            id: "confirm_1".into(),
+            allow: true,
+        },
+        EventsSubscribe {
+            topics: Topics::of(&[Topic::Board]),
+        },
+        Version,
+    ]
+}

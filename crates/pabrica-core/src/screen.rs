@@ -1,0 +1,139 @@
+//! Pages, navigation targets and the screen context the chat sends to Claude.
+
+use serde::{Deserialize, Serialize};
+
+use crate::board::BoardFilter;
+use crate::ids::*;
+use crate::refs::EntityRef;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Page {
+    Board,
+    Todo,
+    History,
+    Settings,
+}
+
+impl Page {
+    pub const ALL: [Page; 4] = [Page::Board, Page::Todo, Page::History, Page::Settings];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Page::Board => "Board",
+            Page::Todo => "Todo",
+            Page::History => "History",
+            Page::Settings => "Settings",
+        }
+    }
+}
+
+/// Where the GUI can go: a page, a settings section, or an entity's detail.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "type", content = "target", rename_all = "snake_case")]
+pub enum Route {
+    Board,
+    Todo,
+    History,
+    Settings(Option<String>),
+    Entity(EntityRef),
+}
+
+/// What is on screen, so "Ask Claude" knows what you mean. Never holds secrets.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ScreenContext {
+    pub page: Page,
+    /// The open detail pane, if any.
+    #[serde(default)]
+    pub focus: Option<EntityRef>,
+    #[serde(default)]
+    pub selection: Vec<EntityRef>,
+    #[serde(default)]
+    pub board_filter: Option<BoardFilter>,
+    /// Short text of what is visible, capped at [`ScreenContext::SUMMARY_CAP`] characters.
+    #[serde(default)]
+    pub summary: String,
+    /// The focused item's snapshot: row and tasks, PR detail, todo...
+    #[serde(default)]
+    pub detail: Option<serde_json::Value>,
+}
+
+impl ScreenContext {
+    pub const SUMMARY_CAP: usize = 4000;
+
+    pub fn page_only(page: Page) -> Self {
+        Self {
+            page,
+            focus: None,
+            selection: Vec::new(),
+            board_filter: None,
+            summary: page.label().into(),
+            detail: None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Chat {
+    pub id: ChatId,
+    pub title: String,
+    pub session: SessionId,
+    #[serde(default)]
+    pub allow_writes: bool,
+    pub updated_at: Timestamp,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChatRole {
+    User,
+    Assistant,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ToolCallView {
+    pub call_id: String,
+    /// The API method, e.g. `board.get`.
+    pub method: String,
+    pub params: serde_json::Value,
+    pub state: ToolCallState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolCallState {
+    Running,
+    AwaitingConfirm,
+    Done,
+    Denied,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub id: MessageId,
+    pub chat: ChatId,
+    pub role: ChatRole,
+    pub text_md: String,
+    #[serde(default)]
+    pub tool_calls: Vec<ToolCallView>,
+    #[serde(default)]
+    pub context_label: Option<String>,
+    pub at: Timestamp,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChatDetail {
+    pub chat: Chat,
+    pub messages: Vec<ChatMessage>,
+}
+
+/// A streamed piece of a chat answer.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ChatDeltaKind {
+    Text { message: MessageId, text: String },
+    ToolCall(ToolCallView),
+    Done { message: MessageId },
+    Error { message: String },
+}
