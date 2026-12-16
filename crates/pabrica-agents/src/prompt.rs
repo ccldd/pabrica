@@ -17,6 +17,9 @@ pub fn system_rules(task: &Task) -> String {
          3. Record choices that could have gone another way with `pabrica api decision.add '{{\"row_id\":\"{row}\",\"question\":\"...\",\"choice\":\"...\",\"why\":\"...\"}}'`. \
          Run `pabrica api docs` to learn the rest of the API.\n\
          4. Stay inside your working folder and on your branch.\n\
+         5. Read files with the Read tool and search with Grep and Glob, not `cat`, `grep` or `find` in Bash. \
+         Run one command per Bash call: no `;`, `&&`, `||` or `|` chains, and no `cd` first, since you already start in your folder. \
+         A chain that mixes a read with anything else asks the human every time.\n\
          When the JSON is long or holds a backslash, `$`, `?`, `*`, brackets or quotes, run `pabrica api <method> - <<'EOF'`, then the JSON, then `EOF` alone on the last line, with nothing else in the command. That form never needs the human's permission.",
         row = task.row_id,
     )
@@ -193,6 +196,13 @@ mod tests {
         assert!(r.contains(r#""row_id":"row_1""#));
         assert!(r.contains("pabrica api docs"));
         assert!(r.contains("pabrica api <method> - <<'EOF'"));
+    }
+
+    #[test]
+    fn rules_ask_for_one_command_per_bash_call() {
+        let r = system_rules(&task());
+        assert!(r.contains("Run one command per Bash call"));
+        assert!(r.contains("Read tool"));
     }
 
     #[test]

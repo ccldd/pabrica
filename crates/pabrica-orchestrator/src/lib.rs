@@ -14,6 +14,7 @@ mod notifier;
 mod persist;
 mod providers;
 mod scheduler;
+mod shell;
 mod sqlite;
 mod state;
 mod terminal;

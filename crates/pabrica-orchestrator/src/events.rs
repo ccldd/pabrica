@@ -563,7 +563,9 @@ impl State {
                     .as_ref()
                     .and_then(|t| self.row(&t.row_id).ok())
                     .is_some_and(|r| self.untrusted(r));
-                let reports = task.is_some() && task_agent_may_run(&tool, &input);
+                let reports = task.is_some()
+                    && (task_agent_may_run(&tool, &input)
+                        || (!untrusted && trusted_read(&tool, &input)));
                 if (untrusted || reports) && self.live.contains(id) {
                     let allow = reports || untrusted_may_run(&tool, &input);
                     let note = (!allow).then(|| UNTRUSTED_NOTE.to_owned());
@@ -720,6 +722,12 @@ fn task_agent_may_run(tool: &str, input: &serde_json::Value) -> bool {
         && crate::chat::api_call(command)
             .or_else(|| crate::chat::heredoc_api_call(command))
             .is_some_and(|(m, _)| pabrica_agents::TASK_AGENT_METHODS.contains(&m.as_str()))
+}
+
+/// A Bash chain that only reads, in the agent's own code.
+fn trusted_read(tool: &str, input: &serde_json::Value) -> bool {
+    let command = input.get("command").and_then(|c| c.as_str()).unwrap_or("");
+    tool == "Bash" && crate::shell::is_read_only(command)
 }
 
 fn input_summary(input: &serde_json::Value) -> String {

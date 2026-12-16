@@ -1351,11 +1351,12 @@ async fn someone_elses_pr_is_reviewed_read_only_after_i_release_it() {
     h.driver.emit(0, bash("r1", "npm install"));
     h.driver.emit(0, bash("r2", "pabrica api task.get '{}'"));
     h.driver.emit(0, bash("r3", "pabrica api task.get & calc"));
+    h.driver.emit(0, bash("r4", "cat a.rs; ls"));
     let seen = Mutex::new(Vec::new());
     h.until(|| async {
         let mut s = seen.lock().unwrap();
         s.extend(h.driver.controls(0));
-        s.len() >= 3
+        s.len() >= 4
     })
     .await;
     let allowed: Vec<(String, bool)> = seen
@@ -1374,7 +1375,8 @@ async fn someone_elses_pr_is_reviewed_read_only_after_i_release_it() {
         vec![
             ("r1".into(), false),
             ("r2".into(), true),
-            ("r3".into(), false)
+            ("r3".into(), false),
+            ("r4".into(), false)
         ]
     );
     assert_eq!(h.task(&id).await.status, TaskStatus::InProgress);
@@ -2752,4 +2754,27 @@ async fn a_finishing_process_holds_its_slot_until_it_exits() {
     );
     h.driver.emit(0, AgentEvent::Exited { code: Some(0) });
     h.sessions(2).await;
+}
+
+#[tokio::test]
+async fn a_trusted_chain_of_reads_runs_but_a_mixed_chain_asks() {
+    let h = H::new();
+    h.feature("reads").await;
+    h.sessions(1).await;
+    let id = h.driver.task_of(0);
+    h.driver.emit(
+        0,
+        bash("r1", "cat src/lib.rs && grep -n fn src/main.rs | head"),
+    );
+    h.control_sent(0, |c| {
+        *c == AgentControl::PermissionReply {
+            request_id: "r1".into(),
+            allow: true,
+            note: None,
+        }
+    })
+    .await;
+    assert_eq!(h.task(&id).await.status, TaskStatus::InProgress);
+    h.driver.emit(0, bash("r2", "cat src/lib.rs; npm test"));
+    h.status_is(&id, TaskStatus::Blocked).await;
 }
