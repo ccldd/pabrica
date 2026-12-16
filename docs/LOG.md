@@ -235,3 +235,12 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 ## 2026-12-17 — Engine gaps done; security-fix agent started
 - **Engine gaps (opus) done**, commits df67050…32a81c1. Tokens/accounts apply without restart (`ProviderFactory`, `reconcile_providers`); @claude on GitHub issues (search `commenter:@me`, my mentions only; an issue with no row gets a Personal row "Issue o/r#N"); review findings 8, 10, 11, 12, 19, 20, 24 fixed with tests. Full workspace green per the agent.
 - Spawned **security + correctness fix (opus)**: findings 1–7, 9, 13–18, 21–23, 25, 26; the usage wiring from `docs/handoff/usage-wiring.md`; and the restart re-raise of answered mentions.
+
+## 2026-12-17 — Security fixes done and verified; checkpoint
+- **Security + correctness fix (opus) done**, last commit 46e88a8. All 26 review findings fixed with tests (see `docs/REVIEW.md` "Fixed in" notes). Usage wiring applied (ebf37f3). Answered @claude mentions no longer return after restart (969a02f).
+  - Decisions (agent): untrusted = PR-review rows or PRs not authored by me; auto-tracked review rows start on hold; `task.close` always asks in chat; `pr.merge` needs an open Merge task; single instance via `pabrica.lock`; Windows pipe DACL via a small `winsec.rs` (windows-sys 0.61).
+- **Verified live by me (Opus):**
+  - `claude -p --model opus --restricted --safe-mode --strict-mcp-config --tools Read,Grep,Glob,Bash` runs fine on CLI 2.1.348 (`--safe-mode` drops repo hooks, MCP, CLAUDE.md).
+  - Real app in throwaway folders: API works through the locked-down pipe; `usage.summary` answers; `pr.merge` and `app.confirm` from the API are refused with `forbidden`; a second launch exits and leaves one process.
+  - Full workspace: **506 tests pass, 0 fail**; clippy 0 warnings; tree clean.
+- **Checkpoint.** Next if resumed: CI (needs the workflow scope), board virtualisation for 200 rows, chat session compaction, more than 100 comments per issue, `refresh_now` wired to `pr.refresh`.
