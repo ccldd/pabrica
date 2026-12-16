@@ -203,3 +203,10 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - **User change U2:** `@claude` mentions become tasks; answered ones turn green. Recorded in DECISIONS. One opus agent will build it across core, integrations, orchestrator and ui (no other agent is running, so it owns all four).
 
 - **User correction to U2:** only my own `@claude` comments create tasks, not everyone's. DECISIONS U2 updated; sent to the running mention agent.
+
+## 2026-12-17 — U2 @claude mentions done; checkpoint
+- **@claude mention agent (opus) done**, commits 6ffc228, d950863, e363ddc, 16fafa4. `TaskStatus::Answered`, `TaskKind::ClaudeMention`, events deduped per comment id, only my own `@claude` comments count (core test: sam's mention → no task). GitHub + GitLab detection (whole word, any case; first later reply by `claude_bot`, default `claude[bot]` / `claude`). Answered = green card in In progress, after the red blocked cards; "Claude answered" chip on key 7; green count in the sidebar; detail shows mention + answer.
+  - Decisions (agent): "Claude Code is working…" placeholder is not an answer; mentions already answered when a PR is first tracked are history; GitHub issues are not tracked yet.
+- Verified by me: screenshot (red blocked, green answered, blue in progress) and full workspace **451 tests pass, 0 fail**; clippy clean.
+- **Checkpoint:** I cannot read the weekly usage figure, so I stop here rather than run on.
+- Next when resumed: one Opus code-review pass; real-CLI tests (`real_claude_turn`, chat) once on opus; tokens saved in Settings apply without restart; GitHub issue tracking for @claude; CI once the workflow scope is granted.
