@@ -83,3 +83,12 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Forwarded S1 and S2 APIs to S8, and the font note to S10.
 - Spawned **S13 Settings + Ask Claude chat (opus)**.
 - Cargo.lock: I commit it myself once the tree is consistent, because it mixes streams' changes.
+
+## 2026-12-17 01:00 — S6 Claude driver done; S7 started
+- **S6 Claude driver (opus) done**, commit 996344f. `AgentDriver::start(SessionSpec) -> SessionHandle` over `claude -p` stream-json with `--permission-prompt-tool stdio`; `FakeDriver` for tests; context monitor (compact/handoff), model table, prompt builder, blocked detection incl. D9 silent finish and AskUserQuestion.
+  - It made two real `claude` runs on **opus** (no sonnet/haiku), saved as test fixtures. I checked both fixtures: no names, account data, real paths, MCP servers, plugins or skills (the repo is public).
+  - Decisions (S6): `PermissionMode::Default` passes no flag (CLI 2.1.348 wants `manual`, not `default`); context size = last main-thread assistant message tokens vs `modelUsage.contextWindow`; stop = close stdin, kill after 5 s.
+  - Left: the `#[ignore]` real-claude test has never run.
+- Forwarded the driver API to S8 (build `ModelTable` from config `agents.models`, which S2 already added).
+- Spawned **S7 Terminal (opus)**: `pty.rs` (portable-pty + vt100) and `ui/terminal/**` TerminalView for "Take over in terminal".
+- Running now: S3, S7, S8, S10, S11, S12, S13.
