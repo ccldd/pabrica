@@ -10,6 +10,7 @@ mod personal;
 mod remote;
 mod search;
 mod sqlite;
+mod task_status;
 mod usage;
 
 pub use api::{StoreApi, StoreError};

@@ -206,6 +206,7 @@ impl FakeState {
                         .filter(|r| r.parent.as_ref() == Some(&id))
                         .map(|r| r.id.clone())
                         .collect(),
+                    history: Vec::new(),
                 };
                 (Reply::Row(Box::new(detail)), vec![])
             }

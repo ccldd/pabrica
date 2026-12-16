@@ -43,7 +43,7 @@ pub fn row_timeline(r: &RowDetail, sessions: &[Session], pr: Option<&PrDetail>) 
         out.push(entry(
             t.created_at,
             Kind::Task,
-            format!("Task added: {} (now {})", t.title, t.status.label()),
+            format!("Task added: {}", t.title),
         ));
         if let Some(a) = &t.answer {
             out.push(Entry {
@@ -68,6 +68,19 @@ pub fn row_timeline(r: &RowDetail, sessions: &[Session], pr: Option<&PrDetail>) 
                 ),
             ));
         }
+    }
+    for c in &r.history {
+        let title = r
+            .view
+            .tasks
+            .iter()
+            .find(|tv| tv.task.id == c.task_id)
+            .map_or(c.task_id.0.as_str(), |tv| tv.task.title.as_str());
+        out.push(entry(
+            c.at,
+            Kind::Task,
+            format!("{title}: {} → {} by {}", c.from.label(), c.to.label(), c.by),
+        ));
     }
     for a in &r.artifacts {
         out.push(entry(
@@ -117,7 +130,7 @@ pub fn row_timeline(r: &RowDetail, sessions: &[Session], pr: Option<&PrDetail>) 
 mod tests {
     use super::*;
     use pabrica_core::fixtures::FakeState;
-    use pabrica_core::{BoardFilter, Command, Reply, RowId};
+    use pabrica_core::{BoardFilter, Command, Reply, RowId, TaskStatus, TaskStatusChange};
 
     #[test]
     fn the_sample_feature_row_has_a_newest_first_timeline() {
@@ -139,5 +152,28 @@ mod tests {
         if detail.view.tasks.iter().any(|tv| tv.task.session.is_some()) {
             assert!(t.iter().any(|e| e.kind == Kind::Session));
         }
+    }
+
+    #[test]
+    fn status_changes_show_from_to_and_who() {
+        let mut state = FakeState::sample();
+        let rows = state.board(&BoardFilter::default()).rows;
+        let id: RowId = rows[0].row.id.clone();
+        let Ok((Reply::Row(mut detail), _)) = state.handle(Command::RowGet { id: id.clone() })
+        else {
+            panic!("row.get failed");
+        };
+        let task = detail.view.tasks[0].task.clone();
+        detail.history.push(TaskStatusChange {
+            task_id: task.id.clone(),
+            row_id: id,
+            from: TaskStatus::Waiting,
+            to: TaskStatus::InProgress,
+            at: task.created_at + chrono::Duration::seconds(5),
+            by: "developer".into(),
+        });
+        let t = row_timeline(&detail, &[], None);
+        let want = format!("{}: Waiting → In progress by developer", task.title);
+        assert!(t.iter().any(|e| e.text == want), "{t:?}");
     }
 }

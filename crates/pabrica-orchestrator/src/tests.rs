@@ -2778,3 +2778,32 @@ async fn a_trusted_chain_of_reads_runs_but_a_mixed_chain_asks() {
     h.driver.emit(0, bash("r2", "cat src/lib.rs; npm test"));
     h.status_is(&id, TaskStatus::Blocked).await;
 }
+
+#[tokio::test]
+async fn row_get_carries_each_task_status_change_and_who_made_it() {
+    let store = Arc::new(MemoryStore::new());
+    let h = H::with(store.clone(), LiveDriver::default(), config());
+    let row = h.feature("history").await;
+    h.sessions(1).await;
+    let task = h.driver.task_of(0);
+    h.finish(0).await;
+    h.status_is(&task, TaskStatus::Closed).await;
+    let Reply::Row(detail) = h.call(Command::RowGet { id: row }).await else {
+        panic!("row.get")
+    };
+    let mine: Vec<_> = detail
+        .history
+        .iter()
+        .filter(|c| c.task_id == task)
+        .map(|c| (c.from, c.to, c.by.as_str()))
+        .collect();
+    assert_eq!(
+        mine,
+        [
+            (TaskStatus::Waiting, TaskStatus::InProgress, "architect"),
+            (TaskStatus::InProgress, TaskStatus::Closed, "architect"),
+        ]
+    );
+    h.until(|| async { store.snapshot().task_status.len() >= 2 })
+        .await;
+}

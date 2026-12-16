@@ -135,6 +135,21 @@ pub struct RowDetail {
     pub todos: Vec<Todo>,
     /// Rows split from this one.
     pub children: Vec<RowId>,
+    /// Every status change of the row's tasks, oldest first.
+    #[serde(default)]
+    pub history: Vec<TaskStatusChange>,
+}
+
+/// One task status change, kept for the row Timeline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TaskStatusChange {
+    pub task_id: TaskId,
+    pub row_id: RowId,
+    pub from: TaskStatus,
+    pub to: TaskStatus,
+    pub at: Timestamp,
+    /// Who moved it: an agent id, `me`, `pabrica`, or the author of a Claude answer.
+    pub by: String,
 }
 
 /// `task.get`: the task detail pane.

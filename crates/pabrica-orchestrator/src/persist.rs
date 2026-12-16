@@ -21,6 +21,8 @@ pub struct Loaded {
     pub todos: Vec<Todo>,
     pub reminders: Vec<Reminder>,
     pub history: Vec<HistoryEntry>,
+    /// Task status changes, oldest first.
+    pub task_status: Vec<TaskStatusChange>,
     pub notifications: Vec<Notification>,
     pub prs: Vec<PrSnapshot>,
     pub work_items: Vec<WorkItemSnapshot>,
@@ -58,6 +60,8 @@ pub enum Change {
     DeleteChat(ChatId),
     /// One model's use in one turn (U3).
     Usage(UsageRecord),
+    /// A task moved between statuses.
+    TaskStatus(TaskStatusChange),
 }
 
 /// A chat as saved: what the UI shows, plus the Claude session to resume.
@@ -153,6 +157,7 @@ impl EngineStore for MemoryStore {
                 Change::Chat(c) => upsert(&mut s.chats, *c, |x| x.detail.chat.id.clone()),
                 Change::DeleteChat(id) => s.chats.retain(|x| x.detail.chat.id != id),
                 Change::Usage(r) => self.usage.lock().unwrap_or_else(|e| e.into_inner()).push(r),
+                Change::TaskStatus(c) => s.task_status.push(c),
             }
         }
         Ok(())

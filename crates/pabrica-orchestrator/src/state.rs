@@ -66,6 +66,8 @@ pub struct State {
     pub todos: Vec<Todo>,
     pub reminders: Vec<Reminder>,
     pub history: Vec<HistoryEntry>,
+    /// Task status changes, oldest first, for the row Timeline.
+    pub task_status: Vec<TaskStatusChange>,
     pub pinned: Vec<EntityRef>,
     pub notifications: Vec<Notification>,
     pub prs: Vec<PrSnapshot>,
@@ -151,6 +153,7 @@ impl State {
             todos: loaded.todos,
             reminders: loaded.reminders,
             history: loaded.history,
+            task_status: loaded.task_status,
             pinned,
             notifications: loaded.notifications,
             prs: loaded.prs,
@@ -501,8 +504,21 @@ impl State {
     ) -> Result<(), EngineError> {
         let i = self.task_index(id)?;
         let from = self.tasks[i].status;
+        let by = self.changed_by(&self.tasks[i], &why);
         self.tasks[i] = transition(&self.tasks[i], to, why)?;
         self.save_task(i);
+        if from != to {
+            let change = TaskStatusChange {
+                task_id: id.clone(),
+                row_id: self.tasks[i].row_id.clone(),
+                from,
+                to,
+                at: now,
+                by,
+            };
+            self.out.changes.push(Change::TaskStatus(change.clone()));
+            self.task_status.push(change);
+        }
         // Leaving a status that waited on me clears its toasts.
         if matches!(from, TaskStatus::Blocked | TaskStatus::Answered) && to != from {
             self.resolve_notifications(&EntityRef::Task(id.clone()), now);
@@ -520,6 +536,38 @@ impl State {
             self.settle_all(now);
         }
         Ok(())
+    }
+
+    /// Who a status change comes from: the agent on the task, me, pabrica itself, or Claude's answer.
+    fn changed_by(&self, task: &Task, why: &TransitionCause) -> String {
+        let agent_of = |s: &SessionId| self.session(s).map(|s| s.agent_id.0.clone());
+        let task_agent = || {
+            task.session
+                .as_ref()
+                .filter(|s| self.live.contains(*s))
+                .and_then(agent_of)
+        };
+        let by = match why {
+            TransitionCause::Start { session: Some(s) } => agent_of(s),
+            TransitionCause::Start { session: None }
+            | TransitionCause::Resume
+            | TransitionCause::Reopen => None,
+            TransitionCause::Block { reason } => match reason {
+                BlockReason::Question { .. } | BlockReason::PermissionRequest { .. } => {
+                    task_agent()
+                }
+                BlockReason::Manual => None,
+                _ => Some("pabrica".into()),
+            },
+            TransitionCause::Requeue => Some("pabrica".into()),
+            TransitionCause::Close { resolution } => match resolution {
+                Resolution::Superseded => Some("pabrica".into()),
+                _ if task.status == TaskStatus::InProgress => task_agent(),
+                _ => None,
+            },
+            TransitionCause::Answered { answer } => Some(answer.author.clone()),
+        };
+        by.unwrap_or_else(|| "me".into())
     }
 
     /// Send back: the phases after `id` (review, test, human review) run again once it is done.
@@ -1460,6 +1508,12 @@ impl State {
                 .iter()
                 .filter(|r| r.parent.as_ref() == Some(id))
                 .map(|r| r.id.clone())
+                .collect(),
+            history: self
+                .task_status
+                .iter()
+                .filter(|c| &c.row_id == id)
+                .cloned()
                 .collect(),
         })
     }

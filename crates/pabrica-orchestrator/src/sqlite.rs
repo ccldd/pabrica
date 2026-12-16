@@ -43,9 +43,11 @@ fn load(s: &Store) -> Result<Loaded, StoreError> {
     }
     let mut artifacts = Vec::new();
     let mut decisions = Vec::new();
+    let mut task_status = Vec::new();
     for r in &board.rows {
         artifacts.extend(s.artifacts_for_row(&r.id)?);
         decisions.extend(s.decisions_for_row(&r.id)?);
+        task_status.extend(s.task_status_for_row(&r.id)?);
     }
     let views = s.todos(&TodoFilter {
         include_done: true,
@@ -83,6 +85,7 @@ fn load(s: &Store) -> Result<Loaded, StoreError> {
         todos,
         reminders,
         history,
+        task_status,
         notifications: s.notifications(true, u32::MAX)?,
         prs: s.pr_snapshots()?,
         work_items: s.work_item_snapshots()?,
@@ -157,6 +160,7 @@ fn apply(s: &Store, c: &Change) -> Result<(), StoreError> {
         Change::Chat(c) => save_chat(s, c),
         Change::DeleteChat(id) => delete_chat(s, id),
         Change::Usage(r) => s.add_usage(r),
+        Change::TaskStatus(c) => s.add_task_status(c),
     }
 }
 

@@ -136,3 +136,4 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **Engine side of "Not yet" (S8):** handle `task.snooze`: keep the task out of the queue, toasts and the "blocked on me" count until `until`, then bring it back.
 - The Terminal tab waits for S7; "Take over in terminal" is disabled.
+- **Timeline history (2026-12-17):** `row.get` carries `RowDetail::history`, every task status change with from, to, time and who (agent id, `me`, `pabrica`, or the Claude answer's author). The Timeline tab shows each one instead of the current status. Tests: `row_get_carries_each_task_status_change_and_who_made_it`, `status_changes_show_from_to_and_who`.
