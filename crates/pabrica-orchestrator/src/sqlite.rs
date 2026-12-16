@@ -148,6 +148,10 @@ impl EngineStore for SqliteEngineStore {
         let (q, now) = (q.clone(), self.clock.now());
         self.blocking(move |s| s.search(&q, now)).await.map(Some)
     }
+
+    async fn clear_http_cache(&self) -> Result<(), PersistError> {
+        self.blocking(|s| s.cache_clear().map(|_| ())).await
+    }
 }
 
 /// S3's poller keeps its last PR snapshots in the database.
@@ -245,5 +249,24 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(hits.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn clears_the_http_cache() {
+        use pabrica_store::CacheEntry;
+        let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+        let store = Store::open_in_memory().unwrap();
+        let entry = CacheEntry {
+            etag: Some("e".into()),
+            last_modified: None,
+            body: b"{}".to_vec(),
+            fetched_at: chrono::Utc::now(),
+        };
+        store.cache_put("a", &entry).unwrap();
+        store.cache_put("b", &entry).unwrap();
+        let es = SqliteEngineStore::new(store.clone(), clock);
+        es.clear_http_cache().await.unwrap();
+        assert_eq!(store.cache_get("a").unwrap(), None);
+        assert_eq!(store.cache_get("b").unwrap(), None);
     }
 }

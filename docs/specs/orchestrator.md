@@ -121,4 +121,6 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 
 - **Integrations:** `integration.test` signs in through a `Connector` (real: `HttpConnector`, no cache) with the typed token, or the saved one when the field is blank, and replies `Identity` or a plain-language error. `integration.status` also lists configured accounts that are not connected.
 
-**Left:** `chat.*` and `cache.clear` return Unsupported. A token saved in Settings takes effect after a restart (providers are built at start-up). Chats are not persisted. S3's `poller::spawn` is not used yet (built-in poll loop). ContextMonitor compaction and `ModelTable` are not wired. `main.rs` still runs FakeEngine until the root Cargo.toml depends on `pabrica-orchestrator`.
+- **Cache:** `cache.clear` empties the HTTP cache (`Store::cache_clear`).
+
+**Left:** `chat.*` returns Unsupported. A token saved in Settings takes effect after a restart (providers are built at start-up). Chats are not persisted. S3's `poller::spawn` is not used yet (built-in poll loop). ContextMonitor compaction and `ModelTable` are not wired. `main.rs` still runs FakeEngine until the root Cargo.toml depends on `pabrica-orchestrator`.

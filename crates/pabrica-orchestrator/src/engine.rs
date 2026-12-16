@@ -753,8 +753,14 @@ impl Core {
                 return;
             }
             IntegrationStatus => Ok(self.integration_status()),
-            CacheClear
-            | ChatList
+            CacheClear => self
+                .deps
+                .store
+                .clear_http_cache()
+                .await
+                .map(|_| Reply::Ok)
+                .map_err(|e| EngineError::new(ErrorCode::Internal, e.to_string())),
+            ChatList
             | ChatCreate
             | ChatGet { .. }
             | ChatSend { .. }

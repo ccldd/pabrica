@@ -65,6 +65,10 @@ pub trait EngineStore: Send + Sync {
     ) -> Result<Vec<AgentEventRecord>, PersistError>;
     /// `None` when the store has no index; the engine then searches its own state.
     async fn search(&self, q: &SearchQuery) -> Result<Option<Vec<SearchHit>>, PersistError>;
+    /// Drops cached provider responses; a store without a cache has nothing to do.
+    async fn clear_http_cache(&self) -> Result<(), PersistError> {
+        Ok(())
+    }
 }
 
 /// Keeps everything in memory. Used by tests, and by `main` until the SQLite store lands.

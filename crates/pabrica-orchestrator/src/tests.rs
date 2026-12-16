@@ -1144,3 +1144,9 @@ async fn integration_status_lists_accounts_that_are_not_connected() {
         r => panic!("{r:?}"),
     }
 }
+
+#[tokio::test]
+async fn cache_clear_is_supported() {
+    let h = H::new();
+    assert_eq!(h.call(Command::CacheClear).await, Reply::Ok);
+}

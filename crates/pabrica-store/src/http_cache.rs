@@ -71,6 +71,11 @@ impl Store {
     pub fn cache_delete(&self, key: &str) -> Result<bool, StoreError> {
         self.write(|tx| Ok(tx.execute("DELETE FROM http_cache WHERE key = ?1", [key])? == 1))
     }
+
+    /// Empties the cache; returns how many entries were dropped.
+    pub fn cache_clear(&self) -> Result<usize, StoreError> {
+        self.write(|tx| Ok(tx.execute("DELETE FROM http_cache", [])?))
+    }
 }
 
 impl HttpCache for Store {
