@@ -112,6 +112,8 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 
 **Engine done (S8)** in `crates/pabrica-orchestrator`. 52 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
 
+- **Review fixes (2026-12-17):** findings 1–7, 9, 13–18, 21–23, 25 and 26 are fixed, each with a test (see `docs/REVIEW.md`). Usage per turn is recorded (U3). Answered `@claude` mentions from before tracking stay history across restarts. 79 tests pass.
+
 - **Loop:** `Engine::spawn(EngineDeps)` owns a sync `State`; every message runs reminders, `plan`, `begin`, launch, then persists through `EngineStore` (`SqliteEngineStore` over S1, or `MemoryStore`).
 - **Scheduler:** ready tasks, started rows first, focus rule, WIP limit, row write lock, role matching, repair-first, resume of the develop session for repairs.
 - **Sessions:** one retry with resume, then Blocked AgentFailed. A silent turn end asks me (D9). Questions and permissions block on me and resume the same session.
