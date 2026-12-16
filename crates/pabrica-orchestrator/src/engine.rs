@@ -120,6 +120,10 @@ enum Internal {
         reply: ReplyTx,
     },
     /// A closed row's folder still holds work, so it was not deleted.
+    Pushed {
+        row: RowId,
+        result: Result<crate::PushOutcome, String>,
+    },
     WorkspaceKept {
         row: Box<Row>,
         path: String,
@@ -590,6 +594,7 @@ impl Core {
             Internal::MarkReadyFailed { pr, error, notify } => {
                 self.state.mark_ready_failed(&pr, error, notify, now);
             }
+            Internal::Pushed { row, result } => self.state.on_push(&row, result, now),
             Internal::WorkspaceKept { row, path, why } => {
                 self.state.notify(
                     NotificationKind::RowClosed,
@@ -829,6 +834,19 @@ impl Core {
                             tracing::warn!("could not remove the workspace of {}: {e}", row.id)
                         }
                     }
+                });
+            }
+            Effect::PushBranch(row) => {
+                let (deps, tx) = (self.deps.clone(), self.tx.clone());
+                tokio::spawn(async move {
+                    let cfg = deps.config.current();
+                    let repo = row.repo.as_ref().and_then(|r| cfg.repo(r)).cloned();
+                    let result = deps.workspaces.push(&row, repo.as_ref()).await;
+                    let result = result.map_err(|e| e.to_string());
+                    let _ = tx.send(Internal::Pushed {
+                        row: row.id,
+                        result,
+                    });
                 });
             }
             Effect::Toast(n) => {

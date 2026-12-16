@@ -20,6 +20,8 @@ pub(crate) const RESUME_PROMPT: &str = "Continue where you stopped.";
 pub enum Effect {
     Control(SessionId, AgentControl),
     RemoveWorkspace(Row),
+    /// Push the row's branch to `origin` after a develop or fix task (E2E).
+    PushBranch(Row),
     Toast(Notification),
     Provider(ProviderAction),
     FetchPr(PrRef),
@@ -946,7 +948,14 @@ impl State {
                 summary,
                 artifacts,
             } => {
-                let row_id = self.task(&id)?.row_id.clone();
+                let task = self.task(&id)?.clone();
+                let row_id = task.row_id.clone();
+                if matches!(task.kind, TaskKind::Develop | TaskKind::Fix)
+                    && let Ok(row) = self.row(&row_id)
+                    && row.repo.is_some()
+                {
+                    self.out.effects.push(Effect::PushBranch(row.clone()));
+                }
                 let summary = NewArtifact {
                     row_id: None,
                     task_id: None,
@@ -1335,6 +1344,73 @@ impl State {
         self.artifacts.push(art);
         self.board_changed(EntityRef::Row(row_id));
         id
+    }
+
+    /// Like `add_artifact`, but replaces one with the same row, task, kind and title.
+    fn put_artifact(
+        &mut self,
+        row_id: RowId,
+        task_id: Option<TaskId>,
+        a: NewArtifact,
+        now: Timestamp,
+    ) -> ArtifactId {
+        let same = |x: &Artifact| {
+            x.row_id == row_id && x.task_id == task_id && x.kind == a.kind && x.title == a.title
+        };
+        let Some(i) = self.artifacts.iter().position(same) else {
+            return self.add_artifact(row_id, task_id, a, now);
+        };
+        let art = &mut self.artifacts[i];
+        art.content_md = a.content_md;
+        art.path = a.path;
+        art.created_at = now;
+        let (id, art) = (art.id.clone(), art.clone());
+        self.out.changes.push(Change::Artifact(art));
+        self.board_changed(EntityRef::Row(row_id));
+        id
+    }
+
+    /// Records a branch push on the row; a failure also notifies me.
+    pub(crate) fn on_push(
+        &mut self,
+        row_id: &RowId,
+        result: Result<crate::PushOutcome, String>,
+        now: Timestamp,
+    ) {
+        let Ok(row) = self.row(row_id).cloned() else {
+            return;
+        };
+        let content_md = match &result {
+            Ok(crate::PushOutcome::Pushed { branch, commit }) => {
+                format!("Pushed `{branch}` to `origin` at `{commit}`.")
+            }
+            Ok(crate::PushOutcome::Skipped(why)) => {
+                tracing::debug!("no push for {row_id}: {why}");
+                return;
+            }
+            Err(e) => format!("Could not push the branch to `origin`: {e}"),
+        };
+        let note = NewArtifact {
+            row_id: None,
+            task_id: None,
+            kind: ArtifactKind::Link,
+            title: "Branch push".into(),
+            content_md,
+            path: None,
+        };
+        self.put_artifact(row_id.clone(), None, note, now);
+        if let Err(e) = result {
+            let target = EntityRef::Row(row_id.clone());
+            self.notify(
+                NotificationKind::IntegrationProblem,
+                format!("Could not push the branch of {}", row.title),
+                format!("{e}\nNothing was forced. Push it yourself, or fix the remote and send the task back."),
+                Some(target.clone()),
+                vec![open_action(target)],
+                format!("push:{row_id}"),
+                now,
+            );
+        }
     }
 
     fn add_reminder(&mut self, todo: &TodoId, when: ReminderWhen) -> ReminderId {

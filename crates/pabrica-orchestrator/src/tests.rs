@@ -120,6 +120,9 @@ struct FakeWorkspaces {
     removed: Mutex<Vec<RowId>>,
     /// How long `ensure` takes, like a `git fetch` over a slow VPN.
     delay: Mutex<Duration>,
+    pushed: Mutex<Vec<RowId>>,
+    /// Makes `push` fail with this error.
+    push_error: Mutex<Option<String>>,
 }
 
 #[async_trait]
@@ -144,6 +147,20 @@ impl Workspaces for Arc<FakeWorkspaces> {
     ) -> Result<(), WorkspaceError> {
         self.removed.lock().unwrap().push(row.id.clone());
         Ok(())
+    }
+    async fn push(
+        &self,
+        row: &Row,
+        _repo: Option<&RepoConfig>,
+    ) -> Result<PushOutcome, WorkspaceError> {
+        self.pushed.lock().unwrap().push(row.id.clone());
+        match self.push_error.lock().unwrap().clone() {
+            Some(e) => Err(WorkspaceError::Git(e)),
+            None => Ok(PushOutcome::Pushed {
+                branch: row.branch.clone().unwrap_or_default(),
+                commit: "abc123".into(),
+            }),
+        }
     }
 }
 
@@ -2505,4 +2522,76 @@ async fn a_roster_count_lets_two_rows_use_one_role_at_once() {
     let (two, agents) = run(2).await;
     assert_eq!(two, 2, "two Architects run both rows' Research");
     assert!(agents.contains(&"Architect 2".to_owned()));
+}
+
+impl H {
+    async fn artifacts(&self, row: &RowId) -> Vec<Artifact> {
+        match self.call(Command::ArtifactList { row: row.clone() }).await {
+            Reply::Artifacts(a) => a,
+            r => panic!("{r:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_finished_develop_task_pushes_the_branch_and_records_it() {
+    let h = H::new();
+    let row = h.feature("Export").await;
+    for n in 0..2 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    assert!(
+        h.ws.pushed.lock().unwrap().is_empty(),
+        "research and plan never push"
+    );
+    h.sessions(3).await;
+    h.finish(2).await;
+    h.until(|| async {
+        h.artifacts(&row)
+            .await
+            .iter()
+            .any(|a| a.title == "Branch push")
+    })
+    .await;
+    assert_eq!(*h.ws.pushed.lock().unwrap(), std::slice::from_ref(&row));
+    let push: Vec<_> = h
+        .artifacts(&row)
+        .await
+        .into_iter()
+        .filter(|a| a.title == "Branch push")
+        .collect();
+    assert_eq!(push.len(), 1);
+    assert!(
+        push[0].content_md.contains("abc123"),
+        "{}",
+        push[0].content_md
+    );
+    assert!(h.notifications().await.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_push_is_recorded_and_notifies_me() {
+    let h = H::new();
+    *h.ws.push_error.lock().unwrap() = Some("rejected (non-fast-forward)".into());
+    let row = h.feature("Export").await;
+    for n in 0..3 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    h.until(|| async {
+        h.notifications()
+            .await
+            .iter()
+            .any(|n| n.kind == NotificationKind::IntegrationProblem)
+    })
+    .await;
+    let n = h.notifications().await;
+    assert!(n[0].title.contains("Could not push"), "{}", n[0].title);
+    assert!(n[0].body.contains("non-fast-forward"));
+    let a = h.artifacts(&row).await;
+    assert!(
+        a.iter()
+            .any(|a| a.title == "Branch push" && a.content_md.contains("Could not push"))
+    );
 }

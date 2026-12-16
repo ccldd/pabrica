@@ -41,6 +41,24 @@ pub trait Workspaces: Send + Sync {
         repo: Option<&RepoConfig>,
         merged: bool,
     ) -> Result<(), WorkspaceError>;
+    /// Pushes the row's branch to `origin`: never forced, never the default branch.
+    async fn push(
+        &self,
+        _row: &Row,
+        _repo: Option<&RepoConfig>,
+    ) -> Result<PushOutcome, WorkspaceError> {
+        Ok(PushOutcome::Skipped("pushing is not supported here".into()))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PushOutcome {
+    Pushed {
+        branch: String,
+        commit: String,
+    },
+    /// Nothing to push to, such as a repo with no `origin`.
+    Skipped(String),
 }
 
 /// `fix-login-a1b2c3`: the title, then the end of the row id so slugs never collide.
@@ -88,6 +106,8 @@ async fn git(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     let out = Command::new("git")
         .args(args)
         .current_dir(cwd)
+        // A credential prompt would hang the engine; fail instead.
+        .env("GIT_TERMINAL_PROMPT", "0")
         .output()
         .await?;
     if out.status.success() {
@@ -293,6 +313,57 @@ impl Workspaces for GitWorkspaces {
         }
         Ok(())
     }
+
+    async fn push(
+        &self,
+        row: &Row,
+        repo: Option<&RepoConfig>,
+    ) -> Result<PushOutcome, WorkspaceError> {
+        let skip = |why: &str| Ok(PushOutcome::Skipped(why.into()));
+        let Some(repo) = repo else {
+            return skip("the row has no repo");
+        };
+        if row.kind == pabrica_core::RowKind::PrReview {
+            return skip("a PR review has no branch of its own");
+        }
+        let path = match repo.isolation {
+            Isolation::InPlace => repo.path.clone(),
+            _ => self.place(row, Some(repo)),
+        };
+        if !path.exists() {
+            return skip("the row has no folder yet");
+        }
+        if git(&path, &["remote", "get-url", "origin"]).await.is_err() {
+            return skip("the repo has no origin");
+        }
+        let branch = row
+            .branch
+            .clone()
+            .unwrap_or_else(|| format!("pabrica/{}", row_slug(row)));
+        let default = match &repo.default_branch {
+            Some(b) => b.clone(),
+            None => git(&path, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
+                .await
+                .map(|b| b.trim_start_matches("origin/").to_owned())
+                .unwrap_or_else(|_| "main".into()),
+        };
+        if branch == default {
+            return skip("it is the default branch");
+        }
+        let commit = git(&path, &["rev-parse", &format!("refs/heads/{branch}")]).await?;
+        let ahead = git(
+            &path,
+            &["rev-list", "--count", &format!("{default}..{commit}")],
+        )
+        .await;
+        if ahead.is_ok_and(|n| n == "0") {
+            return skip("the branch has no new commits");
+        }
+        // No `--force` and no `+` refspec: a diverged remote branch fails instead.
+        let spec = format!("refs/heads/{branch}:refs/heads/{branch}");
+        git(&path, &["push", "--porcelain", "-u", "origin", &spec]).await?;
+        Ok(PushOutcome::Pushed { branch, commit })
+    }
 }
 
 #[cfg(test)]
@@ -478,5 +549,121 @@ mod tests {
         // A merged PR's squashed commits are safe on the host.
         ws.remove(&a, Some(&repo), true).await.unwrap();
         assert!(!w.path.exists());
+    }
+
+    #[tokio::test]
+    async fn push_sends_the_row_branch_to_origin_without_force() {
+        if !have_git() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (repo_path, origin) = (dir.path().join("repo"), dir.path().join("origin.git"));
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let commit = ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q"];
+        let mut args = commit.to_vec();
+        args.extend(["--allow-empty", "-m", "i"]);
+        git(&repo_path, &["init", "-q", "-b", "main"])
+            .await
+            .unwrap();
+        git(&repo_path, &args).await.unwrap();
+        let repo = RepoConfig {
+            id: "app".into(),
+            path: repo_path.clone(),
+            default_branch: Some("main".into()),
+            isolation: Isolation::Worktree,
+            allowed_tools: Vec::new(),
+        };
+        let ws = GitWorkspaces::new(&dir.path().join("data"));
+        let a = row("Push me");
+        let w = ws.ensure(&a, Some(&repo)).await.unwrap();
+        let mut args = commit.to_vec();
+        args.extend(["--allow-empty", "-m", "work"]);
+        git(&w.path, &args).await.unwrap();
+        let skipped = ws.push(&a, Some(&repo)).await.unwrap();
+        assert_eq!(
+            skipped,
+            PushOutcome::Skipped("the repo has no origin".into())
+        );
+
+        let o = origin.to_string_lossy().to_string();
+        git(dir.path(), &["init", "-q", "--bare", &o])
+            .await
+            .unwrap();
+        git(&repo_path, &["remote", "add", "origin", &o])
+            .await
+            .unwrap();
+        let PushOutcome::Pushed {
+            branch,
+            commit: sha,
+        } = ws.push(&a, Some(&repo)).await.unwrap()
+        else {
+            panic!("not pushed")
+        };
+        assert_eq!(Some(branch.clone()), w.branch);
+        let remote = git(&origin, &["rev-parse", &format!("refs/heads/{branch}")])
+            .await
+            .unwrap();
+        assert_eq!(remote, sha);
+        // With the commit on origin, the folder is safe to delete.
+        ws.remove(&a, Some(&repo), false).await.unwrap();
+
+        // The default branch is never pushed, even when a row names it.
+        let mut main_row = row("On main");
+        main_row.branch = Some("main".into());
+        let in_place = RepoConfig {
+            isolation: Isolation::InPlace,
+            ..repo.clone()
+        };
+        let p = ws.push(&main_row, Some(&in_place)).await.unwrap();
+        assert_eq!(p, PushOutcome::Skipped("it is the default branch".into()));
+    }
+
+    #[tokio::test]
+    async fn push_refuses_a_diverged_remote_branch() {
+        if !have_git() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (repo_path, origin) = (dir.path().join("repo"), dir.path().join("origin.git"));
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let commit = ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q"];
+        let with = |m: &'static str| {
+            let mut a = commit.to_vec();
+            a.extend(["--allow-empty", "-m", m]);
+            a
+        };
+        git(&repo_path, &["init", "-q", "-b", "main"])
+            .await
+            .unwrap();
+        git(&repo_path, &with("i")).await.unwrap();
+        let o = origin.to_string_lossy().to_string();
+        git(dir.path(), &["init", "-q", "--bare", &o])
+            .await
+            .unwrap();
+        git(&repo_path, &["remote", "add", "origin", &o])
+            .await
+            .unwrap();
+        let repo = RepoConfig {
+            id: "app".into(),
+            path: repo_path.clone(),
+            default_branch: Some("main".into()),
+            isolation: Isolation::Worktree,
+            allowed_tools: Vec::new(),
+        };
+        let ws = GitWorkspaces::new(&dir.path().join("data"));
+        let a = row("Diverge");
+        let w = ws.ensure(&a, Some(&repo)).await.unwrap();
+        let b = w.branch.clone().unwrap();
+        // Someone else put a different commit on origin's copy of the branch.
+        git(&repo_path, &["branch", "other", "main"]).await.unwrap();
+        git(&repo_path, &["checkout", "-q", "other"]).await.unwrap();
+        git(&repo_path, &with("theirs")).await.unwrap();
+        let spec = format!("other:refs/heads/{b}");
+        git(&repo_path, &["push", "-q", "origin", &spec])
+            .await
+            .unwrap();
+        git(&w.path, &with("mine")).await.unwrap();
+        let err = ws.push(&a, Some(&repo)).await.unwrap_err();
+        assert!(err.to_string().contains("git push"), "{err}");
     }
 }

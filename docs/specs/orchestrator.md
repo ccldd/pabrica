@@ -49,6 +49,8 @@ pub fn plan(input: &SchedInput) -> Vec<Assignment>;
 pub trait Workspaces: Send + Sync {
     async fn ensure(&self, row: &Row, repo: &RepoConfig) -> Result<PathBuf, WorkspaceError>;
     async fn remove(&self, row: &Row) -> Result<(), WorkspaceError>;
+    /// Pushes the row's branch to `origin`: never forced, never the default branch.
+    async fn push(&self, row: &Row, repo: Option<&RepoConfig>) -> Result<PushOutcome, WorkspaceError>;
 }
 ```
 
@@ -59,6 +61,8 @@ pub trait Workspaces: Send + Sync {
 | `in_place` | Uses the repo path as is; only one row per repo may be in flight |
  `remove` never deletes a folder with uncommitted changes, or with commits that are on no remote and not on the base branch (unless the PR merged). It keeps the folder and raises a notification instead.
 PR review rows check out the PR head in a detached worktree. Rows with no repo run in a scratch folder. The `CleanupMerged` task ends with `remove`.
+
+**Branch push.** When a Develop or Fix task completes, the engine pushes the row's branch to `origin` with `git push -u origin refs/heads/<b>:refs/heads/<b>`. It never forces, never pushes the default branch, and skips a repo with no `origin`, a PR review row, or a branch with no new commits. The result is one "Branch push" artifact on the row, replaced on each push. A failure also raises an `IntegrationProblem` notification. Git runs with `GIT_TERMINAL_PROMPT=0`, so a credential prompt fails instead of hanging.
 
 ## Events to tasks
 
@@ -75,7 +79,7 @@ The engine receives `IntegrationEvent`s from the poller, finds the row by `PrRef
 
 | Driver event | Engine action |
 |---|---|
-| Agent calls `task.complete` | Close task, store artifacts, re-plan |
+| Agent calls `task.complete` | Close task, store artifacts, re-plan; push the branch after Develop or Fix |
 | Agent calls `task.block` or asks a question | Task to Blocked with the question, assignee stays, slot freed |
 | Permission request | Task to Blocked with `PermissionRequest` |
 | Turn ends with no report | Task to Blocked, `Question` with the last message |
@@ -141,3 +145,4 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 
 - **Allowed tools (2026-12-17):** trusted task sessions get `--allowedTools` for the reporting methods plus `Config::allowed_tools(row.repo)` (`agents.allowed_tools`, then the repo's list). Untrusted sessions get none. Test: `configured_allowed_tools_reach_task_sessions`.
 - **Agent pool (2026-12-17):** `agents.roster[].count` (default 1) expands one entry into that many agents (`roster()` in `state.rs`). Test: `a_roster_count_lets_two_rows_use_one_role_at_once`.
+- **Branch push (2026-12-17):** `Workspaces::push` and `Effect::PushBranch` after Develop or Fix; the result is a "Branch push" artifact, and a failure notifies me. Tests: `push_sends_the_row_branch_to_origin_without_force`, `push_refuses_a_diverged_remote_branch`, `a_finished_develop_task_pushes_the_branch_and_records_it`, `a_failed_push_is_recorded_and_notifies_me`.
