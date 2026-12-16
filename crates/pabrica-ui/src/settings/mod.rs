@@ -731,6 +731,8 @@ fn screen_context(section: Section, value: &Value) -> ScreenContext {
         Section::Models => &["agents.models", "agents.chat_model"],
         Section::Usage => &[],
         Section::Repositories => &["repos"],
+        Section::Pipelines => &["pipelines"],
+        Section::Notifications => &["notifications"],
         Section::Github => &["integrations.github"],
         Section::Ado => &["integrations.ado"],
         Section::Gitlab => &["integrations.gitlab"],
@@ -750,6 +752,9 @@ fn screen_context(section: Section, value: &Value) -> ScreenContext {
 
 /// The text a field shows for the config value at `path`.
 fn text_at(value: &Value, path: &str) -> String {
+    if let Some(t) = lookup(value, path).and_then(form::list_text) {
+        return t;
+    }
     match lookup(value, path) {
         Some(Value::String(s)) => s.clone(),
         Some(Value::Null) | None => String::new(),

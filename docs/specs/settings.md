@@ -144,7 +144,7 @@ pub trait Autostart: Send + Sync {
 - When the token field is blank, `integration.test` must fall back to the stored token.
 - **Live tokens (2026-12-17):** a token saved or removed here, or an added, edited or removed account, applies at once: the engine rebuilds only that provider.
 - **Keymap overrides (AC7) done:** the shell applies `keymap` at start and on `ConfigChanged`, and the sidebar, palette, top bar and key-hint overlay show the overridden keys. The engine's YAML writer breaks the file on a `keymap` patch (`keymap: "pabrica::ShowBoard": ctrl-shift-b` on one line), so saving an override from this page fails until S2 fixes it.
-- No `pipelines` or `notifications` controls yet.
+- **Pipelines and Notifications sections (2026-12-17):** Pipelines has one field per row kind (`research, plan, +review`; `+` runs alongside the step before), the built-in list as help, and Reset to remove the override. Notifications has quiet hours (`22:00-07:00`) and a channel per kind (default, in_app, os_toast, off; default removes the override). Parsing is `form::parse_field` with `FieldKind::Pipeline` and `FieldKind::QuietHours`; AC1 now counts both keys as controlled.
 - Usage wiring is done: the engine records each turn from the driver's sink and answers `usage.summary` (handoff `docs/handoff/usage-wiring.md`, applied 2026-12-17).
 - No confirm-before-remove check for running sessions or tracked PRs; removal always asks.
 - AC2, AC5 and AC6 need the real engine.

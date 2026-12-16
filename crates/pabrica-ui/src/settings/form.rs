@@ -12,6 +12,8 @@ pub enum Section {
     Models,
     Usage,
     Repositories,
+    Pipelines,
+    Notifications,
     Github,
     Ado,
     Gitlab,
@@ -21,12 +23,14 @@ pub enum Section {
 }
 
 impl Section {
-    pub const ALL: [Section; 11] = [
+    pub const ALL: [Section; 13] = [
         Section::General,
         Section::Agents,
         Section::Models,
         Section::Usage,
         Section::Repositories,
+        Section::Pipelines,
+        Section::Notifications,
         Section::Github,
         Section::Ado,
         Section::Gitlab,
@@ -42,6 +46,8 @@ impl Section {
             Section::Models => "Models",
             Section::Usage => "Usage",
             Section::Repositories => "Repositories",
+            Section::Pipelines => "Pipelines",
+            Section::Notifications => "Notifications",
             Section::Github => "GitHub",
             Section::Ado => "Azure DevOps",
             Section::Gitlab => "GitLab",
@@ -59,6 +65,8 @@ impl Section {
             Section::Models => "models",
             Section::Usage => "usage",
             Section::Repositories => "repositories",
+            Section::Pipelines => "pipelines",
+            Section::Notifications => "notifications",
             Section::Github => "github",
             Section::Ado => "ado",
             Section::Gitlab => "gitlab",
@@ -84,6 +92,8 @@ impl Section {
             }
             Section::Usage => "usage cost tokens spend claude money cache",
             Section::Repositories => "repo path branch isolation worktree clone",
+            Section::Pipelines => "pipeline tasks steps row kind feature bug template",
+            Section::Notifications => "notification toast alert quiet hours sound channel",
             Section::Github => "github token host user review bot check integration account",
             Section::Ado => "azure devops ado tfs token url project api ca integration account",
             Section::Gitlab => "gitlab token url ca integration account",
@@ -124,6 +134,10 @@ pub enum FieldKind {
     Model,
     /// A GPUI keystroke such as `ctrl-shift-k`; blank resets to the default.
     Keystroke,
+    /// A pipeline as `research, plan, +review` (`+` runs alongside the step before); blank resets.
+    Pipeline,
+    /// Quiet hours as `22:00-07:00`; blank turns them off.
+    QuietHours,
 }
 
 /// Turns what was typed into the value written at the field's path.
@@ -141,7 +155,16 @@ pub fn parse_field(kind: FieldKind, raw: &str) -> Result<Value, String> {
         },
         FieldKind::Text => non_blank(s),
         FieldKind::Model => non_blank(s).map_err(|_| "Enter a model, or `dynamic`.".into()),
-        FieldKind::Optional | FieldKind::Keystroke if s.is_empty() => Ok(Value::Null),
+        FieldKind::Optional
+        | FieldKind::Keystroke
+        | FieldKind::Pipeline
+        | FieldKind::QuietHours
+            if s.is_empty() =>
+        {
+            Ok(Value::Null)
+        }
+        FieldKind::Pipeline => parse_pipeline(s),
+        FieldKind::QuietHours => parse_quiet_hours(s),
         FieldKind::Optional => Ok(json!(s)),
         FieldKind::Url => {
             let lower = s.to_lowercase();
@@ -170,6 +193,101 @@ pub fn parse_field(kind: FieldKind, raw: &str) -> Result<Value, String> {
             }
         }
     }
+}
+
+fn parse_pipeline(s: &str) -> Result<Value, String> {
+    let mut steps = Vec::new();
+    for part in s.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+        let (parallel, name) = match part.strip_prefix('+') {
+            Some(rest) => (true, rest.trim()),
+            None => (false, part),
+        };
+        let slug = name.to_lowercase().replace([' ', '-'], "_");
+        if serde_json::from_value::<TaskKind>(json!(slug)).is_err() {
+            return Err(format!("`{name}` is not a task kind."));
+        }
+        steps.push(if parallel {
+            json!({ "kind": slug, "parallel": true })
+        } else {
+            json!(slug)
+        });
+    }
+    Ok(Value::Array(steps))
+}
+
+fn parse_quiet_hours(s: &str) -> Result<Value, String> {
+    let bad = || "Write quiet hours like 22:00-07:00.".to_string();
+    let (a, b) = s.split_once('-').ok_or_else(bad)?;
+    let time = |t: &str| {
+        chrono::NaiveTime::parse_from_str(t.trim(), "%H:%M")
+            .map(|t| t.format("%H:%M:%S").to_string())
+            .map_err(|_| bad())
+    };
+    Ok(json!({ "start": time(a)?, "end": time(b)? }))
+}
+
+/// How a pipeline or quiet-hours value reads in its text field; `None` for other values.
+pub fn list_text(value: &Value) -> Option<String> {
+    match value {
+        Value::Array(steps) => Some(
+            steps
+                .iter()
+                .filter_map(|s| match s {
+                    Value::String(k) => Some(k.clone()),
+                    Value::Object(m) => {
+                        let k = m.get("kind")?.as_str()?;
+                        let par = m.get("parallel").and_then(Value::as_bool) == Some(true);
+                        Some(if par { format!("+{k}") } else { k.to_owned() })
+                    }
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(", "),
+        ),
+        Value::Object(m) if m.contains_key("start") => {
+            let hm = |k: &str| {
+                let t = m.get(k).and_then(Value::as_str).unwrap_or_default();
+                t.get(..5).unwrap_or(t).to_owned()
+            };
+            Some(format!("{}-{}", hm("start"), hm("end")))
+        }
+        _ => None,
+    }
+}
+
+/// The built-in steps for a row kind, as the pipeline field writes them.
+pub fn default_pipeline_text(kind: pabrica_core::RowKind) -> String {
+    let steps = pabrica_core::default_pipelines()
+        .0
+        .remove(&kind)
+        .unwrap_or_default();
+    list_text(&serde_json::to_value(steps).unwrap_or_default()).unwrap_or_default()
+}
+
+/// Notification kinds in the order the Notifications section lists them.
+pub const NOTIFY_KINDS: [&str; 12] = [
+    "agent_question",
+    "agent_permission",
+    "human_review_ready",
+    "merge_ready",
+    "claude_answered",
+    "mention",
+    "reminder",
+    "agent_failed",
+    "integration_problem",
+    "work_item_changed",
+    "row_closed",
+    "custom",
+];
+
+/// Channel choices; `default` removes the override.
+pub const CHANNEL_CHOICES: [&str; 4] = ["default", "in_app", "os_toast", "off"];
+
+/// What a kind gets with no override, e.g. `os_toast` for questions.
+pub fn default_channel_for(kind: &str) -> Option<String> {
+    let k: pabrica_core::NotificationKind = serde_json::from_value(json!(kind)).ok()?;
+    let ch = pabrica_core::default_channel(k.default_level());
+    serde_json::to_value(ch).ok()?.as_str().map(str::to_owned)
 }
 
 fn non_blank(s: &str) -> Result<Value, String> {
@@ -420,6 +538,8 @@ pub const CONTROLLED: &[&str] = &[
     "agents.chat_model",
     "agents.models.**",
     "agents.claude_path",
+    "pipelines.**",
+    "notifications.**",
     "repos.*.id",
     "repos.*.path",
     "repos.*.default_branch",
@@ -448,7 +568,7 @@ pub const CONTROLLED: &[&str] = &[
 
 /// Keys deliberately left to the file and the API for now.
 #[cfg(test)]
-pub const NOT_ON_PAGE: &[&str] = &["pipelines", "notifications.**", "ui.**"];
+pub const NOT_ON_PAGE: &[&str] = &["ui.**"];
 
 /// Whether `path` (with `*` indexes) matches a pattern from [`CONTROLLED`] or [`NOT_ON_PAGE`].
 #[cfg(test)]
@@ -681,6 +801,55 @@ mod tests {
             vec![Section::Github, Section::Gitlab]
         );
         assert_eq!(Section::from_slug("ado"), Some(Section::Ado));
+    }
+
+    #[test]
+    fn pipelines_parse_and_read_back() {
+        let v = parse_field(
+            FieldKind::Pipeline,
+            "research, Plan, develop, +review, human review",
+        )
+        .unwrap();
+        assert_eq!(
+            v,
+            json!(["research", "plan", "develop", { "kind": "review", "parallel": true }, "human_review"])
+        );
+        assert_eq!(
+            list_text(&v).unwrap(),
+            "research, plan, develop, +review, human_review"
+        );
+        assert_eq!(parse_field(FieldKind::Pipeline, " "), Ok(Value::Null));
+        assert!(parse_field(FieldKind::Pipeline, "research, dance").is_err());
+        let edited = edit(&current(), "pipelines.bug", v).unwrap();
+        assert!(edited.pointer("/pipelines/bug").is_some());
+        assert_eq!(
+            default_pipeline_text(pabrica_core::RowKind::Bug),
+            "investigate, fix, review, test, human_review"
+        );
+    }
+
+    #[test]
+    fn quiet_hours_and_channels() {
+        let q = parse_field(FieldKind::QuietHours, "22:00 - 07:30").unwrap();
+        assert_eq!(q, json!({ "start": "22:00:00", "end": "07:30:00" }));
+        assert_eq!(list_text(&q).unwrap(), "22:00-07:30");
+        assert!(parse_field(FieldKind::QuietHours, "late").is_err());
+        assert!(edit(&current(), "notifications.quiet_hours", q).is_ok());
+        for k in NOTIFY_KINDS {
+            assert!(default_channel_for(k).is_some(), "{k}");
+            assert!(
+                edit(
+                    &current(),
+                    &format!("notifications.per_kind.{k}"),
+                    json!("off")
+                )
+                .is_ok()
+            );
+        }
+        assert_eq!(
+            default_channel_for("agent_question").as_deref(),
+            Some("os_toast")
+        );
     }
 
     /// Acceptance criterion 1: every config key has a control, or is listed as not on the page.

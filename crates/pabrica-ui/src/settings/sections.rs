@@ -7,7 +7,7 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::switch::Switch;
-use gpui_component::{ActiveTheme, IconName, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, IconName, Sizable, h_flex, v_flex};
 use pabrica_config::{Isolation, ThemeChoice};
 use pabrica_core::{AgentRole, Appearance, HealthState, ModelPolicy, Page};
 use serde_json::{Value, json};
@@ -51,6 +51,8 @@ impl SettingsPage {
             Section::Models => self.models(window, cx).into_any_element(),
             Section::Usage => self.usage_section(cx).into_any_element(),
             Section::Repositories => self.repos(window, cx).into_any_element(),
+            Section::Pipelines => self.pipelines(window, cx).into_any_element(),
+            Section::Notifications => self.notifications(window, cx).into_any_element(),
             Section::Github => self
                 .accounts(Provider::Github, window, cx)
                 .into_any_element(),
@@ -163,7 +165,13 @@ impl SettingsPage {
                     let (this, key, c) = (this.clone(), key.clone(), *c);
                     menu = menu.item(PopupMenuItem::new(c).checked(shown == c).on_click(
                         move |_, _, cx| {
-                            let _ = this.update(cx, |p, cx| p.set(&key, json!(c), cx));
+                            // `default` removes the override.
+                            let v = if c == "default" {
+                                Value::Null
+                            } else {
+                                json!(c)
+                            };
+                            let _ = this.update(cx, |p, cx| p.set(&key, v, cx));
                         },
                     ));
                 }
@@ -772,6 +780,81 @@ impl SettingsPage {
                 cx.listener(move |p, _, window, cx| p.remove_account(provider, index, window, cx)),
             );
         col.child(h_flex().pt_2().child(remove))
+    }
+
+    fn pipelines(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let muted = cx.theme().muted_foreground;
+        let mut col = v_flex().child(
+            div()
+                .pb_2()
+                .text_sm()
+                .text_color(muted)
+                .child("The tasks a new row gets, in order. Write task kinds separated by commas; start one with + to run it alongside the one before. Clear a field to use the built-in list. Existing rows keep their tasks."),
+        );
+        for kind in pabrica_core::RowKind::ALL {
+            let slug = enum_text(serde_json::to_value(kind));
+            let path = format!("pipelines.{slug}");
+            let input = self.text(&path, FieldKind::Pipeline, 420.0, window, cx);
+            let overridden = !matches!(
+                pabrica_config::lookup(&self.value, &path),
+                None | Some(Value::Null)
+            );
+            let key = path.clone();
+            let reset = Button::new(id("reset", &path))
+                .label("Reset")
+                .ghost()
+                .small()
+                .disabled(!overridden)
+                .on_click(cx.listener(move |p, _, _, cx| {
+                    p.fields.remove(&key);
+                    p.set(&key, Value::Null, cx);
+                }));
+            let builtin = form::default_pipeline_text(kind);
+            let help = if builtin.is_empty() {
+                "Built-in: no tasks".to_owned()
+            } else {
+                format!("Built-in: {builtin}")
+            };
+            let control = h_flex().gap_2().child(input).child(reset);
+            col = col.child(self.row(&path, kind.label(), &help, control, cx));
+        }
+        col
+    }
+
+    fn notifications(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let mut col = v_flex().child(self.text_row(
+            "notifications.quiet_hours",
+            "Quiet hours",
+            "No toasts between these times, e.g. 22:00-07:00. The feed still fills. Blank turns them off.",
+            FieldKind::QuietHours,
+            window,
+            cx,
+        ));
+        col = col.child(self.section_title("Where each kind shows", cx));
+        for kind in form::NOTIFY_KINDS {
+            let path = format!("notifications.per_kind.{kind}");
+            let current = match pabrica_config::lookup(&self.value, &path) {
+                Some(Value::String(s)) => s.clone(),
+                _ => "default".to_owned(),
+            };
+            let picker = self.choice(&path, current, &form::CHANNEL_CHOICES, cx);
+            let help = format!(
+                "Default: {}",
+                form::default_channel_for(kind).unwrap_or_default()
+            );
+            let title = kind.replace('_', " ");
+            let title = format!("{}{}", title[..1].to_uppercase(), &title[1..]);
+            col = col.child(self.row(&path, &title, &help, picker, cx));
+        }
+        col
     }
 
     fn appearance(&mut self, cx: &mut Context<Self>) -> impl IntoElement + use<> {
