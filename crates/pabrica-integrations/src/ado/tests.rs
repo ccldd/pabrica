@@ -14,6 +14,7 @@ const CONN: &str = "https://tfs.example.com/tfs/DefaultCollection/_apis/connecti
 const WIQL: &str = "https://tfs.example.com/tfs/DefaultCollection/Door%20Works/_apis/wit/wiql?$top=200&api-version=7.0";
 const WIQL_MENTIONS: &str = "https://tfs.example.com/tfs/DefaultCollection/Door%20Works/_apis/wit/wiql?$top=50&api-version=7.0";
 const WIQL_SEARCH: &str = "https://tfs.example.com/tfs/DefaultCollection/Door%20Works/_apis/wit/wiql?$top=20&api-version=7.0";
+const WI_SEARCH: &str = "https://tfs.example.com/tfs/DefaultCollection/Door%20Works/_apis/search/workitemsearchresults?api-version=7.0";
 
 fn fixture(name: &str) -> &'static str {
     match name {
@@ -361,6 +362,11 @@ async fn search_by_text_id_or_url() {
     };
     fake.on(
         Method::Post,
+        WI_SEARCH,
+        json(404, r#"{"message":"no search"}"#),
+    );
+    fake.on(
+        Method::Post,
         WIQL_SEARCH,
         json(200, r#"{"workItems":[{"id":102}]}"#),
     )
@@ -377,7 +383,7 @@ async fn search_by_text_id_or_url() {
     );
     assert_eq!(hits[0].state, Some(RemoteState::Open));
     assert_eq!(hits[0].target, EntityRef::WorkItem(wi(102)));
-    let body = String::from_utf8(fake.requests()[0].body.clone().unwrap()).unwrap();
+    let body = String::from_utf8(fake.requests()[1].body.clone().unwrap()).unwrap();
     assert!(body.contains("CONTAINS 'keypad''s night'"), "{body}");
 
     p.search("keypad's night").await.unwrap();
@@ -393,6 +399,12 @@ async fn search_by_text_id_or_url() {
         .unwrap();
     assert_eq!(by_url[0].target, EntityRef::WorkItem(wi(103)));
     assert_eq!(p.search("AB#103").await.unwrap(), by_url);
+    p.search("lock").await.ok();
+    assert_eq!(
+        fake.count(Method::Post, WI_SEARCH),
+        1,
+        "a missing search API is asked once"
+    );
 }
 
 #[tokio::test]
@@ -482,4 +494,76 @@ fn comments_preview_follows_the_api_version() {
     assert_eq!(comments_preview("5.0"), 2);
     assert_eq!(comments_preview("5.1"), 3);
     assert_eq!(comments_preview("7.0"), 3);
+}
+
+#[tokio::test]
+async fn search_uses_the_work_item_search_api_when_there_is_one() {
+    let fake = FakeTransport::new();
+    let found = json!({ "count": 2, "infoCode": 0, "results": [
+        { "project": { "name": "Door Works" }, "fields": { "system.id": "103", "system.title": "Keypad" } },
+        { "project": { "name": "Door Works" }, "fields": { "system.id": "102", "system.title": "Night" } }
+    ] });
+    let all: Vec<Value> = serde_json::from_str(fixture("items_others")).unwrap();
+    let pick = |id: u64| all.iter().find(|i| i["id"] == id).unwrap().clone();
+    let items = json!({ "count": 2, "value": [pick(103), pick(102)] });
+    fake.on(Method::Post, WI_SEARCH, json(200, &found.to_string()))
+        .on(
+            Method::Get,
+            &batch_url("103,102", "7.0"),
+            json(200, &items.to_string()),
+        );
+    let p = provider(&fake);
+
+    let hits = p.search("keypad night").await.unwrap();
+
+    let ids: Vec<EntityRef> = hits.into_iter().map(|h| h.target).collect();
+    assert_eq!(
+        ids,
+        [EntityRef::WorkItem(wi(103)), EntityRef::WorkItem(wi(102))],
+        "best match first"
+    );
+    assert_eq!(fake.count(Method::Post, WIQL_SEARCH), 0);
+    let body: Value = serde_json::from_slice(fake.requests()[0].body.as_deref().unwrap()).unwrap();
+    assert_eq!(body["searchText"], "keypad night");
+    assert_eq!(body["filters"]["System.TeamProject"][0], "Door Works");
+}
+
+#[tokio::test]
+async fn search_falls_back_to_wiql_while_the_index_builds() {
+    let fake = FakeTransport::new();
+    fake.on(
+        Method::Post,
+        WI_SEARCH,
+        json(200, r#"{"count":0,"results":[],"infoCode":1}"#),
+    )
+    .on(Method::Post, WIQL_SEARCH, json(200, r#"{"workItems":[]}"#));
+    let p = provider(&fake);
+    assert!(p.search("lock").await.unwrap().is_empty());
+    assert!(p.search("door").await.unwrap().is_empty());
+    assert_eq!(
+        fake.count(Method::Post, WI_SEARCH),
+        2,
+        "asked again next time"
+    );
+    assert_eq!(fake.count(Method::Post, WIQL_SEARCH), 2);
+}
+
+#[test]
+fn search_url_on_the_cloud_and_old_servers() {
+    let fake = FakeTransport::new();
+    let cloud = provider_with(
+        &fake,
+        AdoConfig::new("ado:c", "https://dev.azure.com/acme", "Web App"),
+    );
+    assert_eq!(
+        cloud.search_url(),
+        "https://almsearch.dev.azure.com/acme/Web%20App/_apis/search/workitemsearchresults?api-version=7.0"
+    );
+    let mut cfg = AdoConfig::new("ado:work", BASE, "Door Works");
+    cfg.api_version = "5.0".into();
+    assert!(
+        provider_with(&fake, cfg)
+            .search_url()
+            .ends_with("api-version=5.0-preview.1")
+    );
 }

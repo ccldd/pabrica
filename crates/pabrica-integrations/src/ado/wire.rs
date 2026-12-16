@@ -46,6 +46,29 @@ pub(super) struct WiqlRef {
     pub id: u64,
 }
 
+/// A work item search answer; field names are lower case and every value is a string.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct SearchResults {
+    #[serde(default)]
+    pub results: Vec<SearchResult>,
+    /// Not 0 while the index is built or the request is not supported.
+    #[serde(default)]
+    pub info_code: i32,
+}
+
+#[derive(Deserialize)]
+pub(super) struct SearchResult {
+    #[serde(default)]
+    pub fields: Map<String, Value>,
+}
+
+impl SearchResult {
+    pub fn id(&self) -> Option<u64> {
+        self.fields.get("system.id")?.as_str()?.parse().ok()
+    }
+}
+
 /// A batch: with `errorPolicy=omit` a missing or hidden id comes back as `null`.
 #[derive(Deserialize)]
 pub(super) struct ItemList {

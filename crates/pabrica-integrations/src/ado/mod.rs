@@ -148,6 +148,8 @@ struct State {
     last_discovery: Option<Instant>,
     /// The server rejected `@Follows` / `@RecentMentions` (older than ADO Server 2019).
     no_macros: bool,
+    /// The server has no work item search (the Search extension is not installed).
+    no_search: bool,
     search: HashMap<String, (Instant, Vec<RemoteHit>)>,
 }
 
@@ -282,6 +284,59 @@ impl AdoProvider {
             .send_json(Method::Post, &url, Some(&body))
             .await?;
         Ok(res.work_items.into_iter().map(|w| w.id).collect())
+    }
+
+    /// The work item search URL: `almsearch.dev.azure.com` in the cloud, the collection on a server.
+    fn search_url(&self) -> String {
+        let base = match self.cfg.base_url.split_once("://dev.azure.com/") {
+            Some((scheme, org)) => format!("{scheme}://almsearch.dev.azure.com/{org}"),
+            None => self.cfg.base_url.clone(),
+        };
+        let version = match self.cfg.api_version.split('.').next() {
+            Some(major) if major.parse::<u32>().is_ok_and(|m| m >= 7) => {
+                self.cfg.api_version.clone()
+            }
+            _ => format!("{}-preview.1", self.cfg.api_version),
+        };
+        format!(
+            "{base}/{}/_apis/search/workitemsearchresults?api-version={version}",
+            path_segment(&self.cfg.project)
+        )
+    }
+
+    /// Ids from the work item search, best match first. `None` when the server cannot search
+    /// (no extension, or the index is not ready), so the caller falls back to WIQL.
+    async fn search_ids(&self, text: &str) -> Result<Option<Vec<u64>>, ProviderError> {
+        if state!(self).no_search {
+            return Ok(None);
+        }
+        let body = serde_json::json!({
+            "searchText": text,
+            "$skip": 0,
+            "$top": 20,
+            "filters": { "System.TeamProject": [self.cfg.project] },
+            "includeFacets": false,
+        });
+        let url = self.search_url();
+        match self
+            .client
+            .send_json::<wire::SearchResults>(Method::Post, &url, Some(&body))
+            .await
+        {
+            Ok(r) if r.info_code == 0 || !r.results.is_empty() => {
+                Ok(Some(r.results.iter().filter_map(|r| r.id()).collect()))
+            }
+            Ok(r) => {
+                tracing::debug!(info = r.info_code, "work item search not ready; using WIQL");
+                Ok(None)
+            }
+            Err(e @ (HttpError::Auth | HttpError::RateLimited { .. })) => Err(e.into()),
+            Err(e) => {
+                tracing::info!(error = %e, "no work item search; using WIQL title search");
+                state!(self).no_search = true;
+                Ok(None)
+            }
+        }
     }
 
     /// Fetches items with relations, in the order asked. Missing or hidden ids are skipped.
@@ -660,10 +715,13 @@ impl Provider for AdoProvider {
         }
         let ids = match parse_work_item_id(q) {
             Some(id) => vec![id],
-            None => {
-                let cond = format!("[System.Title] CONTAINS '{}'", wire::wiql_str(q));
-                self.wiql(&cond, 20).await?
-            }
+            None => match self.search_ids(q).await? {
+                Some(ids) => ids,
+                None => {
+                    let cond = format!("[System.Title] CONTAINS '{}'", wire::wiql_str(q));
+                    self.wiql(&cond, 20).await?
+                }
+            },
         };
         let hits: Vec<RemoteHit> = self
             .fetch(&ids)
