@@ -81,6 +81,8 @@ pub struct State {
     pub screen: Option<ScreenContext>,
     /// Sessions with a live process the engine can talk to.
     pub live: HashSet<SessionId>,
+    /// Ended sessions whose process is finishing its last turn; each holds a slot until it exits.
+    pub finishing: HashSet<SessionId>,
     /// Text to send when a requeued task's session resumes.
     pub pending_prompt: HashMap<TaskId, String>,
     /// Tasks I said "Not yet" to: kept Waiting, off the queue and quiet, until then.
@@ -163,6 +165,7 @@ impl State {
             health: HashMap::new(),
             screen: None,
             live: HashSet::new(),
+            finishing: HashSet::new(),
             pending_prompt: loaded
                 .kv
                 .get(kv::PENDING_PROMPTS)
@@ -764,6 +767,7 @@ impl State {
     /// A session whose task is done: free its slot, and end the process after its turn.
     fn finish_session(&mut self, id: &SessionId, now: Timestamp) {
         if self.live.contains(id) {
+            self.finishing.insert(id.clone());
             self.out
                 .effects
                 .push(Effect::Control(id.clone(), AgentControl::Finish));
@@ -804,6 +808,7 @@ impl State {
             paused: self.paused,
             in_place: &self.in_place,
             live: &self.live,
+            finishing: self.finishing.len(),
         })
         .into_iter()
         .filter(|a| !self.task_snoozes.contains_key(&a.task))

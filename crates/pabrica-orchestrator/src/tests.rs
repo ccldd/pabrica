@@ -568,8 +568,14 @@ impl H {
         self.events_in.send(vec![ev]).unwrap();
     }
 
-    /// Plays the agent of session `n`: starts, then reports done through the API.
+    /// Plays the agent of session `n`: reports done, then its process exits.
     async fn finish(&self, n: usize) {
+        self.complete(n).await;
+        self.driver.emit(n, AgentEvent::Exited { code: Some(0) });
+    }
+
+    /// Plays the agent of session `n`: starts, then reports done through the API.
+    async fn complete(&self, n: usize) {
         self.driver.emit(
             n,
             AgentEvent::Started {
@@ -2727,4 +2733,23 @@ async fn a_snoozed_merge_task_hides_until_its_time_then_comes_back() {
     h.status_is(&merge.id, TaskStatus::Blocked).await;
     assert_eq!(h.board().await.counts.blocked, 1);
     assert_eq!(open(&h.notifications().await), 1);
+}
+
+#[tokio::test]
+async fn a_finishing_process_holds_its_slot_until_it_exits() {
+    let mut cfg = config();
+    cfg.orchestrator.max_parallel_agents = 1;
+    let h = H::with(Arc::new(MemoryStore::new()), LiveDriver::default(), cfg);
+    h.feature("slot").await;
+    h.sessions(1).await;
+    h.complete(0).await;
+    h.control_sent(0, |c| *c == AgentControl::Finish).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        h.driver.count(),
+        1,
+        "the plan waits for the finishing process"
+    );
+    h.driver.emit(0, AgentEvent::Exited { code: Some(0) });
+    h.sessions(2).await;
 }

@@ -546,6 +546,16 @@ impl Core {
             Internal::LaunchFailed { session, error } => {
                 self.state.session_failed(&session, error, now);
             }
+            // A finished task's process is gone: its slot is free.
+            Internal::Agent {
+                session,
+                event: AgentEvent::Exited { .. },
+            }
+            | Internal::Gone { session }
+                if self.state.finishing.remove(&session) =>
+            {
+                self.controls.remove(&session);
+            }
             // The stopped headless process of a session the human took over.
             Internal::Agent { session, .. } | Internal::Gone { session }
                 if self.state.is_interactive(&session) =>

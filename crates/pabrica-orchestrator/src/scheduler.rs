@@ -15,6 +15,8 @@ pub struct SchedInput<'a> {
     pub in_place: &'a HashSet<RepoId>,
     /// Sessions with a live process; one waiting on me still holds its slot.
     pub live: &'a HashSet<SessionId>,
+    /// Processes told to finish after their task closed; each holds a slot until it exits.
+    pub finishing: usize,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -132,7 +134,7 @@ pub fn plan(input: &SchedInput) -> Vec<Assignment> {
         .filter(holds_slot)
         .map(|s| s.agent_id.clone())
         .collect();
-    let mut running = input.sessions.iter().filter(holds_slot).count();
+    let mut running = input.sessions.iter().filter(holds_slot).count() + input.finishing;
     let repo_of = |row: &RowId| rows.get(row).and_then(|r| r.repo.as_ref());
     // One checkout per in_place repo, so one row there at a time.
     let mut in_place_rows: HashMap<&RepoId, RowId> = in_flight
@@ -266,6 +268,7 @@ mod tests {
         paused: bool,
         in_place: HashSet<RepoId>,
         live: HashSet<SessionId>,
+        finishing: usize,
     }
 
     fn agent(id: &str, role: AgentRole, model: &str) -> Agent {
@@ -295,6 +298,7 @@ mod tests {
                 paused: false,
                 in_place: HashSet::new(),
                 live: HashSet::new(),
+                finishing: 0,
             }
         }
 
@@ -371,6 +375,7 @@ mod tests {
                 paused: self.paused,
                 in_place: &self.in_place,
                 live: &self.live,
+                finishing: self.finishing,
             })
         }
 
@@ -643,5 +648,16 @@ mod tests {
         assert_eq!(w.started(), ["a_1"]);
         w.live.insert("s1".into());
         assert!(w.started().is_empty());
+    }
+
+    #[test]
+    fn a_finishing_process_holds_its_slot_until_it_exits() {
+        let mut w = World::new();
+        w.limits.max_parallel_agents = 1;
+        w.row("a", 1, &[Research]);
+        w.finishing = 1;
+        assert!(w.started().is_empty());
+        w.finishing = 0;
+        assert_eq!(w.started(), ["a_0"]);
     }
 }
