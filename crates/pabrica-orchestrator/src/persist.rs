@@ -1,0 +1,152 @@
+//! The engine's narrow view of the database, so it does not depend on the store's full API.
+
+use std::collections::BTreeMap;
+use std::sync::Mutex;
+
+use async_trait::async_trait;
+use pabrica_core::*;
+
+#[derive(Debug, thiserror::Error)]
+#[error("store failed: {0}")]
+pub struct PersistError(pub String);
+
+/// Everything the engine keeps between runs.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Loaded {
+    pub rows: Vec<Row>,
+    pub tasks: Vec<Task>,
+    pub sessions: Vec<Session>,
+    pub artifacts: Vec<Artifact>,
+    pub decisions: Vec<Decision>,
+    pub todos: Vec<Todo>,
+    pub reminders: Vec<Reminder>,
+    pub history: Vec<HistoryEntry>,
+    pub notifications: Vec<Notification>,
+    pub prs: Vec<PrSnapshot>,
+    pub work_items: Vec<WorkItemSnapshot>,
+    /// Small state: pins, pause, do-not-disturb.
+    pub kv: BTreeMap<String, serde_json::Value>,
+}
+
+/// One write. The engine batches them after each message it handles.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Change {
+    Row(Row),
+    Task(Task),
+    Session(Session),
+    Artifact(Artifact),
+    Decision(Decision),
+    Todo(Todo),
+    DeleteTodo(TodoId),
+    Reminder(Reminder),
+    DeleteReminder(ReminderId),
+    History(HistoryEntry),
+    DeleteHistory(HistoryId),
+    Notification(Notification),
+    DeleteNotification(NotificationId),
+    Pr(PrSnapshot),
+    WorkItem(WorkItemSnapshot),
+    Kv(String, serde_json::Value),
+    Transcript(SessionId, AgentEventRecord),
+}
+
+#[async_trait]
+pub trait EngineStore: Send + Sync {
+    async fn load(&self) -> Result<Loaded, PersistError>;
+    async fn apply(&self, changes: Vec<Change>) -> Result<(), PersistError>;
+    async fn transcript(
+        &self,
+        session: &SessionId,
+        after: Option<u64>,
+    ) -> Result<Vec<AgentEventRecord>, PersistError>;
+    /// `None` when the store has no index; the engine then searches its own state.
+    async fn search(&self, q: &SearchQuery) -> Result<Option<Vec<SearchHit>>, PersistError>;
+}
+
+/// Keeps everything in memory. Used by tests, and by `main` until the SQLite store lands.
+#[derive(Default)]
+pub struct MemoryStore {
+    inner: Mutex<(Loaded, BTreeMap<SessionId, Vec<AgentEventRecord>>)>,
+}
+
+impl MemoryStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot(&self) -> Loaded {
+        self.lock().0.clone()
+    }
+
+    fn lock(
+        &self,
+    ) -> std::sync::MutexGuard<'_, (Loaded, BTreeMap<SessionId, Vec<AgentEventRecord>>)> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+fn upsert<T, K: PartialEq>(list: &mut Vec<T>, item: T, key: impl Fn(&T) -> K) {
+    let k = key(&item);
+    match list.iter_mut().find(|x| key(x) == k) {
+        Some(slot) => *slot = item,
+        None => list.push(item),
+    }
+}
+
+#[async_trait]
+impl EngineStore for MemoryStore {
+    async fn load(&self) -> Result<Loaded, PersistError> {
+        Ok(self.snapshot())
+    }
+
+    async fn apply(&self, changes: Vec<Change>) -> Result<(), PersistError> {
+        let mut g = self.lock();
+        let (s, transcripts) = &mut *g;
+        for c in changes {
+            match c {
+                Change::Row(x) => upsert(&mut s.rows, x, |r| r.id.clone()),
+                Change::Task(x) => upsert(&mut s.tasks, x, |r| r.id.clone()),
+                Change::Session(x) => upsert(&mut s.sessions, x, |r| r.id.clone()),
+                Change::Artifact(x) => upsert(&mut s.artifacts, x, |r| r.id.clone()),
+                Change::Decision(x) => upsert(&mut s.decisions, x, |r| r.id.clone()),
+                Change::Todo(x) => upsert(&mut s.todos, x, |r| r.id.clone()),
+                Change::DeleteTodo(id) => s.todos.retain(|t| t.id != id),
+                Change::Reminder(x) => upsert(&mut s.reminders, x, |r| r.id.clone()),
+                Change::DeleteReminder(id) => s.reminders.retain(|t| t.id != id),
+                Change::History(x) => upsert(&mut s.history, x, |r| r.id.clone()),
+                Change::DeleteHistory(id) => s.history.retain(|t| t.id != id),
+                Change::Notification(x) => upsert(&mut s.notifications, x, |r| r.id.clone()),
+                Change::DeleteNotification(id) => s.notifications.retain(|t| t.id != id),
+                Change::Pr(x) => upsert(&mut s.prs, x, |r| r.pr.clone()),
+                Change::WorkItem(x) => upsert(&mut s.work_items, x, |r| r.wi.clone()),
+                Change::Kv(k, v) => {
+                    s.kv.insert(k, v);
+                }
+                Change::Transcript(id, ev) => transcripts.entry(id).or_default().push(ev),
+            }
+        }
+        Ok(())
+    }
+
+    async fn transcript(
+        &self,
+        session: &SessionId,
+        after: Option<u64>,
+    ) -> Result<Vec<AgentEventRecord>, PersistError> {
+        Ok(self
+            .lock()
+            .1
+            .get(session)
+            .map(|v| {
+                v.iter()
+                    .filter(|e| after.is_none_or(|a| e.seq > a))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
+    async fn search(&self, _q: &SearchQuery) -> Result<Option<Vec<SearchHit>>, PersistError> {
+        Ok(None)
+    }
+}

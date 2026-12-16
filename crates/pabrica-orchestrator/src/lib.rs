@@ -6,13 +6,17 @@ mod autostart;
 mod clock;
 mod engine;
 mod events;
+mod notifications;
 mod notifier;
+mod persist;
 mod scheduler;
+mod state;
 mod workspace;
 
 pub use autostart::*;
 pub use clock::*;
 pub use engine::*;
 pub use notifier::*;
+pub use persist::*;
 pub use scheduler::*;
 pub use workspace::*;

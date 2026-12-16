@@ -1,1 +1,606 @@
-//! Integration events to tasks, PR and work item linking, row closing. Owned by stream S8.
+//! Integration events to tasks, PR and work item linking, row closing, and session outcomes.
+
+use pabrica_agents::AgentEvent;
+use pabrica_core::*;
+
+use crate::persist::Change;
+use crate::state::{Effect, IntegrationPrefs, State, open_action};
+
+impl State {
+    fn me_on(&self, provider: &ProviderId) -> Identity {
+        self.identities
+            .iter()
+            .find(|i| &i.provider == provider)
+            .cloned()
+            .unwrap_or(Identity {
+                provider: provider.clone(),
+                login: String::new(),
+                display_name: None,
+            })
+    }
+
+    /// Places one integration event: tasks, snapshot changes, notifications, row closing.
+    pub fn on_integration(&mut self, ev: IntegrationEvent, now: Timestamp) {
+        match ev.target.clone() {
+            EntityRef::Pr(pr) => self.on_pr_event(pr, ev, now),
+            EntityRef::WorkItem(wi) => {
+                if let EventKind::WorkItemChanged { fields, .. } = &ev.kind {
+                    let title = self.title_of(&EntityRef::WorkItem(wi.clone()));
+                    self.notify(
+                        NotificationKind::WorkItemChanged,
+                        format!("{title} changed"),
+                        fields.join(", "),
+                        Some(EntityRef::WorkItem(wi.clone())),
+                        vec![open_action(EntityRef::WorkItem(wi.clone()))],
+                        format!("workitem:{}", ev.key),
+                        now,
+                    );
+                    self.out.effects.push(Effect::FetchWorkItem(wi));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_pr_event(&mut self, pr: PrRef, ev: IntegrationEvent, now: Timestamp) {
+        self.apply_to_snapshot(&pr, &ev.kind, now);
+        let rows: Vec<RowId> = self
+            .rows
+            .iter()
+            .filter(|r| r.is_open() && r.pr.as_ref() == Some(&pr))
+            .map(|r| r.id.clone())
+            .collect();
+        if rows.is_empty() {
+            match &ev.kind {
+                EventKind::PrOpened { .. } | EventKind::ReviewRequested => {
+                    self.unlinked.entry(pr.clone()).or_default().push(ev);
+                    self.out.effects.push(Effect::FetchPr(pr));
+                }
+                EventKind::Mention {
+                    author,
+                    excerpt,
+                    url,
+                } if !self.me_on(&pr.provider).is(author) => {
+                    self.notify(
+                        NotificationKind::Mention,
+                        format!("{author} mentioned you on #{}", pr.number),
+                        excerpt.clone(),
+                        Some(EntityRef::Pr(pr.clone())),
+                        vec![open_action(EntityRef::Pr(pr.clone()))],
+                        format!("mention:{url}"),
+                        now,
+                    );
+                }
+                _ => {}
+            }
+            return;
+        }
+        for row in &rows {
+            self.apply_to_row(row, &ev, now);
+        }
+        if matches!(
+            ev.kind,
+            EventKind::PrMerged | EventKind::PrClosed | EventKind::PrOpened { .. }
+        ) {
+            self.out.effects.push(Effect::FetchPr(pr));
+        }
+    }
+
+    fn apply_to_row(&mut self, row_id: &RowId, ev: &IntegrationEvent, now: Timestamp) {
+        let Ok(row) = self.row(row_id).cloned() else {
+            return;
+        };
+        let provider = match &ev.target {
+            EntityRef::Pr(p) => p.provider.clone(),
+            _ => return,
+        };
+        let me = self.me_on(&provider);
+        match &ev.kind {
+            EventKind::PrMerged => self.close_kind(row_id, TaskKind::Merge, Resolution::Done, now),
+            EventKind::CiPassed { .. } => {
+                for kind in [TaskKind::FixCi, TaskKind::FixTests] {
+                    self.supersede_waiting(row_id, kind, now);
+                }
+            }
+            _ => {}
+        }
+        let new = tasks_for_event(&row, &self.tasks, ev, &me);
+        self.add_tasks(new, now);
+        self.check_close(row_id, now);
+    }
+
+    fn close_kind(&mut self, row: &RowId, kind: TaskKind, res: Resolution, now: Timestamp) {
+        let ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|t| &t.row_id == row && t.kind == kind && t.is_open())
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.move_task(
+                &id,
+                TaskStatus::Closed,
+                TransitionCause::Close { resolution: res },
+                now,
+            );
+        }
+    }
+
+    /// A newer commit went green, so repair tasks nobody started are stale.
+    fn supersede_waiting(&mut self, row: &RowId, kind: TaskKind, now: Timestamp) {
+        let ids: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|t| &t.row_id == row && t.kind == kind && t.status == TaskStatus::Waiting)
+            .map(|t| t.id.clone())
+            .collect();
+        for id in ids {
+            let _ = self.move_task(
+                &id,
+                TaskStatus::Closed,
+                TransitionCause::Close {
+                    resolution: Resolution::Superseded,
+                },
+                now,
+            );
+        }
+    }
+
+    fn apply_to_snapshot(&mut self, pr: &PrRef, kind: &EventKind, now: Timestamp) {
+        let Some(s) = self.prs.iter_mut().find(|p| &p.pr == pr) else {
+            return;
+        };
+        match kind {
+            EventKind::PrMerged => s.state = PrState::Merged,
+            EventKind::PrClosed => s.state = PrState::Closed,
+            EventKind::PrDraft => s.draft = true,
+            EventKind::PrReady => s.draft = false,
+            _ => return,
+        }
+        s.updated_at = now;
+        let s = s.clone();
+        self.out.changes.push(Change::Pr(s));
+        self.board_changed(EntityRef::Pr(pr.clone()));
+    }
+
+    /// Fresh PR detail: cache it, link it to a row, maybe track it, maybe close rows.
+    pub fn on_pr_detail(&mut self, d: PrDetail, now: Timestamp) {
+        let pr = d.snapshot.pr.clone();
+        match self.prs.iter_mut().find(|p| p.pr == pr) {
+            Some(slot) => *slot = d.snapshot.clone(),
+            None => self.prs.push(d.snapshot.clone()),
+        }
+        self.out.changes.push(Change::Pr(d.snapshot.clone()));
+        self.board_changed(EntityRef::Pr(pr.clone()));
+
+        let waiting = self.unlinked.remove(&pr).unwrap_or_default();
+        if !waiting.is_empty() && !self.rows.iter().any(|r| r.pr.as_ref() == Some(&pr)) {
+            self.link_or_track(&d, &waiting, now);
+        }
+        self.link_work_item(&pr, &d.body_md);
+        let linked: Vec<RowId> = self
+            .rows
+            .iter()
+            .filter(|r| r.is_open() && r.pr.as_ref() == Some(&pr))
+            .map(|r| r.id.clone())
+            .collect();
+        for row in &linked {
+            for ev in &waiting {
+                self.apply_to_row(row, ev, now);
+            }
+            self.check_close(row, now);
+        }
+    }
+
+    fn link_or_track(&mut self, d: &PrDetail, waiting: &[IntegrationEvent], now: Timestamp) {
+        let pr = d.snapshot.pr.clone();
+        let on_branch = self.rows.iter().position(|r| {
+            r.is_open() && r.pr.is_none() && r.branch.as_deref() == Some(&d.snapshot.head_branch)
+        });
+        if let Some(i) = on_branch {
+            self.rows[i].pr = Some(pr);
+            self.save_row(i);
+            return;
+        }
+        let requested = waiting.iter().any(|e| e.kind == EventKind::ReviewRequested);
+        let track = self
+            .integrations
+            .auto_track
+            .get(&pr.provider)
+            .copied()
+            .unwrap_or(true);
+        if requested && track && !d.snapshot.is_done() {
+            let mut new = NewRow::new(RowKind::PrReview, format!("Review: {}", d.snapshot.title));
+            new.pr = Some(pr);
+            self.create_row(new, now);
+        }
+    }
+
+    /// `AB#1234` in a PR body links the row to that work item.
+    fn link_work_item(&mut self, pr: &PrRef, body: &str) {
+        let Some(id) = ab_id(body) else { return };
+        let Some((provider, _, project)) = self.integrations.ado.first().cloned() else {
+            return;
+        };
+        for i in 0..self.rows.len() {
+            if self.rows[i].pr.as_ref() == Some(pr) && self.rows[i].work_item.is_none() {
+                let wi = WorkItemRef {
+                    provider: provider.clone(),
+                    project: project.clone(),
+                    id,
+                };
+                self.rows[i].work_item = Some(wi.clone());
+                self.save_row(i);
+                self.out.effects.push(Effect::FetchWorkItem(wi));
+            }
+        }
+    }
+
+    pub fn on_work_item_detail(&mut self, d: WorkItemDetail) {
+        let s = d.snapshot;
+        match self.work_items.iter_mut().find(|w| w.wi == s.wi) {
+            Some(slot) => *slot = s.clone(),
+            None => self.work_items.push(s.clone()),
+        }
+        self.board_changed(EntityRef::WorkItem(s.wi.clone()));
+        self.out.changes.push(Change::WorkItem(s));
+    }
+
+    /// Records a poll's outcome for `integration.status`, and warns on sign-in or quota trouble.
+    pub fn on_polled(&mut self, h: IntegrationHealth, now: Timestamp) {
+        let key = format!("integration:{}:{:?}", h.id, h.state);
+        match h.state {
+            HealthState::Connected => {
+                for n in self.notifications.iter_mut().filter(|n| {
+                    n.kind == NotificationKind::IntegrationProblem
+                        && n.resolved_at.is_none()
+                        && n.dedupe_key.starts_with(&format!("integration:{}:", h.id))
+                }) {
+                    n.resolved_at = Some(now);
+                    self.out.changes.push(Change::Notification(n.clone()));
+                }
+            }
+            HealthState::AuthFailed | HealthState::RateLimited => {
+                let what = if h.state == HealthState::AuthFailed {
+                    "token rejected"
+                } else {
+                    "rate limited"
+                };
+                self.notify(
+                    NotificationKind::IntegrationProblem,
+                    format!("{}: {what}", h.id),
+                    h.message.clone().unwrap_or_default(),
+                    None,
+                    vec![NotificationAction {
+                        label: "Open settings".into(),
+                        command: Command::AppNavigate {
+                            route: Route::Settings(Some("integrations".into())),
+                        },
+                    }],
+                    key,
+                    now,
+                );
+            }
+            HealthState::Unreachable => {}
+        }
+        let changed = self.health.get(&h.id).map(|o| o.state) != Some(h.state);
+        self.health.insert(h.id.clone(), h);
+        if changed {
+            self.out
+                .events
+                .push(Event::changed(Topic::Integrations, vec![]));
+        }
+    }
+
+    // ---- session outcomes ----
+
+    pub fn on_agent_event(&mut self, id: &SessionId, ev: AgentEvent, now: Timestamp) {
+        let Some(session) = self.session(id).cloned() else {
+            return;
+        };
+        let task = session
+            .task_id
+            .as_ref()
+            .and_then(|t| self.task(t).ok().cloned());
+        // Events from a session the task has moved on from only go to the transcript.
+        let current = task
+            .as_ref()
+            .is_some_and(|t| t.session.as_ref() == Some(id));
+        match ev {
+            AgentEvent::Started { claude_session_id } => {
+                self.transcript(
+                    id,
+                    TranscriptEvent::Started {
+                        claude_session_id: claude_session_id.clone(),
+                    },
+                    now,
+                );
+                if let Some(s) = self.session_mut(id) {
+                    s.claude_session_id = Some(claude_session_id);
+                    if s.state == SessionState::Starting {
+                        s.state = SessionState::Running;
+                    }
+                    s.updated_at = now;
+                }
+                self.save_session(id);
+            }
+            AgentEvent::AssistantText(text) => {
+                self.touch(id, Some(crate::state::first_line(&text)), now);
+                self.transcript(id, TranscriptEvent::AssistantText { text }, now);
+            }
+            AgentEvent::ToolUse { name, summary } => {
+                self.touch(id, Some(format!("{name}: {summary}")), now);
+                self.transcript(id, TranscriptEvent::ToolUse { name, summary }, now);
+            }
+            AgentEvent::Usage {
+                context_tokens,
+                context_limit,
+                cost_usd,
+            } => {
+                if let Some(s) = self.session_mut(id) {
+                    s.context_tokens = context_tokens;
+                    s.context_limit = context_limit;
+                    s.cost_usd = cost_usd;
+                }
+                self.touch(id, None, now);
+                self.transcript(
+                    id,
+                    TranscriptEvent::Usage {
+                        context_tokens,
+                        context_limit,
+                        cost_usd,
+                    },
+                    now,
+                );
+            }
+            AgentEvent::PermissionRequest {
+                request_id,
+                tool,
+                input,
+            } => {
+                self.transcript(
+                    id,
+                    TranscriptEvent::PermissionRequest {
+                        request_id: request_id.clone(),
+                        tool: tool.clone(),
+                        input: input.clone(),
+                    },
+                    now,
+                );
+                self.pending_permissions
+                    .insert(id.clone(), request_id.clone());
+                self.set_session_state(id, SessionState::WaitingHuman, now);
+                if let Some(t) = task.filter(|t| current && t.status == TaskStatus::InProgress) {
+                    let detail = input_summary(&input);
+                    let reason = BlockReason::PermissionRequest {
+                        tool: tool.clone(),
+                        detail: detail.clone(),
+                    };
+                    if self
+                        .move_task(
+                            &t.id,
+                            TaskStatus::Blocked,
+                            TransitionCause::Block { reason },
+                            now,
+                        )
+                        .is_ok()
+                    {
+                        self.notify_permission(&t, id, &request_id, &tool, &detail, now);
+                    }
+                }
+            }
+            AgentEvent::Question {
+                request_id, text, ..
+            } => {
+                self.transcript(
+                    id,
+                    TranscriptEvent::AssistantText { text: text.clone() },
+                    now,
+                );
+                self.pending_questions.insert(id.clone(), request_id);
+                if let Some(t) = task.filter(|t| current && t.status == TaskStatus::InProgress) {
+                    let _ = self.ask(&t, text, now);
+                }
+            }
+            AgentEvent::TurnEnded {
+                is_error,
+                last_text,
+            } => {
+                self.transcript(
+                    id,
+                    TranscriptEvent::TurnEnded {
+                        is_error,
+                        last_text: last_text.clone(),
+                    },
+                    now,
+                );
+                match task.filter(|_| current) {
+                    Some(t) if t.status == TaskStatus::InProgress => {
+                        if is_error {
+                            self.session_failed(id, last_text, now);
+                        } else {
+                            // D9: a turn that ends without a report is a question for me.
+                            let _ = self.ask(&t, last_text, now);
+                        }
+                    }
+                    Some(t) if t.status == TaskStatus::Blocked => {
+                        self.set_session_state(id, SessionState::WaitingHuman, now);
+                    }
+                    _ => {
+                        if self.live.contains(id) {
+                            self.out.effects.push(Effect::Control(
+                                id.clone(),
+                                pabrica_agents::AgentControl::Stop,
+                            ));
+                        }
+                        self.end_session(id, now);
+                    }
+                }
+            }
+            AgentEvent::Exited { code } => {
+                self.transcript(id, TranscriptEvent::Exited { code }, now);
+                self.session_gone(id, code, now);
+            }
+        }
+    }
+
+    /// The process is gone, cleanly or not.
+    pub fn session_gone(&mut self, id: &SessionId, code: Option<i32>, now: Timestamp) {
+        if !self.live.contains(id) {
+            return;
+        }
+        let error = match code {
+            Some(c) => format!("claude exited with code {c}"),
+            None => "claude exited".into(),
+        };
+        self.session_failed(id, error, now);
+    }
+
+    fn ask(&mut self, t: &Task, text: String, now: Timestamp) -> Result<(), EngineError> {
+        let text = if text.trim().is_empty() {
+            "The agent stopped without reporting.".to_owned()
+        } else {
+            text
+        };
+        self.handle(
+            Command::TaskBlock {
+                id: t.id.clone(),
+                question: text,
+            },
+            now,
+        )
+        .map(|_| ())
+    }
+
+    fn touch(&mut self, id: &SessionId, action: Option<String>, now: Timestamp) {
+        if let Some(s) = self.session_mut(id) {
+            if action.is_some() {
+                s.last_action = action;
+            }
+            s.updated_at = now;
+        }
+        self.save_session(id);
+    }
+}
+
+fn input_summary(input: &serde_json::Value) -> String {
+    let s = input
+        .get("command")
+        .or_else(|| input.get("file_path"))
+        .or_else(|| input.get("url"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .unwrap_or_else(|| input.to_string());
+    crate::state::first_line(&s)
+}
+
+/// The first `AB#<digits>` in a text.
+pub fn ab_id(text: &str) -> Option<u64> {
+    text.match_indices("AB#").find_map(|(i, m)| {
+        let digits: String = text[i + m.len()..]
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        digits.parse().ok()
+    })
+}
+
+/// Turns a pasted GitHub, GitLab or ADO URL into a PR or work item reference.
+pub fn parse_url(url: &str, prefs: &IntegrationPrefs) -> Option<EntityRef> {
+    let rest = url
+        .trim()
+        .strip_prefix("https://")
+        .or_else(|| url.trim().strip_prefix("http://"))?;
+    let (host, path) = rest.split_once('/')?;
+    let parts: Vec<&str> = path
+        .split(['?', '#'])
+        .next()?
+        .split('/')
+        .filter(|p| !p.is_empty())
+        .collect();
+    if let Some(i) = parts.iter().position(|p| *p == "_workitems") {
+        let id = parts.last()?.parse().ok()?;
+        let project = parts.get(i.checked_sub(1)?)?.to_string();
+        let provider = prefs
+            .ado
+            .iter()
+            .find(|(_, base, _)| url.starts_with(base.trim_end_matches('/')))
+            .map_or_else(|| ProviderId::from(format!("ado:{host}")), |a| a.0.clone());
+        return Some(EntityRef::WorkItem(WorkItemRef {
+            provider,
+            project,
+            id,
+        }));
+    }
+    if let Some(i) = parts.iter().position(|p| *p == "merge_requests") {
+        let number = parts.get(i + 1)?.parse().ok()?;
+        let repo = parts[..i]
+            .iter()
+            .filter(|p| **p != "-")
+            .copied()
+            .collect::<Vec<_>>()
+            .join("/");
+        return Some(EntityRef::Pr(PrRef {
+            provider: format!("gitlab:{host}").into(),
+            repo,
+            number,
+        }));
+    }
+    if parts.len() >= 4 && parts[2] == "pull" {
+        return Some(EntityRef::Pr(PrRef {
+            provider: format!("github:{host}").into(),
+            repo: format!("{}/{}", parts[0], parts[1]),
+            number: parts[3].parse().ok()?,
+        }));
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_pasted_urls() {
+        let p = IntegrationPrefs {
+            ado: vec![(
+                "ado:work".into(),
+                "https://dev.azure.com/acme".into(),
+                "Proj".into(),
+            )],
+            ..Default::default()
+        };
+        assert_eq!(
+            parse_url("https://github.com/o/r/pull/482/files", &p),
+            Some(EntityRef::Pr(PrRef {
+                provider: "github:github.com".into(),
+                repo: "o/r".into(),
+                number: 482
+            }))
+        );
+        assert_eq!(
+            parse_url("https://gitlab.x.com/g/sub/proj/-/merge_requests/9", &p),
+            Some(EntityRef::Pr(PrRef {
+                provider: "gitlab:gitlab.x.com".into(),
+                repo: "g/sub/proj".into(),
+                number: 9
+            }))
+        );
+        assert_eq!(
+            parse_url("https://dev.azure.com/acme/Proj/_workitems/edit/1234", &p),
+            Some(EntityRef::WorkItem(WorkItemRef {
+                provider: "ado:work".into(),
+                project: "Proj".into(),
+                id: 1234
+            }))
+        );
+        assert_eq!(parse_url("not a url", &p), None);
+    }
+
+    #[test]
+    fn finds_ab_ids() {
+        assert_eq!(ab_id("Fixes AB#1234 and AB#9"), Some(1234));
+        assert_eq!(ab_id("AB# none"), None);
+        assert_eq!(ab_id("nothing"), None);
+    }
+}

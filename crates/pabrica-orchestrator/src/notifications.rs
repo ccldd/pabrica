@@ -1,0 +1,301 @@
+//! Raising, routing and resolving notifications, and firing todo reminders.
+
+use pabrica_core::*;
+
+use crate::persist::Change;
+use crate::state::{Effect, State, first_line, open_action};
+
+/// Toasts for one row within this window collapse into the first one.
+pub const GROUP_WINDOW_SECS: i64 = 30;
+
+impl State {
+    /// Raises a notification unless its cause already did. Returns its id when raised.
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify(
+        &mut self,
+        kind: NotificationKind,
+        title: String,
+        body: String,
+        target: Option<EntityRef>,
+        actions: Vec<NotificationAction>,
+        dedupe_key: String,
+        now: Timestamp,
+    ) -> Option<NotificationId> {
+        let dup = self.notifications.iter().any(|n| {
+            n.dedupe_key == dedupe_key
+                // A cleared integration problem may come back.
+                && !(kind == NotificationKind::IntegrationProblem && n.resolved_at.is_some())
+        });
+        if dup {
+            return None;
+        }
+        let n = Notification {
+            id: NotificationId::new(),
+            kind,
+            level: kind.default_level(),
+            title,
+            body,
+            target,
+            actions,
+            dedupe_key,
+            created_at: now,
+            read_at: None,
+            resolved_at: None,
+        };
+        Some(self.raise(n, now))
+    }
+
+    fn raise(&mut self, n: Notification, now: Timestamp) -> NotificationId {
+        let state = NotifyState {
+            dnd_until: self.dnd_until,
+            window_focused: false,
+            tz_offset_secs: chrono::Local::now().offset().local_minus_utc(),
+        };
+        let mut delivery = route(&n, &self.prefs, &state, now);
+        if delivery.os_toast
+            && let Some(row) = n.target.as_ref().and_then(|t| self.row_of(t))
+        {
+            let recent = self
+                .last_toast
+                .get(&row)
+                .is_some_and(|t| (now - *t).num_seconds() < GROUP_WINDOW_SECS);
+            if recent {
+                delivery.os_toast = false;
+            } else {
+                self.last_toast.insert(row, now);
+            }
+        }
+        if delivery.os_toast {
+            self.out.effects.push(Effect::Toast(n.clone()));
+        }
+        let id = n.id.clone();
+        self.out.changes.push(Change::Notification(n.clone()));
+        self.out.events.push(Event::Notified {
+            notification: Box::new(n.clone()),
+            delivery,
+        });
+        self.notifications.push(n);
+        id
+    }
+
+    pub(crate) fn row_of(&self, target: &EntityRef) -> Option<RowId> {
+        match target {
+            EntityRef::Row(id) => Some(id.clone()),
+            EntityRef::Task(id) => self.task(id).ok().map(|t| t.row_id.clone()),
+            EntityRef::Pr(pr) => self
+                .rows
+                .iter()
+                .find(|r| r.pr.as_ref() == Some(pr))
+                .map(|r| r.id.clone()),
+            _ => None,
+        }
+    }
+
+    /// Marks open notifications about `target` resolved: their cause has gone.
+    pub fn resolve_notifications(&mut self, target: &EntityRef, now: Timestamp) {
+        let mut any = false;
+        for n in self
+            .notifications
+            .iter_mut()
+            .filter(|n| n.target.as_ref() == Some(target) && n.resolved_at.is_none())
+        {
+            n.resolved_at = Some(now);
+            self.out.changes.push(Change::Notification(n.clone()));
+            any = true;
+        }
+        if any {
+            self.out.events.push(Event::NotificationsChanged);
+        }
+    }
+
+    /// A task just landed in Blocked on me: say so.
+    pub(crate) fn notify_needs_me(&mut self, i: usize, now: Timestamp) {
+        let t = self.tasks[i].clone();
+        let Ok(row) = self.row(&t.row_id).cloned() else {
+            return;
+        };
+        let target = EntityRef::Task(t.id.clone());
+        let open = open_action(target.clone());
+        match t.kind {
+            TaskKind::Merge => {
+                let label = row.pr.as_ref().map_or_else(
+                    || row.title.clone(),
+                    |p| format!("{} #{}", row.title, p.number),
+                );
+                let sha = row
+                    .pr
+                    .as_ref()
+                    .and_then(|p| self.pr_snapshot(p))
+                    .map(|s| s.head_sha.clone())
+                    .unwrap_or_default();
+                let key = match &row.pr {
+                    Some(p) => format!("merge-ready:{p}@{sha}"),
+                    None => format!("merge-ready:{}", t.id),
+                };
+                let mut actions = vec![open];
+                if let Some(pr) = row.pr.clone() {
+                    actions.push(NotificationAction {
+                        label: "Merge".into(),
+                        command: Command::PrMerge {
+                            pr,
+                            method: MergeMethod::Squash,
+                        },
+                    });
+                }
+                self.notify(
+                    NotificationKind::MergeReady,
+                    format!("Ready to merge: {label}"),
+                    String::new(),
+                    Some(target),
+                    actions,
+                    key,
+                    now,
+                );
+            }
+            TaskKind::HumanReview => {
+                self.notify(
+                    NotificationKind::HumanReviewReady,
+                    format!("Ready for your review: {}", row.title),
+                    String::new(),
+                    Some(target),
+                    vec![open],
+                    format!("human-review:{}", t.id),
+                    now,
+                );
+            }
+            TaskKind::Mention => {
+                let url = t.url.clone().unwrap_or_default();
+                let mut actions = vec![open];
+                if !url.is_empty() {
+                    actions.push(NotificationAction {
+                        label: "Open in browser".into(),
+                        command: Command::AppNavigate {
+                            route: Route::Entity(EntityRef::Url(url.clone())),
+                        },
+                    });
+                }
+                self.notify(
+                    NotificationKind::Mention,
+                    t.title.clone(),
+                    t.body_md.clone(),
+                    Some(target),
+                    actions,
+                    format!("mention:{url}"),
+                    now,
+                );
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn notify_permission(
+        &mut self,
+        task: &Task,
+        session: &SessionId,
+        request_id: &str,
+        tool: &str,
+        detail: &str,
+        now: Timestamp,
+    ) {
+        let who = task
+            .assignee
+            .as_ref()
+            .map_or_else(|| "An agent".into(), |a| self.agent_name(a));
+        let answer = |label: &str, allow: bool| NotificationAction {
+            label: label.into(),
+            command: Command::SessionPermission {
+                id: session.clone(),
+                request_id: request_id.into(),
+                allow,
+                note: None,
+            },
+        };
+        self.notify(
+            NotificationKind::AgentPermission,
+            format!("{who} wants to run {tool}: {}", first_line(detail)),
+            detail.into(),
+            Some(EntityRef::Task(task.id.clone())),
+            vec![
+                answer("Allow", true),
+                answer("Deny", false),
+                open_action(EntityRef::Task(task.id.clone())),
+            ],
+            format!("permission:{session}:{request_id}"),
+            now,
+        );
+    }
+
+    /// Fires due reminders and lets snoozed notifications toast again.
+    pub fn fire_reminders(&mut self, now: Timestamp) {
+        for id in due_reminders(&self.todos, &self.reminders, now) {
+            let Some(r) = self.reminders.iter_mut().find(|r| r.id == id) else {
+                continue;
+            };
+            let Some(todo) = self.todos.iter().find(|t| t.id == r.todo_id).cloned() else {
+                continue;
+            };
+            let due = reminder_due_at(&todo, r).unwrap_or(now);
+            r.fired_at = Some(now);
+            let r = r.clone();
+            self.out.changes.push(Change::Reminder(r.clone()));
+            let target = EntityRef::Todo(todo.id.clone());
+            let title = match todo.due_at {
+                Some(d) => format!(
+                    "Reminder: {} (due {})",
+                    todo.title,
+                    d.with_timezone(&chrono::Local).format("%H:%M")
+                ),
+                None => format!("Reminder: {}", todo.title),
+            };
+            self.notify(
+                NotificationKind::Reminder,
+                title,
+                String::new(),
+                Some(target.clone()),
+                vec![
+                    open_action(target),
+                    NotificationAction {
+                        label: "Done".into(),
+                        command: Command::TodoDone {
+                            id: todo.id.clone(),
+                            done: true,
+                        },
+                    },
+                    NotificationAction {
+                        label: "Snooze".into(),
+                        command: Command::ReminderSnooze {
+                            id: r.id.clone(),
+                            until: now + chrono::Duration::hours(1),
+                        },
+                    },
+                ],
+                format!("reminder:{}@{}", r.id, due.timestamp()),
+                now,
+            );
+        }
+        let woke: Vec<NotificationId> = self
+            .snoozed
+            .iter()
+            .filter(|(_, until)| **until <= now)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in woke {
+            self.snoozed.remove(&id);
+            if let Some(n) = self
+                .notifications
+                .iter_mut()
+                .find(|n| n.id == id && n.resolved_at.is_none())
+            {
+                n.read_at = None;
+                self.out.changes.push(Change::Notification(n.clone()));
+                self.out.events.push(Event::Notified {
+                    notification: Box::new(n.clone()),
+                    delivery: Delivery {
+                        in_app: true,
+                        os_toast: false,
+                    },
+                });
+            }
+        }
+    }
+}

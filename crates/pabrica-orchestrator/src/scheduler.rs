@@ -1,6 +1,8 @@
 //! The pure scheduling pass. Owned by stream S8.
 
-use pabrica_core::{Agent, AgentId, Row, Session, SessionId, Task, TaskId};
+use std::collections::{HashMap, HashSet};
+
+use pabrica_core::*;
 
 pub struct SchedInput<'a> {
     pub rows: &'a [Row],
@@ -11,10 +13,23 @@ pub struct SchedInput<'a> {
     pub paused: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Limits {
     pub max_parallel_agents: usize,
+    /// 0 means no cap.
     pub max_active_rows: usize,
+    /// Repair tasks resume the row's develop session below this context ratio.
+    pub resume_below: f32,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            max_parallel_agents: 3,
+            max_active_rows: 2,
+            resume_below: 0.60,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,4 +44,501 @@ pub struct Assignment {
 pub enum SessionPlan {
     Fresh,
     Resume(SessionId),
+}
+
+/// A session that holds an agent slot.
+pub fn is_running(s: &Session) -> bool {
+    matches!(s.state, SessionState::Starting | SessionState::Running)
+}
+
+/// A row is in flight when a task is running or blocked on an agent's question.
+pub fn in_flight_rows(tasks: &[Task]) -> HashSet<RowId> {
+    tasks
+        .iter()
+        .filter(|t| {
+            t.status == TaskStatus::InProgress
+                || (t.status == TaskStatus::Blocked && !t.is_assigned_to_me())
+        })
+        .map(|t| t.row_id.clone())
+        .collect()
+}
+
+fn is_ready(t: &Task, rows: &HashMap<&RowId, &Row>, input: &SchedInput) -> bool {
+    let Some(row) = rows.get(&t.row_id) else {
+        return false;
+    };
+    t.status == TaskStatus::Waiting
+        && !t.is_assigned_to_me()
+        && deps_closed(t, input.tasks)
+        && row.is_open()
+        && !row.hold
+        && row
+            .depends_on
+            .iter()
+            .all(|d| rows.get(d).is_none_or(|r| !r.is_open()))
+}
+
+/// Decides which waiting tasks start now, on which agent, model and session.
+pub fn plan(input: &SchedInput) -> Vec<Assignment> {
+    if input.paused {
+        return Vec::new();
+    }
+    let rows: HashMap<&RowId, &Row> = input.rows.iter().map(|r| (&r.id, r)).collect();
+    let started: HashSet<&RowId> = input
+        .tasks
+        .iter()
+        .filter(|t| t.status != TaskStatus::Waiting)
+        .map(|t| &t.row_id)
+        .collect();
+
+    let mut ready: Vec<&Task> = input
+        .tasks
+        .iter()
+        .filter(|t| is_ready(t, &rows, input))
+        .collect();
+    ready.sort_by_key(|t| {
+        (
+            !started.contains(&t.row_id),
+            rows.get(&t.row_id).map_or(i64::MAX, |r| r.rank),
+            !t.kind.is_repair(),
+            t.created_at,
+            t.order,
+        )
+    });
+
+    let mut in_flight = in_flight_rows(input.tasks);
+    let mut writing: HashSet<RowId> = input
+        .tasks
+        .iter()
+        .filter(|t| t.status == TaskStatus::InProgress && writes_worktree(t.kind))
+        .map(|t| t.row_id.clone())
+        .collect();
+    let mut busy: HashSet<AgentId> = input
+        .sessions
+        .iter()
+        .filter(|s| is_running(s))
+        .map(|s| s.agent_id.clone())
+        .collect();
+    let mut running = input.sessions.iter().filter(|s| is_running(s)).count();
+    let mut out = Vec::new();
+
+    for t in ready {
+        if running >= input.limits.max_parallel_agents {
+            break;
+        }
+        let cap = input.limits.max_active_rows;
+        if cap > 0
+            && !started.contains(&t.row_id)
+            && !in_flight.contains(&t.row_id)
+            && in_flight.len() >= cap
+        {
+            continue;
+        }
+        if writes_worktree(t.kind) && writing.contains(&t.row_id) {
+            continue;
+        }
+        let Some(agent) = pick_agent(t, input.agents, &busy) else {
+            continue;
+        };
+        busy.insert(agent.id.clone());
+        in_flight.insert(t.row_id.clone());
+        if writes_worktree(t.kind) {
+            writing.insert(t.row_id.clone());
+        }
+        running += 1;
+        out.push(Assignment {
+            task: t.id.clone(),
+            agent: agent.id.clone(),
+            model: model_for(agent, t.kind),
+            session: session_plan(t, input),
+        });
+    }
+    out
+}
+
+fn pick_agent<'a>(t: &Task, agents: &'a [Agent], busy: &HashSet<AgentId>) -> Option<&'a Agent> {
+    let idle = |a: &&Agent| a.enabled && !a.is_human() && !busy.contains(&a.id);
+    if let Some(id) = &t.assignee {
+        return agents.iter().filter(idle).find(|a| &a.id == id);
+    }
+    let need = role_for(t.kind);
+    agents
+        .iter()
+        .filter(idle)
+        .find(|a| a.role == need)
+        .or_else(|| {
+            agents
+                .iter()
+                .filter(idle)
+                .find(|a| role_fits(a.role, t.kind))
+        })
+}
+
+pub fn model_for(agent: &Agent, kind: TaskKind) -> String {
+    match &agent.model {
+        ModelPolicy::Fixed(m) => m.clone(),
+        ModelPolicy::Dynamic => default_model(kind).to_owned(),
+    }
+}
+
+fn resumable(s: &Session) -> bool {
+    s.claude_session_id.is_some() && s.state != SessionState::Ended
+}
+
+fn session_plan(t: &Task, input: &SchedInput) -> SessionPlan {
+    // Our own interrupted or answered session carries on.
+    if let Some(s) = t
+        .session
+        .as_ref()
+        .and_then(|id| input.sessions.iter().find(|s| &s.id == id))
+        .filter(|s| resumable(s))
+    {
+        return SessionPlan::Resume(s.id.clone());
+    }
+    if !t.kind.is_repair() {
+        return SessionPlan::Fresh;
+    }
+    let develop_tasks: HashSet<&TaskId> = input
+        .tasks
+        .iter()
+        .filter(|x| x.row_id == t.row_id && matches!(x.kind, TaskKind::Develop | TaskKind::Fix))
+        .map(|x| &x.id)
+        .collect();
+    input
+        .sessions
+        .iter()
+        .filter(|s| {
+            s.task_id
+                .as_ref()
+                .is_some_and(|id| develop_tasks.contains(id))
+        })
+        .filter(|s| s.claude_session_id.is_some() && !is_running(s))
+        .filter(|s| s.context_ratio() < input.limits.resume_below)
+        .max_by_key(|s| s.updated_at)
+        .map_or(SessionPlan::Fresh, |s| SessionPlan::Resume(s.id.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::{Duration, TimeZone, Utc};
+
+    fn t0() -> Timestamp {
+        Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap()
+    }
+
+    struct World {
+        rows: Vec<Row>,
+        tasks: Vec<Task>,
+        agents: Vec<Agent>,
+        sessions: Vec<Session>,
+        limits: Limits,
+        paused: bool,
+    }
+
+    fn agent(id: &str, role: AgentRole, model: &str) -> Agent {
+        Agent {
+            id: id.into(),
+            name: id.into(),
+            role,
+            model: ModelPolicy::from(model.to_owned()),
+            enabled: true,
+        }
+    }
+
+    impl World {
+        fn new() -> Self {
+            Self {
+                rows: vec![],
+                tasks: vec![],
+                agents: vec![
+                    agent("architect", AgentRole::Architect, "fable"),
+                    agent("developer", AgentRole::Developer, "opus"),
+                    agent("reviewer", AgentRole::Reviewer, "fable"),
+                    agent("tester", AgentRole::Tester, "opus"),
+                    agent("me", AgentRole::Human, "dynamic"),
+                ],
+                sessions: vec![],
+                limits: Limits::default(),
+                paused: false,
+            }
+        }
+
+        /// A row whose tasks are all ready, unchained, in the given order.
+        fn row(&mut self, id: &str, rank: i64, kinds: &[TaskKind]) {
+            self.rows.push(Row {
+                id: id.into(),
+                kind: RowKind::Feature,
+                title: id.into(),
+                body_md: String::new(),
+                state: RowState::Open,
+                rank,
+                hold: false,
+                parent: None,
+                depends_on: vec![],
+                repo: None,
+                branch: None,
+                pr: None,
+                work_item: None,
+                created_at: t0(),
+                closed_at: None,
+            });
+            for (i, k) in kinds.iter().enumerate() {
+                self.task(id, &format!("{id}_{i}"), *k, TaskStatus::Waiting);
+            }
+        }
+
+        fn task(&mut self, row: &str, id: &str, kind: TaskKind, status: TaskStatus) {
+            let n = self.tasks.len() as i64;
+            self.tasks.push(Task {
+                id: id.into(),
+                row_id: row.into(),
+                kind,
+                title: id.into(),
+                body_md: String::new(),
+                status,
+                block: None,
+                resolution: None,
+                assignee: (role_for(kind) == AgentRole::Human).then(AgentId::me),
+                depends_on: vec![],
+                origin: TaskOrigin::Pipeline,
+                session: None,
+                order: n,
+                url: None,
+                created_at: t0() + Duration::seconds(n),
+            });
+        }
+
+        fn session(&mut self, id: &str, task: &str, agent: &str, state: SessionState) {
+            self.sessions.push(Session {
+                id: id.into(),
+                claude_session_id: Some(format!("claude-{id}")),
+                task_id: Some(task.into()),
+                agent_id: agent.into(),
+                cwd: ".".into(),
+                model: "opus".into(),
+                state,
+                context_tokens: 10,
+                context_limit: 100,
+                cost_usd: 0.0,
+                last_action: None,
+                updated_at: t0(),
+            });
+        }
+
+        fn run(&self) -> Vec<Assignment> {
+            plan(&SchedInput {
+                rows: &self.rows,
+                tasks: &self.tasks,
+                agents: &self.agents,
+                sessions: &self.sessions,
+                limits: self.limits,
+                paused: self.paused,
+            })
+        }
+
+        fn started(&self) -> Vec<String> {
+            self.run().into_iter().map(|a| a.task.0).collect()
+        }
+
+        fn status(&mut self, id: &str, s: TaskStatus) {
+            self.tasks.iter_mut().find(|t| t.id.0 == id).unwrap().status = s;
+        }
+    }
+
+    use TaskKind::*;
+
+    #[test]
+    fn top_row_wins() {
+        let mut w = World::new();
+        w.limits.max_parallel_agents = 1;
+        w.row("b", 2, &[Research]);
+        w.row("a", 1, &[Research]);
+        assert_eq!(w.started(), ["a_0"]);
+    }
+
+    #[test]
+    fn started_rows_beat_higher_ranked_new_rows() {
+        let mut w = World::new();
+        w.limits.max_parallel_agents = 1;
+        w.row("top", 1, &[Plan]);
+        w.row("low", 5, &[Research, Plan]);
+        w.status("low_0", TaskStatus::Closed);
+        assert_eq!(w.started(), ["low_1"]);
+    }
+
+    #[test]
+    fn repair_tasks_go_first_within_a_row() {
+        let mut w = World::new();
+        w.limits.max_parallel_agents = 1;
+        w.row("a", 1, &[Develop, FixCi]);
+        assert_eq!(w.started(), ["a_1"]);
+    }
+
+    #[test]
+    fn focus_rule_caps_rows_in_flight() {
+        let mut w = World::new();
+        w.limits.max_active_rows = 2;
+        w.limits.max_parallel_agents = 10;
+        w.row("a", 1, &[Research]);
+        w.row("b", 2, &[Research]);
+        w.row("c", 3, &[Review]);
+        // The architect is busy with a, so c's reviewer makes the second row in flight.
+        assert_eq!(w.started(), ["a_0", "c_0"]);
+        // With a second architect, a and b fill the cap and c waits.
+        w.agents
+            .push(agent("architect2", AgentRole::Architect, "fable"));
+        assert_eq!(w.started(), ["a_0", "b_0"]);
+    }
+
+    #[test]
+    fn focus_rule_counts_rows_already_running() {
+        let mut w = World::new();
+        w.limits.max_active_rows = 1;
+        w.row("a", 1, &[Research, Review]);
+        w.row("b", 2, &[Review]);
+        w.status("a_0", TaskStatus::InProgress);
+        w.session("s1", "a_0", "architect", SessionState::Running);
+        // b is a new row and a is in flight, so only a's own work may start.
+        assert_eq!(w.started(), ["a_1"]);
+        w.limits.max_active_rows = 0;
+        assert_eq!(w.started(), ["a_1"]);
+        w.agents
+            .push(agent("reviewer2", AgentRole::Reviewer, "fable"));
+        assert_eq!(w.started(), ["a_1", "b_0"]);
+    }
+
+    #[test]
+    fn a_question_keeps_the_row_in_flight_but_frees_the_slot() {
+        let mut w = World::new();
+        w.limits.max_active_rows = 1;
+        w.limits.max_parallel_agents = 1;
+        w.row("a", 1, &[Research]);
+        w.row("b", 2, &[Review]);
+        w.status("a_0", TaskStatus::Blocked);
+        w.session("s1", "a_0", "architect", SessionState::WaitingHuman);
+        // The slot is free, but b would be a second row in flight.
+        assert!(w.started().is_empty());
+        w.limits.max_active_rows = 2;
+        assert_eq!(w.started(), ["b_0"]);
+    }
+
+    #[test]
+    fn wip_limit_counts_running_sessions() {
+        let mut w = World::new();
+        w.limits.max_parallel_agents = 2;
+        w.limits.max_active_rows = 0;
+        w.row("a", 1, &[Research]);
+        w.row("b", 2, &[Review]);
+        w.row("c", 3, &[Test]);
+        w.row("d", 4, &[Develop]);
+        w.task("a", "a_run", Develop, TaskStatus::InProgress);
+        w.session("s1", "a_run", "developer", SessionState::Running);
+        assert_eq!(w.started(), ["a_0"]);
+        w.limits.max_parallel_agents = 1;
+        assert!(w.started().is_empty());
+    }
+
+    #[test]
+    fn role_matching_and_dynamic_agents() {
+        let mut w = World::new();
+        w.limits.max_active_rows = 0;
+        w.row("a", 1, &[Research, Review]);
+        let got = w.run();
+        assert_eq!(got[0].agent.0, "architect");
+        assert_eq!(got[1].agent.0, "reviewer");
+        assert_eq!(got[0].model, "fable");
+
+        // No developer: a dynamic agent takes the work with the table's model.
+        let mut w = World::new();
+        w.agents.retain(|a| a.role != AgentRole::Developer);
+        w.row("a", 1, &[Develop]);
+        assert!(w.started().is_empty());
+        w.agents.push(agent("any", AgentRole::Dynamic, "dynamic"));
+        let got = w.run();
+        assert_eq!(got[0].agent.0, "any");
+        assert_eq!(got[0].model, "opus");
+    }
+
+    #[test]
+    fn disabled_and_busy_agents_are_skipped() {
+        let mut w = World::new();
+        w.row("a", 1, &[Research]);
+        w.agents[0].enabled = false;
+        assert!(w.started().is_empty());
+        w.agents[0].enabled = true;
+        w.task("a", "x", Plan, TaskStatus::InProgress);
+        w.session("s1", "x", "architect", SessionState::Running);
+        assert!(w.started().is_empty());
+    }
+
+    #[test]
+    fn explicit_assignee_waits_for_that_agent() {
+        let mut w = World::new();
+        w.row("a", 1, &[Manual]);
+        w.tasks[0].assignee = Some("tester".into());
+        assert_eq!(w.run()[0].agent.0, "tester");
+        w.task("a", "busy", Test, TaskStatus::InProgress);
+        w.session("s1", "busy", "tester", SessionState::Running);
+        assert!(w.started().is_empty());
+    }
+
+    #[test]
+    fn row_write_lock_allows_readers_alongside() {
+        let mut w = World::new();
+        w.row("a", 1, &[FixCi, ResolveConflict, Review]);
+        w.agents
+            .push(agent("developer2", AgentRole::Developer, "opus"));
+        // Two writers ready: only one starts; the reviewer runs alongside.
+        assert_eq!(w.started(), ["a_0", "a_2"]);
+    }
+
+    #[test]
+    fn human_tasks_hold_and_pause_are_never_planned() {
+        let mut w = World::new();
+        w.row("a", 1, &[HumanReview, Merge, Mention]);
+        assert!(w.started().is_empty());
+        let mut w = World::new();
+        w.row("a", 1, &[Research]);
+        w.rows[0].hold = true;
+        assert!(w.started().is_empty());
+        w.rows[0].hold = false;
+        w.paused = true;
+        assert!(w.started().is_empty());
+    }
+
+    #[test]
+    fn dependencies_gate_tasks_and_rows() {
+        let mut w = World::new();
+        w.row("a", 1, &[Research, Plan]);
+        w.tasks[1].depends_on = vec!["a_0".into()];
+        w.status("a_0", TaskStatus::InProgress);
+        assert!(w.started().is_empty());
+
+        let mut w = World::new();
+        w.row("a", 1, &[Research]);
+        w.row("b", 2, &[Review]);
+        w.rows[1].depends_on = vec!["a".into()];
+        assert_eq!(w.started(), ["a_0"]);
+        w.rows[0].state = RowState::Closed;
+        assert_eq!(w.started(), ["b_0"]);
+    }
+
+    #[test]
+    fn interrupted_sessions_resume_and_repairs_reuse_the_develop_session() {
+        let mut w = World::new();
+        w.row("a", 1, &[Research]);
+        w.session("s1", "a_0", "architect", SessionState::Interrupted);
+        w.tasks[0].session = Some("s1".into());
+        assert_eq!(w.run()[0].session, SessionPlan::Resume("s1".into()));
+
+        let mut w = World::new();
+        w.row("a", 1, &[FixCi]);
+        w.task("a", "dev", Develop, TaskStatus::Closed);
+        w.session("sd", "dev", "developer", SessionState::Ended);
+        assert_eq!(w.run()[0].session, SessionPlan::Resume("sd".into()));
+        // A full context starts fresh instead.
+        w.sessions[0].context_tokens = 90;
+        assert_eq!(w.run()[0].session, SessionPlan::Fresh);
+    }
 }

@@ -1,0 +1,1644 @@
+//! The engine's in-memory state and the synchronous half of command handling.
+//!
+//! Every mutation records what to persist, publish and do in an [`Outbox`]; the engine loop
+//! flushes it after each message. Nothing here does IO, so it is easy to test.
+
+use std::collections::{HashMap, HashSet};
+
+use pabrica_agents::AgentControl;
+use pabrica_config::Config;
+use pabrica_core::*;
+use pabrica_integrations::ProviderAction;
+
+use crate::persist::{Change, Loaded};
+use crate::scheduler::{Assignment, Limits, SchedInput, SessionPlan, in_flight_rows, is_running};
+
+pub(crate) const RESUME_PROMPT: &str = "Continue where you stopped.";
+
+/// Side effects the engine runs after a message.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Effect {
+    Control(SessionId, AgentControl),
+    RemoveWorkspace(Row),
+    Toast(Notification),
+    Provider(ProviderAction),
+    FetchPr(PrRef),
+    FetchWorkItem(WorkItemRef),
+}
+
+#[derive(Default)]
+pub struct Outbox {
+    pub changes: Vec<Change>,
+    pub events: Vec<Event>,
+    pub effects: Vec<Effect>,
+}
+
+/// What a session needs to start: the engine prepares the workspace, then calls the driver.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Launch {
+    pub session: Session,
+    pub row: Row,
+    pub task: Task,
+    pub resume: Option<String>,
+    pub prompt: String,
+}
+
+/// Integration settings the event wiring needs.
+#[derive(Clone, Debug, Default)]
+pub struct IntegrationPrefs {
+    /// Providers that track review requests as PR review rows.
+    pub auto_track: HashMap<ProviderId, bool>,
+    /// ADO accounts: id, base URL, project.
+    pub ado: Vec<(ProviderId, String, String)>,
+}
+
+pub struct State {
+    pub rows: Vec<Row>,
+    pub tasks: Vec<Task>,
+    pub agents: Vec<Agent>,
+    pub sessions: Vec<Session>,
+    pub artifacts: Vec<Artifact>,
+    pub decisions: Vec<Decision>,
+    pub todos: Vec<Todo>,
+    pub reminders: Vec<Reminder>,
+    pub history: Vec<HistoryEntry>,
+    pub pinned: Vec<EntityRef>,
+    pub notifications: Vec<Notification>,
+    pub prs: Vec<PrSnapshot>,
+    pub work_items: Vec<WorkItemSnapshot>,
+    pub templates: PipelineTemplates,
+    pub limits: Limits,
+    pub paused: bool,
+    pub dnd_until: Option<Timestamp>,
+    pub prefs: NotifyPrefs,
+    pub integrations: IntegrationPrefs,
+    pub identities: Vec<Identity>,
+    pub health: HashMap<ProviderId, IntegrationHealth>,
+    pub screen: Option<ScreenContext>,
+    /// Sessions with a live process the engine can talk to.
+    pub live: HashSet<SessionId>,
+    /// Text to send when a requeued task's session resumes.
+    pub pending_prompt: HashMap<TaskId, String>,
+    /// The open permission request per session.
+    pub pending_permissions: HashMap<SessionId, String>,
+    /// The open ask-the-user request per session.
+    pub pending_questions: HashMap<SessionId, String>,
+    pub retries: HashMap<TaskId, u32>,
+    /// Integration events waiting for a PR's detail before they can be placed.
+    pub unlinked: HashMap<PrRef, Vec<IntegrationEvent>>,
+    pub snoozed: HashMap<NotificationId, Timestamp>,
+    /// Model per task kind for dynamic agents.
+    pub models: std::collections::BTreeMap<TaskKind, String>,
+    pub last_toast: HashMap<RowId, Timestamp>,
+    next_seq: u64,
+    pub out: Outbox,
+}
+
+pub(crate) mod kv {
+    pub const PAUSED: &str = "orchestrator.paused";
+    pub const PINNED: &str = "history.pinned";
+    pub const DND: &str = "notify.dnd_until";
+}
+
+impl State {
+    pub fn new(loaded: Loaded, config: &Config, now: Timestamp) -> Self {
+        let pinned = loaded
+            .kv
+            .get(kv::PINNED)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .unwrap_or_default();
+        let paused = loaded
+            .kv
+            .get(kv::PAUSED)
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(!config.orchestrator.auto_start);
+        let dnd_until = loaded
+            .kv
+            .get(kv::DND)
+            .and_then(|v| serde_json::from_value(v.clone()).ok())
+            .flatten();
+        let mut s = Self {
+            rows: loaded.rows,
+            tasks: loaded.tasks,
+            agents: Vec::new(),
+            sessions: loaded.sessions,
+            artifacts: loaded.artifacts,
+            decisions: loaded.decisions,
+            todos: loaded.todos,
+            reminders: loaded.reminders,
+            history: loaded.history,
+            pinned,
+            notifications: loaded.notifications,
+            prs: loaded.prs,
+            work_items: loaded.work_items,
+            templates: PipelineTemplates::default(),
+            limits: Limits::default(),
+            paused,
+            dnd_until,
+            prefs: NotifyPrefs::default(),
+            integrations: IntegrationPrefs::default(),
+            identities: Vec::new(),
+            health: HashMap::new(),
+            screen: None,
+            live: HashSet::new(),
+            pending_prompt: HashMap::new(),
+            pending_permissions: HashMap::new(),
+            pending_questions: HashMap::new(),
+            retries: HashMap::new(),
+            unlinked: HashMap::new(),
+            snoozed: HashMap::new(),
+            models: Default::default(),
+            last_toast: HashMap::new(),
+            // Transcript sequence numbers stay increasing across restarts.
+            next_seq: now.timestamp_micros().max(0) as u64,
+            out: Outbox::default(),
+        };
+        s.apply_config(config);
+        s.trim_history(now, i64::from(config.data.history_retention_days));
+        s
+    }
+
+    pub fn apply_config(&mut self, c: &Config) {
+        self.agents = roster(c);
+        self.limits = Limits {
+            max_parallel_agents: c.orchestrator.max_parallel_agents as usize,
+            max_active_rows: c.orchestrator.max_active_rows as usize,
+            resume_below: c.agents.context.compact_at as f32,
+        };
+        self.templates = c.pipeline_templates();
+        self.prefs = c.notifications.clone();
+        self.models = c.agents.models.clone();
+        self.integrations = IntegrationPrefs {
+            auto_track: c
+                .integrations
+                .github
+                .iter()
+                .map(|a| {
+                    (
+                        ProviderId::from(a.id.as_str()),
+                        a.auto_track_review_requests,
+                    )
+                })
+                .collect(),
+            ado: c
+                .integrations
+                .ado
+                .iter()
+                .map(|a| {
+                    (
+                        ProviderId::from(a.id.as_str()),
+                        a.base_url.clone(),
+                        a.project.clone(),
+                    )
+                })
+                .collect(),
+        };
+    }
+
+    fn trim_history(&mut self, now: Timestamp, days: i64) {
+        let cutoff = now - chrono::Duration::days(days);
+        let (keep, drop): (Vec<_>, Vec<_>) = std::mem::take(&mut self.history)
+            .into_iter()
+            .partition(|h| h.visited_at >= cutoff || self.pinned.contains(&h.target));
+        self.history = keep;
+        self.out
+            .changes
+            .extend(drop.into_iter().map(|h| Change::DeleteHistory(h.id)));
+    }
+
+    /// Sessions cut off by a restart: resume the ones Claude can pick up, requeue the rest.
+    pub fn recover(&mut self, now: Timestamp) -> Vec<Launch> {
+        let mut launches = Vec::new();
+        for i in 0..self.sessions.len() {
+            if !is_running(&self.sessions[i]) {
+                continue;
+            }
+            self.sessions[i].state = SessionState::Interrupted;
+            self.sessions[i].updated_at = now;
+            let s = self.sessions[i].clone();
+            self.save_session(&s.id);
+            let Some(ti) = s.task_id.as_ref().and_then(|t| self.task_index(t).ok()) else {
+                continue;
+            };
+            if self.tasks[ti].status != TaskStatus::InProgress {
+                continue;
+            }
+            match (
+                &s.claude_session_id,
+                self.row(&self.tasks[ti].row_id).cloned(),
+            ) {
+                (Some(claude), Ok(row)) => {
+                    self.sessions[i].state = SessionState::Starting;
+                    launches.push(Launch {
+                        session: self.sessions[i].clone(),
+                        row,
+                        task: self.tasks[ti].clone(),
+                        resume: Some(claude.clone()),
+                        prompt: RESUME_PROMPT.into(),
+                    });
+                }
+                _ => {
+                    let id = self.tasks[ti].id.clone();
+                    self.end_session(&s.id, now);
+                    let _ = self.move_task(&id, TaskStatus::Waiting, TransitionCause::Requeue, now);
+                }
+            }
+        }
+        launches
+    }
+
+    // ---- lookups ----
+
+    pub fn row(&self, id: &RowId) -> Result<&Row, EngineError> {
+        self.rows
+            .iter()
+            .find(|r| &r.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("row {id}")))
+    }
+
+    pub(crate) fn row_index(&self, id: &RowId) -> Result<usize, EngineError> {
+        self.rows
+            .iter()
+            .position(|r| &r.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("row {id}")))
+    }
+
+    pub fn task(&self, id: &TaskId) -> Result<&Task, EngineError> {
+        Ok(&self.tasks[self.task_index(id)?])
+    }
+
+    pub(crate) fn task_index(&self, id: &TaskId) -> Result<usize, EngineError> {
+        self.tasks
+            .iter()
+            .position(|t| &t.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("task {id}")))
+    }
+
+    fn todo_index(&self, id: &TodoId) -> Result<usize, EngineError> {
+        self.todos
+            .iter()
+            .position(|t| &t.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("todo {id}")))
+    }
+
+    pub fn session(&self, id: &SessionId) -> Option<&Session> {
+        self.sessions.iter().find(|s| &s.id == id)
+    }
+
+    pub(crate) fn session_mut(&mut self, id: &SessionId) -> Option<&mut Session> {
+        self.sessions.iter_mut().find(|s| &s.id == id)
+    }
+
+    fn source(&self) -> BoardSource<'_> {
+        BoardSource {
+            rows: &self.rows,
+            tasks: &self.tasks,
+            agents: &self.agents,
+            sessions: &self.sessions,
+            prs: &self.prs,
+            work_items: &self.work_items,
+        }
+    }
+
+    pub fn pr_snapshot(&self, pr: &PrRef) -> Option<&PrSnapshot> {
+        self.prs.iter().find(|p| &p.pr == pr)
+    }
+
+    pub fn orchestrator(&self) -> OrchestratorState {
+        OrchestratorState {
+            paused: self.paused,
+            running_sessions: self.sessions.iter().filter(|s| is_running(s)).count() as u32,
+            max_parallel_agents: self.limits.max_parallel_agents as u32,
+            active_rows: in_flight_rows(&self.tasks).len() as u32,
+            max_active_rows: self.limits.max_active_rows as u32,
+        }
+    }
+
+    // ---- outbox helpers ----
+
+    pub(crate) fn board_changed(&mut self, r: EntityRef) {
+        self.out.events.push(Event::changed(Topic::Board, vec![r]));
+    }
+
+    pub(crate) fn save_row(&mut self, i: usize) {
+        self.out.changes.push(Change::Row(self.rows[i].clone()));
+        self.board_changed(EntityRef::Row(self.rows[i].id.clone()));
+    }
+
+    fn save_task(&mut self, i: usize) {
+        self.out.changes.push(Change::Task(self.tasks[i].clone()));
+        self.board_changed(EntityRef::Task(self.tasks[i].id.clone()));
+    }
+
+    pub(crate) fn save_session(&mut self, id: &SessionId) {
+        if let Some(s) = self.session(id).cloned() {
+            self.out.events.push(Event::SessionProgress {
+                session: SessionSummary::from(&s),
+                task: s.task_id.clone(),
+            });
+            self.out.changes.push(Change::Session(s));
+        }
+    }
+
+    fn save_todo(&mut self, i: usize) {
+        self.out.changes.push(Change::Todo(self.todos[i].clone()));
+        self.out.events.push(Event::changed(
+            Topic::Todo,
+            vec![EntityRef::Todo(self.todos[i].id.clone())],
+        ));
+    }
+
+    pub(crate) fn kv(&mut self, key: &str, v: serde_json::Value) {
+        self.out.changes.push(Change::Kv(key.into(), v));
+    }
+
+    pub(crate) fn transcript(&mut self, id: &SessionId, event: TranscriptEvent, now: Timestamp) {
+        self.next_seq += 1;
+        self.out.changes.push(Change::Transcript(
+            id.clone(),
+            AgentEventRecord {
+                seq: self.next_seq,
+                at: now,
+                event,
+            },
+        ));
+    }
+
+    // ---- tasks ----
+
+    /// Applies a status change through the core rules, then settles what it unlocked.
+    pub fn move_task(
+        &mut self,
+        id: &TaskId,
+        to: TaskStatus,
+        why: TransitionCause,
+        now: Timestamp,
+    ) -> Result<(), EngineError> {
+        let i = self.task_index(id)?;
+        let was_blocked = self.tasks[i].status == TaskStatus::Blocked;
+        self.tasks[i] = transition(&self.tasks[i], to, why)?;
+        self.save_task(i);
+        if was_blocked && to != TaskStatus::Blocked {
+            self.resolve_notifications(&EntityRef::Task(id.clone()), now);
+        }
+        if to == TaskStatus::Closed {
+            self.retries.remove(id);
+            self.pending_prompt.remove(id);
+            if let Some(s) = self.tasks[i].session.clone() {
+                self.finish_session(&s, now);
+            }
+            let row = self.tasks[i].row_id.clone();
+            self.settle_all(now);
+            self.check_close(&row, now);
+        } else {
+            self.settle_all(now);
+        }
+        Ok(())
+    }
+
+    /// Moves tasks that now need me to Blocked, and tells me about them.
+    pub fn settle_all(&mut self, now: Timestamp) {
+        for id in settle(&mut self.tasks) {
+            let Ok(i) = self.task_index(&id) else {
+                continue;
+            };
+            self.save_task(i);
+            self.notify_needs_me(i, now);
+        }
+    }
+
+    pub fn add_tasks(&mut self, new: Vec<NewTask>, now: Timestamp) -> Vec<TaskId> {
+        let mut built = build_tasks(new, &self.tasks, now, TaskId::new);
+        let ids: Vec<TaskId> = built.iter().map(|t| t.id.clone()).collect();
+        let start = self.tasks.len();
+        self.tasks.append(&mut built);
+        for i in start..self.tasks.len() {
+            self.save_task(i);
+        }
+        self.settle_all(now);
+        ids
+    }
+
+    pub fn create_row(&mut self, new: NewRow, now: Timestamp) -> RowId {
+        let rank = match &new.before {
+            Some(b) => self.rows.iter().find(|r| &r.id == b).map_or(0, |r| r.rank),
+            None => self.rows.iter().map(|r| r.rank).max().unwrap_or(0) + 1,
+        };
+        if new.before.is_some() {
+            for i in 0..self.rows.len() {
+                if self.rows[i].rank >= rank {
+                    self.rows[i].rank += 1;
+                    self.save_row(i);
+                }
+            }
+        }
+        let (mut pr, mut work_item) = (new.pr, new.work_item);
+        if let Some(url) = &new.url {
+            match crate::events::parse_url(url, &self.integrations) {
+                Some(EntityRef::Pr(p)) => pr = pr.or(Some(p)),
+                Some(EntityRef::WorkItem(w)) => work_item = work_item.or(Some(w)),
+                _ => {}
+            }
+        }
+        let row = Row {
+            id: RowId::new(),
+            kind: new.kind,
+            title: new.title,
+            body_md: new.body_md,
+            state: RowState::Open,
+            rank,
+            hold: new.hold,
+            parent: new.parent,
+            depends_on: new.depends_on,
+            repo: new.repo,
+            branch: None,
+            pr,
+            work_item,
+            created_at: now,
+            closed_at: None,
+        };
+        if let Some(p) = &row.pr {
+            self.out.effects.push(Effect::FetchPr(p.clone()));
+        }
+        if let Some(w) = &row.work_item {
+            self.out.effects.push(Effect::FetchWorkItem(w.clone()));
+        }
+        let id = row.id.clone();
+        let tasks = pipeline_for(&row, &self.templates);
+        self.rows.push(row);
+        self.save_row(self.rows.len() - 1);
+        self.add_tasks(tasks, now);
+        id
+    }
+
+    /// Closes a row and cancels its open tasks. `auto` means it closed itself after a merge.
+    pub fn close_row(&mut self, id: &RowId, auto: bool, now: Timestamp) -> Result<(), EngineError> {
+        let i = self.row_index(id)?;
+        if !self.rows[i].is_open() {
+            return Ok(());
+        }
+        self.rows[i].state = RowState::Closed;
+        self.rows[i].closed_at = Some(now);
+        self.save_row(i);
+        let open: Vec<TaskId> = self
+            .tasks
+            .iter()
+            .filter(|t| &t.row_id == id && t.is_open())
+            .map(|t| t.id.clone())
+            .collect();
+        for t in open {
+            self.move_task(
+                &t,
+                TaskStatus::Closed,
+                TransitionCause::Close {
+                    resolution: Resolution::Cancelled,
+                },
+                now,
+            )?;
+        }
+        if auto {
+            let row = self.rows[i].clone();
+            if row.repo.is_some() || row.branch.is_some() {
+                self.out.effects.push(Effect::RemoveWorkspace(row.clone()));
+            }
+            self.notify(
+                NotificationKind::RowClosed,
+                format!("Done: {}", row.title),
+                String::new(),
+                Some(EntityRef::Row(row.id.clone())),
+                vec![open_action(EntityRef::Row(row.id.clone()))],
+                format!("row-closed:{}", row.id),
+                now,
+            );
+        }
+        Ok(())
+    }
+
+    pub fn check_close(&mut self, id: &RowId, now: Timestamp) {
+        let Ok(row) = self.row(id) else { return };
+        let pr = row.pr.as_ref().and_then(|p| self.pr_snapshot(p));
+        if row_should_close(row, &self.tasks, pr) {
+            let _ = self.close_row(id, true, now);
+        }
+    }
+
+    // ---- sessions ----
+
+    /// A session whose task is done: stop the process and free its slot.
+    fn finish_session(&mut self, id: &SessionId, now: Timestamp) {
+        if self.live.contains(id) {
+            self.out
+                .effects
+                .push(Effect::Control(id.clone(), AgentControl::Stop));
+        }
+        self.end_session(id, now);
+    }
+
+    pub(crate) fn end_session(&mut self, id: &SessionId, now: Timestamp) {
+        if let Some(s) = self.session_mut(id)
+            && s.state != SessionState::Ended
+        {
+            s.state = SessionState::Ended;
+            s.updated_at = now;
+            self.save_session(id);
+        }
+    }
+
+    pub(crate) fn set_session_state(&mut self, id: &SessionId, st: SessionState, now: Timestamp) {
+        if let Some(s) = self.session_mut(id)
+            && s.state != SessionState::Ended
+        {
+            s.state = st;
+            s.updated_at = now;
+            self.save_session(id);
+        }
+    }
+
+    pub fn plan(&self) -> Vec<Assignment> {
+        crate::scheduler::plan(&SchedInput {
+            rows: &self.rows,
+            tasks: &self.tasks,
+            agents: &self.agents,
+            sessions: &self.sessions,
+            limits: self.limits,
+            paused: self.paused,
+        })
+        .into_iter()
+        .map(|mut a| {
+            let dynamic = self
+                .agents
+                .iter()
+                .any(|x| x.id == a.agent && x.model == ModelPolicy::Dynamic);
+            let kind = self.task(&a.task).map(|t| t.kind);
+            if dynamic
+                && let Ok(kind) = kind
+                && let Some(m) = self.models.get(&kind)
+            {
+                a.model = m.clone();
+            }
+            a
+        })
+        .collect()
+    }
+
+    /// Marks the task started on a new or resumed session and says what to launch.
+    pub fn begin(&mut self, a: &Assignment, now: Timestamp) -> Option<Launch> {
+        let ti = self.task_index(&a.task).ok()?;
+        let task = self.tasks[ti].clone();
+        let row = self.row(&task.row_id).ok()?.clone();
+        let pending = self.pending_prompt.remove(&task.id);
+        let (session, resume, prompt) = match &a.session {
+            SessionPlan::Resume(sid) => {
+                let old = self.session(sid)?.clone();
+                let claude = old.claude_session_id.clone();
+                if old.task_id.as_ref() == Some(&task.id) {
+                    let mut s = old;
+                    s.state = SessionState::Starting;
+                    s.agent_id = a.agent.clone();
+                    s.updated_at = now;
+                    let p = pending.unwrap_or_else(|| RESUME_PROMPT.into());
+                    (s, claude, p)
+                } else {
+                    let mut s = self.new_session(&task, a, now);
+                    s.cwd = old.cwd;
+                    s.context_tokens = old.context_tokens;
+                    s.context_limit = old.context_limit;
+                    let p = self.task_prompt(&row, &task);
+                    (s, claude, p)
+                }
+            }
+            SessionPlan::Fresh => {
+                let s = self.new_session(&task, a, now);
+                (s, None, self.task_prompt(&row, &task))
+            }
+        };
+        match self.sessions.iter_mut().find(|s| s.id == session.id) {
+            Some(slot) => *slot = session.clone(),
+            None => self.sessions.push(session.clone()),
+        }
+        self.save_session(&session.id);
+        let start = TransitionCause::Start {
+            session: Some(session.id.clone()),
+        };
+        self.move_task(&task.id, TaskStatus::InProgress, start, now)
+            .ok()?;
+        Some(Launch {
+            session,
+            row,
+            task: self.tasks[ti].clone(),
+            resume,
+            prompt,
+        })
+    }
+
+    fn new_session(&self, task: &Task, a: &Assignment, now: Timestamp) -> Session {
+        Session {
+            id: SessionId::new(),
+            claude_session_id: None,
+            task_id: Some(task.id.clone()),
+            agent_id: a.agent.clone(),
+            cwd: Default::default(),
+            model: a.model.clone(),
+            state: SessionState::Starting,
+            context_tokens: 0,
+            context_limit: 0,
+            cost_usd: 0.0,
+            last_action: None,
+            updated_at: now,
+        }
+    }
+
+    /// The process could not start, or died mid-turn: retry once with `--resume`, then block.
+    pub fn session_failed(&mut self, id: &SessionId, error: String, now: Timestamp) {
+        self.live.remove(id);
+        self.pending_permissions.remove(id);
+        let Some(s) = self.session(id).cloned() else {
+            return;
+        };
+        let Some(task) = s.task_id.and_then(|t| self.task(&t).ok().cloned()) else {
+            self.end_session(id, now);
+            return;
+        };
+        if task.status != TaskStatus::InProgress || task.session.as_ref() != Some(id) {
+            let st = if task.is_open() {
+                SessionState::Interrupted
+            } else {
+                SessionState::Ended
+            };
+            self.set_session_state(id, st, now);
+            return;
+        }
+        self.set_session_state(id, SessionState::Interrupted, now);
+        let tries = self.retries.entry(task.id.clone()).or_insert(0);
+        *tries += 1;
+        if *tries <= 1 {
+            self.pending_prompt
+                .insert(task.id.clone(), RESUME_PROMPT.into());
+            let _ = self.move_task(&task.id, TaskStatus::Waiting, TransitionCause::Requeue, now);
+            return;
+        }
+        let reason = BlockReason::AgentFailed {
+            error: error.clone(),
+        };
+        if self
+            .move_task(
+                &task.id,
+                TaskStatus::Blocked,
+                TransitionCause::Block { reason },
+                now,
+            )
+            .is_ok()
+        {
+            let who = self.agent_name(&s.agent_id);
+            self.notify(
+                NotificationKind::AgentFailed,
+                format!("{who} failed on '{}'", task.title),
+                error,
+                Some(EntityRef::Task(task.id.clone())),
+                vec![open_action(EntityRef::Task(task.id.clone()))],
+                format!("agent-failed:{}:{}", task.id, now.timestamp_micros()),
+                now,
+            );
+        }
+    }
+
+    pub(crate) fn agent_name(&self, id: &AgentId) -> String {
+        self.agents
+            .iter()
+            .find(|a| &a.id == id)
+            .map_or_else(|| id.0.clone(), |a| a.name.clone())
+    }
+
+    // ---- commands ----
+
+    /// Answers the commands that need no IO.
+    pub fn handle(&mut self, cmd: Command, now: Timestamp) -> Result<Reply, EngineError> {
+        use Command::*;
+        Ok(match cmd {
+            BoardGet { filter } => Reply::Board(self.source().snapshot(&filter)),
+            RowGet { id } => Reply::Row(Box::new(self.row_detail(&id)?)),
+            RowCreate(new) => Reply::Created {
+                id: self.create_row(new, now).0,
+            },
+            RowUpdate { id, patch } => {
+                let i = self.row_index(&id)?;
+                let old_pr = self.rows[i].pr.clone();
+                patch.apply(&mut self.rows[i]);
+                if let Some(p) = &self.rows[i].pr
+                    && old_pr.as_ref() != Some(p)
+                {
+                    self.out.effects.push(Effect::FetchPr(p.clone()));
+                }
+                self.save_row(i);
+                Reply::Ok
+            }
+            RowMove { id, before } => {
+                self.row(&id)?;
+                let mut order: Vec<RowId> = {
+                    let mut rows: Vec<&Row> = self.rows.iter().filter(|r| r.id != id).collect();
+                    rows.sort_by_key(|r| (r.rank, r.created_at));
+                    rows.into_iter().map(|r| r.id.clone()).collect()
+                };
+                let at = before
+                    .as_ref()
+                    .and_then(|b| order.iter().position(|r| r == b))
+                    .unwrap_or(order.len());
+                order.insert(at, id);
+                for (rank, rid) in order.iter().enumerate() {
+                    let i = self.row_index(rid)?;
+                    if self.rows[i].rank != rank as i64 + 1 {
+                        self.rows[i].rank = rank as i64 + 1;
+                        self.save_row(i);
+                    }
+                }
+                Reply::Ok
+            }
+            RowClose { id } => {
+                self.close_row(&id, false, now)?;
+                Reply::Ok
+            }
+            RowReopen { id } => {
+                let i = self.row_index(&id)?;
+                self.rows[i].state = RowState::Open;
+                self.rows[i].closed_at = None;
+                self.save_row(i);
+                Reply::Ok
+            }
+            RowSplit { id } => {
+                self.row(&id)?;
+                let mut t = NewTask::manual(id, "Split into rows");
+                t.kind = TaskKind::Split;
+                let ids = self.add_tasks(vec![t], now);
+                Reply::Created {
+                    id: ids.first().map(|i| i.0.clone()).unwrap_or_default(),
+                }
+            }
+            TaskGet { id } => {
+                let task = self.task(&id)?.clone();
+                let row = self.row(&task.row_id)?.clone();
+                let session = task.session.as_ref().and_then(|s| self.session(s)).cloned();
+                let artifacts = self
+                    .artifacts
+                    .iter()
+                    .filter(|a| a.task_id.as_ref() == Some(&id))
+                    .cloned()
+                    .collect();
+                Reply::Task(Box::new(TaskDetail {
+                    view: self.source().task_view(task),
+                    row,
+                    session,
+                    artifacts,
+                }))
+            }
+            TaskCreate(new) => {
+                self.row(&new.row_id)?;
+                let ids = self.add_tasks(vec![new], now);
+                Reply::Created {
+                    id: ids.first().map(|i| i.0.clone()).unwrap_or_default(),
+                }
+            }
+            TaskUpdate { id, patch } => {
+                let i = self.task_index(&id)?;
+                patch.apply(&mut self.tasks[i]);
+                self.save_task(i);
+                self.settle_all(now);
+                Reply::Ok
+            }
+            TaskClose { id, resolution, .. } => {
+                let task = self.task(&id)?.clone();
+                self.move_task(
+                    &id,
+                    TaskStatus::Closed,
+                    TransitionCause::Close { resolution },
+                    now,
+                )?;
+                if task.kind == TaskKind::HumanReview && resolution == Resolution::Done {
+                    self.mark_ready(&task.row_id);
+                }
+                Reply::Ok
+            }
+            TaskReopen { id, .. } => {
+                self.move_task(&id, TaskStatus::Waiting, TransitionCause::Reopen, now)?;
+                Reply::Ok
+            }
+            TaskComplete {
+                id,
+                summary,
+                artifacts,
+            } => {
+                let row_id = self.task(&id)?.row_id.clone();
+                let summary = NewArtifact {
+                    row_id: None,
+                    task_id: None,
+                    kind: ArtifactKind::Summary,
+                    title: "Summary".into(),
+                    content_md: summary,
+                    path: None,
+                };
+                for a in std::iter::once(summary).chain(artifacts) {
+                    self.add_artifact(row_id.clone(), Some(id.clone()), a, now);
+                }
+                self.move_task(
+                    &id,
+                    TaskStatus::Closed,
+                    TransitionCause::Close {
+                        resolution: Resolution::Done,
+                    },
+                    now,
+                )?;
+                Reply::Ok
+            }
+            TaskBlock { id, question } => {
+                self.block_on_question(&id, question, now)?;
+                Reply::Ok
+            }
+            TaskReply { id, text } => {
+                self.reply(&id, text, now)?;
+                Reply::Ok
+            }
+            TaskStart { id } => {
+                self.move_task(
+                    &id,
+                    TaskStatus::InProgress,
+                    TransitionCause::Start { session: None },
+                    now,
+                )?;
+                Reply::Ok
+            }
+            AgentList => Reply::Agents(self.agents.clone()),
+            SessionList { task } => Reply::Sessions(
+                self.sessions
+                    .iter()
+                    .filter(|s| task.is_none() || s.task_id == task)
+                    .cloned()
+                    .collect(),
+            ),
+            SessionPermission {
+                id,
+                request_id,
+                allow,
+                note,
+            } => {
+                self.permission(&id, request_id, allow, note, now)?;
+                Reply::Ok
+            }
+            ArtifactAdd(a) => {
+                let row_id = match (&a.row_id, &a.task_id) {
+                    (Some(r), _) => {
+                        self.row(r)?;
+                        r.clone()
+                    }
+                    (None, Some(t)) => self.task(t)?.row_id.clone(),
+                    (None, None) => {
+                        return Err(EngineError::new(
+                            ErrorCode::InvalidParams,
+                            "artifact.add needs row_id or task_id",
+                        ));
+                    }
+                };
+                let task = a.task_id.clone();
+                Reply::Created {
+                    id: self.add_artifact(row_id, task, a, now).0,
+                }
+            }
+            ArtifactList { row } => Reply::Artifacts(
+                self.artifacts
+                    .iter()
+                    .filter(|a| a.row_id == row)
+                    .cloned()
+                    .collect(),
+            ),
+            DecisionAdd(d) => {
+                self.row(&d.row_id)?;
+                let dec = Decision {
+                    id: DecisionId::new(),
+                    row_id: d.row_id.clone(),
+                    question: d.question,
+                    choice: d.choice,
+                    why: d.why,
+                    made_by: d.made_by.unwrap_or_else(AgentId::me),
+                    at: now,
+                };
+                let id = dec.id.0.clone();
+                self.out.changes.push(Change::Decision(dec.clone()));
+                self.decisions.push(dec);
+                self.board_changed(EntityRef::Row(d.row_id));
+                Reply::Created { id }
+            }
+            DecisionList { row } => Reply::Decisions(
+                self.decisions
+                    .iter()
+                    .filter(|d| d.row_id == row)
+                    .cloned()
+                    .collect(),
+            ),
+            TodoList { filter } => Reply::Todos(self.todo_list(&filter)),
+            TodoCreate(new) => {
+                let id = TodoId::new();
+                let order = self.todos.iter().map(|t| t.order).max().unwrap_or(0) + 1;
+                for when in new.reminders {
+                    self.add_reminder(&id, when);
+                }
+                self.todos.push(Todo {
+                    id: id.clone(),
+                    title: new.title,
+                    body_md: new.body_md,
+                    due_at: new.due_at,
+                    done_at: None,
+                    links: new.links,
+                    order,
+                    created_at: now,
+                    updated_at: now,
+                });
+                self.save_todo(self.todos.len() - 1);
+                Reply::Created { id: id.0 }
+            }
+            TodoUpdate { id, patch } => {
+                let i = self.todo_index(&id)?;
+                patch.apply(&mut self.todos[i]);
+                self.todos[i].updated_at = now;
+                self.save_todo(i);
+                Reply::Ok
+            }
+            TodoDone { id, done } => {
+                let i = self.todo_index(&id)?;
+                self.todos[i].done_at = done.then_some(now);
+                self.todos[i].updated_at = now;
+                self.save_todo(i);
+                if done {
+                    self.resolve_notifications(&EntityRef::Todo(id), now);
+                }
+                Reply::Ok
+            }
+            TodoDelete { id } => {
+                self.todo_index(&id)?;
+                self.todos.retain(|t| t.id != id);
+                let gone: Vec<ReminderId> = self
+                    .reminders
+                    .iter()
+                    .filter(|r| r.todo_id == id)
+                    .map(|r| r.id.clone())
+                    .collect();
+                self.reminders.retain(|r| r.todo_id != id);
+                self.out
+                    .changes
+                    .extend(gone.into_iter().map(Change::DeleteReminder));
+                self.out.changes.push(Change::DeleteTodo(id.clone()));
+                self.out
+                    .events
+                    .push(Event::changed(Topic::Todo, vec![EntityRef::Todo(id)]));
+                Reply::Ok
+            }
+            TodoPromote { id } => {
+                let i = self.todo_index(&id)?;
+                let mut new = NewRow::new(RowKind::Personal, self.todos[i].title.clone());
+                new.body_md = self.todos[i].body_md.clone();
+                let row = self.create_row(new, now);
+                self.todos[i].links.push(EntityRef::Row(row.clone()));
+                self.todos[i].updated_at = now;
+                self.save_todo(i);
+                Reply::RowCreated { id: row }
+            }
+            ReminderSet { todo, when } => {
+                self.todo_index(&todo)?;
+                let id = self.add_reminder(&todo, when);
+                Reply::Created { id: id.0 }
+            }
+            ReminderSnooze { id, until } => {
+                let r = self
+                    .reminders
+                    .iter_mut()
+                    .find(|r| r.id == id)
+                    .ok_or_else(|| EngineError::not_found(format!("reminder {id}")))?;
+                r.fired_at = None;
+                r.snoozed_until = Some(until);
+                let (r, todo) = (r.clone(), r.todo_id.clone());
+                self.out.changes.push(Change::Reminder(r));
+                self.resolve_notifications(&EntityRef::Todo(todo.clone()), now);
+                self.out
+                    .events
+                    .push(Event::changed(Topic::Todo, vec![EntityRef::Todo(todo)]));
+                Reply::Ok
+            }
+            ReminderDelete { id } => {
+                self.reminders.retain(|r| r.id != id);
+                self.out.changes.push(Change::DeleteReminder(id));
+                self.out.events.push(Event::changed(Topic::Todo, vec![]));
+                Reply::Ok
+            }
+            HistoryRecord { target } => {
+                self.record_visit(target, now);
+                Reply::Ok
+            }
+            HistoryList { filter } => {
+                let mut list: Vec<HistoryEntry> = self
+                    .history
+                    .iter()
+                    .filter(|h| filter.matches(h))
+                    .cloned()
+                    .collect();
+                list.sort_by_key(|h| std::cmp::Reverse(h.visited_at));
+                list.truncate(filter.limit as usize);
+                Reply::History(list)
+            }
+            HistoryRecent { limit } => Reply::Recent(self.recent(limit)),
+            HistoryPin { target, pinned } => {
+                self.pinned.retain(|p| p != &target);
+                if pinned {
+                    self.pinned.push(target.clone());
+                }
+                let v = serde_json::to_value(&self.pinned).unwrap_or_default();
+                self.kv(kv::PINNED, v);
+                self.out
+                    .events
+                    .push(Event::changed(Topic::History, vec![target]));
+                Reply::Ok
+            }
+            HistoryClear { before } => {
+                let (keep, drop): (Vec<_>, Vec<_>) = std::mem::take(&mut self.history)
+                    .into_iter()
+                    .partition(|h| {
+                        self.pinned.contains(&h.target) || before.is_some_and(|b| h.visited_at >= b)
+                    });
+                self.history = keep;
+                self.out
+                    .changes
+                    .extend(drop.into_iter().map(|h| Change::DeleteHistory(h.id)));
+                self.out.events.push(Event::changed(Topic::History, vec![]));
+                Reply::Ok
+            }
+            IntegrationStatus => {
+                let mut list: Vec<IntegrationHealth> = self.health.values().cloned().collect();
+                list.sort_by(|a, b| a.id.cmp(&b.id));
+                Reply::Integrations(list)
+            }
+            OrchestratorStatus => Reply::Orchestrator(self.orchestrator()),
+            OrchestratorPause | OrchestratorResume => {
+                self.paused = matches!(cmd, OrchestratorPause);
+                self.kv(kv::PAUSED, self.paused.into());
+                Reply::Ok
+            }
+            NotificationList { unread_only, limit } => {
+                let mut list: Vec<Notification> = self
+                    .notifications
+                    .iter()
+                    .filter(|n| !unread_only || n.read_at.is_none())
+                    .cloned()
+                    .collect();
+                list.sort_by_key(|n| std::cmp::Reverse(n.created_at));
+                list.truncate(limit as usize);
+                Reply::Notifications(list)
+            }
+            NotificationRead { ids } => {
+                for n in self
+                    .notifications
+                    .iter_mut()
+                    .filter(|n| ids.contains(&n.id) && n.read_at.is_none())
+                {
+                    n.read_at = Some(now);
+                    self.out.changes.push(Change::Notification(n.clone()));
+                }
+                self.out.events.push(Event::NotificationsChanged);
+                Reply::Ok
+            }
+            NotificationDismiss { id } => {
+                // Kept as read and resolved, so its cause never notifies again.
+                if let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) {
+                    n.read_at.get_or_insert(now);
+                    n.resolved_at.get_or_insert(now);
+                    self.out.changes.push(Change::Notification(n.clone()));
+                }
+                self.out.events.push(Event::NotificationsChanged);
+                Reply::Ok
+            }
+            NotificationSnooze { id, until } => {
+                if let Some(n) = self.notifications.iter_mut().find(|n| n.id == id) {
+                    n.read_at = Some(now);
+                    self.out.changes.push(Change::Notification(n.clone()));
+                }
+                self.snoozed.insert(id, until);
+                self.out.events.push(Event::NotificationsChanged);
+                Reply::Ok
+            }
+            Notify {
+                title,
+                body,
+                target,
+            } => {
+                let key = format!("custom:{}:{}", now.timestamp_micros(), title);
+                let id = self.notify(
+                    NotificationKind::Custom,
+                    title,
+                    body,
+                    target.clone(),
+                    target.into_iter().map(open_action).collect(),
+                    key,
+                    now,
+                );
+                Reply::Created {
+                    id: id.map(|i| i.0).unwrap_or_default(),
+                }
+            }
+            DndSet { until } => {
+                self.dnd_until = until;
+                self.kv(kv::DND, serde_json::to_value(until).unwrap_or_default());
+                self.out.events.push(Event::NotificationsChanged);
+                Reply::Ok
+            }
+            AppNavigate { route } => {
+                self.out.events.push(Event::Navigate { route });
+                Reply::Ok
+            }
+            AppFocus => {
+                self.out.events.push(Event::Focus);
+                Reply::Ok
+            }
+            AppScreen => Reply::Screen(Box::new(
+                self.screen
+                    .clone()
+                    .unwrap_or_else(|| ScreenContext::page_only(Page::Board)),
+            )),
+            AppScreenSet { context } => {
+                self.screen = Some(context);
+                Reply::Ok
+            }
+            Version => Reply::Version(VersionInfo {
+                version: env!("CARGO_PKG_VERSION").into(),
+                protocol: PROTOCOL_VERSION,
+            }),
+            other => return Err(EngineError::unsupported(other.method())),
+        })
+    }
+
+    fn row_detail(&self, id: &RowId) -> Result<RowDetail, EngineError> {
+        let row = self.row(id)?;
+        Ok(RowDetail {
+            view: self.source().row_view(row),
+            artifacts: self
+                .artifacts
+                .iter()
+                .filter(|a| &a.row_id == id)
+                .cloned()
+                .collect(),
+            decisions: self
+                .decisions
+                .iter()
+                .filter(|d| &d.row_id == id)
+                .cloned()
+                .collect(),
+            todos: self
+                .todos
+                .iter()
+                .filter(|t| t.links.contains(&EntityRef::Row(id.clone())))
+                .cloned()
+                .collect(),
+            children: self
+                .rows
+                .iter()
+                .filter(|r| r.parent.as_ref() == Some(id))
+                .map(|r| r.id.clone())
+                .collect(),
+        })
+    }
+
+    fn add_artifact(
+        &mut self,
+        row_id: RowId,
+        task_id: Option<TaskId>,
+        a: NewArtifact,
+        now: Timestamp,
+    ) -> ArtifactId {
+        let art = Artifact {
+            id: ArtifactId::new(),
+            row_id: row_id.clone(),
+            task_id,
+            kind: a.kind,
+            title: a.title,
+            content_md: a.content_md,
+            path: a.path,
+            created_at: now,
+        };
+        let id = art.id.clone();
+        self.out.changes.push(Change::Artifact(art.clone()));
+        self.artifacts.push(art);
+        self.board_changed(EntityRef::Row(row_id));
+        id
+    }
+
+    fn add_reminder(&mut self, todo: &TodoId, when: ReminderWhen) -> ReminderId {
+        let r = Reminder {
+            id: ReminderId::new(),
+            todo_id: todo.clone(),
+            when,
+            fired_at: None,
+            snoozed_until: None,
+        };
+        let id = r.id.clone();
+        self.out.changes.push(Change::Reminder(r.clone()));
+        self.reminders.push(r);
+        self.out.events.push(Event::changed(
+            Topic::Todo,
+            vec![EntityRef::Todo(todo.clone())],
+        ));
+        id
+    }
+
+    fn todo_list(&self, filter: &TodoFilter) -> Vec<TodoView> {
+        let mut todos: Vec<&Todo> = self
+            .todos
+            .iter()
+            .filter(|t| filter.include_done || !t.is_done())
+            .filter(|t| {
+                filter
+                    .text
+                    .as_deref()
+                    .is_none_or(|q| t.title.to_lowercase().contains(&q.to_lowercase()))
+            })
+            .filter(|t| {
+                filter
+                    .linked_to
+                    .as_ref()
+                    .is_none_or(|l| t.links.contains(l))
+            })
+            .collect();
+        todos.sort_by_key(|t| t.order);
+        todos
+            .into_iter()
+            .map(|t| TodoView {
+                todo: t.clone(),
+                reminders: self
+                    .reminders
+                    .iter()
+                    .filter(|r| r.todo_id == t.id)
+                    .cloned()
+                    .collect(),
+            })
+            .collect()
+    }
+
+    /// Asks the provider to mark the row's PR ready for review.
+    fn mark_ready(&mut self, row: &RowId) {
+        if let Ok(r) = self.row(row)
+            && let Some(pr) = r.pr.clone()
+            && self.pr_snapshot(&pr).is_none_or(|p| p.draft)
+        {
+            self.out
+                .effects
+                .push(Effect::Provider(ProviderAction::MarkReady(pr)));
+        }
+    }
+
+    fn block_on_question(
+        &mut self,
+        id: &TaskId,
+        question: String,
+        now: Timestamp,
+    ) -> Result<(), EngineError> {
+        let task = self.task(id)?.clone();
+        self.move_task(
+            id,
+            TaskStatus::Blocked,
+            TransitionCause::Block {
+                reason: BlockReason::Question {
+                    text: question.clone(),
+                },
+            },
+            now,
+        )?;
+        if let Some(s) = &task.session {
+            self.set_session_state(s, SessionState::WaitingHuman, now);
+        }
+        let who = task
+            .assignee
+            .as_ref()
+            .map_or_else(|| "An agent".into(), |a| self.agent_name(a));
+        self.notify(
+            NotificationKind::AgentQuestion,
+            format!("{who} asks: {}", first_line(&question)),
+            question.clone(),
+            Some(EntityRef::Task(id.clone())),
+            vec![open_action(EntityRef::Task(id.clone()))],
+            format!("question:{}:{}", id, now.timestamp_micros()),
+            now,
+        );
+        Ok(())
+    }
+
+    /// The human answers a blocked task.
+    fn reply(&mut self, id: &TaskId, text: String, now: Timestamp) -> Result<(), EngineError> {
+        let task = self.task(id)?.clone();
+        if task.is_assigned_to_me() {
+            return self.move_task(id, TaskStatus::Waiting, TransitionCause::Requeue, now);
+        }
+        if task.status != TaskStatus::Blocked {
+            return Err(EngineError::new(ErrorCode::Rule, "task is not blocked"));
+        }
+        self.retries.remove(id);
+        let live = task.session.clone().filter(|s| self.live.contains(s));
+        match (live, &task.block) {
+            (Some(s), Some(BlockReason::PermissionRequest { .. })) => {
+                // A typed answer to a permission request is a denial with a note.
+                let request_id = self
+                    .pending_permissions
+                    .get(&s)
+                    .cloned()
+                    .unwrap_or_default();
+                self.permission(&s, request_id, false, Some(text), now)
+            }
+            (Some(s), _) => {
+                self.transcript(&s, TranscriptEvent::UserMessage { text: text.clone() }, now);
+                let msg = match self.pending_questions.remove(&s) {
+                    Some(request_id) => AgentControl::Answer { request_id, text },
+                    None => AgentControl::UserMessage(text),
+                };
+                self.out.effects.push(Effect::Control(s.clone(), msg));
+                self.set_session_state(&s, SessionState::Running, now);
+                self.move_task(id, TaskStatus::InProgress, TransitionCause::Resume, now)
+            }
+            (None, _) => {
+                self.pending_prompt.insert(id.clone(), text);
+                self.move_task(id, TaskStatus::Waiting, TransitionCause::Requeue, now)
+            }
+        }
+    }
+
+    fn permission(
+        &mut self,
+        s: &SessionId,
+        request_id: String,
+        allow: bool,
+        note: Option<String>,
+        now: Timestamp,
+    ) -> Result<(), EngineError> {
+        let session = self
+            .session(s)
+            .cloned()
+            .ok_or_else(|| EngineError::not_found(format!("session {s}")))?;
+        self.pending_permissions.remove(s);
+        self.transcript(
+            s,
+            TranscriptEvent::PermissionReply {
+                request_id: request_id.clone(),
+                allow,
+                note: note.clone(),
+            },
+            now,
+        );
+        let task = session.task_id.and_then(|t| self.task(&t).ok().cloned());
+        if self.live.contains(s) {
+            self.out.effects.push(Effect::Control(
+                s.clone(),
+                AgentControl::PermissionReply {
+                    request_id,
+                    allow,
+                    note,
+                },
+            ));
+            self.set_session_state(s, SessionState::Running, now);
+            if let Some(t) = task.filter(|t| t.status == TaskStatus::Blocked) {
+                self.move_task(&t.id, TaskStatus::InProgress, TransitionCause::Resume, now)?;
+            }
+        } else if let Some(t) = task.filter(|t| t.status == TaskStatus::Blocked) {
+            let verdict = if allow { "granted" } else { "denied" };
+            let mut text = format!("Your permission request was {verdict}.");
+            if let Some(n) = note {
+                text.push_str(&format!(" Note: {n}"));
+            }
+            text.push_str(" Continue where you stopped.");
+            self.pending_prompt.insert(t.id.clone(), text);
+            self.move_task(&t.id, TaskStatus::Waiting, TransitionCause::Requeue, now)?;
+        }
+        Ok(())
+    }
+
+    fn record_visit(&mut self, target: EntityRef, now: Timestamp) {
+        let title = self.title_of(&target);
+        let recent = self
+            .history
+            .iter_mut()
+            .filter(|h| h.target == target)
+            .find(|h| (now - h.visited_at).num_seconds() < REVISIT_WINDOW_SECS);
+        let entry = match recent {
+            Some(h) => {
+                h.visited_at = now;
+                h.title = title;
+                h.clone()
+            }
+            None => {
+                let h = HistoryEntry {
+                    id: HistoryId::new(),
+                    target: target.clone(),
+                    title,
+                    subtitle: self.subtitle_of(&target),
+                    visited_at: now,
+                };
+                self.history.push(h.clone());
+                h
+            }
+        };
+        self.out.changes.push(Change::History(entry));
+        self.out
+            .events
+            .push(Event::changed(Topic::History, vec![target]));
+    }
+
+    pub fn title_of(&self, target: &EntityRef) -> String {
+        match target {
+            EntityRef::Row(id) => self
+                .rows
+                .iter()
+                .find(|r| &r.id == id)
+                .map(|r| r.title.clone()),
+            EntityRef::Task(id) => self
+                .tasks
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| t.title.clone()),
+            EntityRef::Todo(id) => self
+                .todos
+                .iter()
+                .find(|t| &t.id == id)
+                .map(|t| t.title.clone()),
+            EntityRef::Pr(pr) => self
+                .pr_snapshot(pr)
+                .map(|p| format!("#{} {}", pr.number, p.title)),
+            EntityRef::WorkItem(wi) => self
+                .work_items
+                .iter()
+                .find(|w| &w.wi == wi)
+                .map(|w| format!("{} {}", wi.id, w.title)),
+            EntityRef::Url(u) => Some(u.clone()),
+        }
+        .unwrap_or_else(|| target.key())
+    }
+
+    fn subtitle_of(&self, target: &EntityRef) -> Option<String> {
+        match target {
+            EntityRef::Task(id) => {
+                let t = self.tasks.iter().find(|t| &t.id == id)?;
+                self.rows
+                    .iter()
+                    .find(|r| r.id == t.row_id)
+                    .map(|r| r.title.clone())
+            }
+            EntityRef::Pr(pr) => Some(pr.repo.clone()),
+            EntityRef::WorkItem(wi) => Some(wi.project.clone()),
+            _ => None,
+        }
+    }
+
+    fn recent(&self, limit: u32) -> Vec<RecentItem> {
+        let mut entries: Vec<&HistoryEntry> = self.history.iter().collect();
+        entries.sort_by_key(|h| std::cmp::Reverse(h.visited_at));
+        let mut out: Vec<RecentItem> = Vec::new();
+        for h in entries {
+            if out.iter().any(|r| r.target == h.target) {
+                continue;
+            }
+            out.push(RecentItem {
+                target: h.target.clone(),
+                title: h.title.clone(),
+                state: match &h.target {
+                    EntityRef::Pr(pr) => self.pr_snapshot(pr).map(PrSnapshot::remote_state),
+                    _ => None,
+                },
+                last_visited: h.visited_at,
+                pinned: self.pinned.contains(&h.target),
+            });
+        }
+        out.sort_by_key(|r| !r.pinned);
+        out.truncate(limit as usize);
+        out
+    }
+
+    /// Substring search over the board and todos, for stores without an index.
+    pub fn search_local(&self, q: &SearchQuery) -> Vec<SearchHit> {
+        let text = q.text.to_lowercase();
+        let wants = |k: SearchKind| q.kinds.is_empty() || q.kinds.contains(&k);
+        let hit = |target, kind, title: &str| SearchHit {
+            target,
+            kind,
+            title: title.to_owned(),
+            snippet: String::new(),
+            score: 1.0,
+        };
+        let mut out = Vec::new();
+        if wants(SearchKind::Row) {
+            out.extend(
+                self.rows
+                    .iter()
+                    .filter(|r| r.title.to_lowercase().contains(&text))
+                    .map(|r| hit(EntityRef::Row(r.id.clone()), SearchKind::Row, &r.title)),
+            );
+        }
+        if wants(SearchKind::Task) {
+            out.extend(
+                self.tasks
+                    .iter()
+                    .filter(|t| t.title.to_lowercase().contains(&text))
+                    .map(|t| hit(EntityRef::Task(t.id.clone()), SearchKind::Task, &t.title)),
+            );
+        }
+        if wants(SearchKind::Todo) {
+            out.extend(
+                self.todos
+                    .iter()
+                    .filter(|t| t.title.to_lowercase().contains(&text))
+                    .map(|t| hit(EntityRef::Todo(t.id.clone()), SearchKind::Todo, &t.title)),
+            );
+        }
+        out.truncate(q.limit as usize);
+        out
+    }
+}
+
+/// The roster from config, or the default one. `me` is always there.
+pub fn roster(c: &Config) -> Vec<Agent> {
+    let a = |name: &str, role, model: ModelPolicy| Agent {
+        id: AgentId::from(name.to_lowercase().replace(' ', "-")),
+        name: name.into(),
+        role,
+        model,
+        enabled: true,
+    };
+    let mut out: Vec<Agent> = if c.agents.roster.is_empty() {
+        vec![
+            a(
+                "Architect",
+                AgentRole::Architect,
+                ModelPolicy::Fixed("fable".into()),
+            ),
+            a(
+                "Developer",
+                AgentRole::Developer,
+                ModelPolicy::Fixed("opus".into()),
+            ),
+            a(
+                "Reviewer",
+                AgentRole::Reviewer,
+                ModelPolicy::Fixed("fable".into()),
+            ),
+            a(
+                "Tester",
+                AgentRole::Tester,
+                ModelPolicy::Fixed("opus".into()),
+            ),
+        ]
+    } else {
+        c.agents
+            .roster
+            .iter()
+            .map(|e| Agent {
+                enabled: e.enabled,
+                ..a(&e.name, e.role, e.model.clone())
+            })
+            .collect()
+    };
+    if !out.iter().any(|x| x.id.is_me()) {
+        out.push(Agent {
+            id: AgentId::me(),
+            name: "Me".into(),
+            role: AgentRole::Human,
+            model: ModelPolicy::Dynamic,
+            enabled: true,
+        });
+    }
+    out
+}
+
+pub(crate) fn open_action(target: EntityRef) -> NotificationAction {
+    NotificationAction {
+        label: "Open".into(),
+        command: Command::AppNavigate {
+            route: Route::Entity(target),
+        },
+    }
+}
+
+pub(crate) fn first_line(s: &str) -> String {
+    let line = s.lines().next().unwrap_or("").trim();
+    if line.chars().count() > 80 {
+        format!("{}...", line.chars().take(80).collect::<String>())
+    } else {
+        line.to_owned()
+    }
+}
+
+impl State {
+    /// The first turn for a task, from S6's prompt builder.
+    pub(crate) fn task_prompt(&self, row: &Row, task: &Task) -> String {
+        let arts: Vec<Artifact> = self
+            .artifacts
+            .iter()
+            .filter(|a| a.row_id == row.id)
+            .cloned()
+            .collect();
+        let decs: Vec<Decision> = self
+            .decisions
+            .iter()
+            .filter(|d| d.row_id == row.id)
+            .cloned()
+            .collect();
+        pabrica_agents::task_prompt(row, task, &arts, &decs)
+    }
+}
