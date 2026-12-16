@@ -102,6 +102,15 @@ impl GitWorkspaces {
     }
 }
 
+/// Someone else's PR never runs in my own checkout: an `in_place` repo gives a review row a worktree.
+fn sandboxed(row: &Row, repo: Option<&RepoConfig>) -> Option<RepoConfig> {
+    let mut r = repo?.clone();
+    if row.kind == pabrica_core::RowKind::PrReview && r.isolation == Isolation::InPlace {
+        r.isolation = Isolation::Worktree;
+    }
+    Some(r)
+}
+
 async fn git(cwd: &Path, args: &[&str]) -> Result<String, WorkspaceError> {
     let out = Command::new("git")
         .args(args)
@@ -212,6 +221,8 @@ impl Workspaces for GitWorkspaces {
         row: &Row,
         repo: Option<&RepoConfig>,
     ) -> Result<Workspace, WorkspaceError> {
+        let repo = sandboxed(row, repo);
+        let repo = repo.as_ref();
         let path = self.place(row, repo);
         let Some(repo) = repo else {
             tokio::fs::create_dir_all(&path).await?;
@@ -299,6 +310,8 @@ impl Workspaces for GitWorkspaces {
         repo: Option<&RepoConfig>,
         merged: bool,
     ) -> Result<(), WorkspaceError> {
+        let repo = sandboxed(row, repo);
+        let repo = repo.as_ref();
         let path = self.place(row, repo);
         if !path.exists() {
             return Ok(());
@@ -735,6 +748,47 @@ mod tests {
                 .ok(),
             w.branch
         );
+    }
+
+    #[tokio::test]
+    async fn a_review_row_on_an_in_place_repo_gets_its_own_worktree() {
+        if !have_git() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            vec![
+                "-c",
+                "user.email=a@b",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "--allow-empty",
+                "-m",
+                "init",
+            ],
+        ] {
+            git(&repo_path, &args).await.unwrap();
+        }
+        let repo = RepoConfig {
+            id: "app".into(),
+            path: repo_path.clone(),
+            default_branch: Some("main".into()),
+            isolation: Isolation::InPlace,
+            allowed_tools: Vec::new(),
+        };
+        let ws = GitWorkspaces::new(&dir.path().join("data"));
+        let mut r = row("Their PR");
+        r.kind = RowKind::PrReview;
+        let w = ws.ensure(&r, Some(&repo)).await.unwrap();
+        assert_ne!(w.path, repo_path);
+        assert!(w.path.join(".git").exists());
+        ws.remove(&r, Some(&repo), false).await.unwrap();
+        assert!(!w.path.exists());
     }
     #[tokio::test]
     async fn push_refuses_a_diverged_remote_branch() {
