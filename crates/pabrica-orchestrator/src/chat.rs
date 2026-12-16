@@ -551,7 +551,18 @@ impl Chats {
         let c = &mut self.list[i];
         c.seed = Some(chat_summary(&c.detail.messages));
         c.claude_session_id = None;
+        let notice = ChatMessage {
+            id: MessageId::new(),
+            chat: id.clone(),
+            role: ChatRole::Notice,
+            text_md: FRESH_NOTICE.into(),
+            tool_calls: Vec::new(),
+            context_label: None,
+            at: c.detail.chat.updated_at,
+        };
+        c.detail.messages.push(notice.clone());
         self.save(i);
+        self.delta(id, ChatDeltaKind::Notice(notice));
     }
 
     fn finish(&mut self, id: &ChatId, error: Option<String>, now: Timestamp) {
@@ -628,6 +639,10 @@ work out what \"this\" or \"here\" means. Only the newest block is current.
         .to_owned()
 }
 
+/// Shown in the chat when a long chat moves to a fresh session.
+pub const FRESH_NOTICE: &str =
+    "This chat is long, so the next message starts a fresh session with a summary of it.";
+
 /// The opening of a fresh session for a long chat: the newest messages, each cut short, within a fixed size.
 fn chat_summary(messages: &[ChatMessage]) -> String {
     const CAP: usize = 4_000;
@@ -647,7 +662,8 @@ fn chat_summary(messages: &[ChatMessage]) -> String {
     {
         let line = match m.role {
             ChatRole::User => format!("- Me: {}", cut(&m.text_md, 300)),
-            _ => format!("- You: {}", cut(&m.text_md, 500)),
+            ChatRole::Assistant => format!("- You: {}", cut(&m.text_md, 500)),
+            ChatRole::Notice => continue,
         };
         size += line.len() + 1;
         if size > CAP {
@@ -911,6 +927,14 @@ mod tests {
                 .iter()
                 .any(|(_, c)| *c == AgentControl::Stop)
         );
+        // The chat shows a notice, saved with the chat and streamed to the panel.
+        let notice = chats.list[0].detail.messages.last().unwrap().clone();
+        assert_eq!(notice.role, ChatRole::Notice);
+        assert_eq!(notice.text_md, FRESH_NOTICE);
+        assert!(chats.out.events.iter().any(|e| matches!(
+            e,
+            Event::ChatDelta { delta: ChatDeltaKind::Notice(m), .. } if *m == notice
+        )));
         chats.send(&id, "And row 8?".into(), None, now).unwrap();
         let next = chats.out.launches.remove(0);
         assert_eq!(next.resume, None);
@@ -920,6 +944,7 @@ mod tests {
             next.prompt
         );
         assert!(next.prompt.contains("- Me: Why is row 7 blocked?"));
+        assert!(!next.prompt.contains(FRESH_NOTICE));
         assert!(next.prompt.contains("- You: It waits on a permission."));
         assert!(next.prompt.ends_with("And row 8?"));
         // The old process's exit is not this chat's problem any more.

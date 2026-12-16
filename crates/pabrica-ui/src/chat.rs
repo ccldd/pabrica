@@ -235,6 +235,10 @@ impl Conversation {
                 self.error = Some(message.clone());
                 true
             }
+            ChatDeltaKind::Notice(m) => {
+                self.messages.push(m.clone());
+                false
+            }
         }
     }
 
@@ -587,6 +591,18 @@ impl ChatPanel {
     fn message(&self, ix: usize, m: &ChatMessage, cx: &mut Context<Self>) -> gpui::AnyElement {
         let theme = cx.theme().clone();
         let mut col = v_flex().gap_1().w_full().min_w(px(0.0));
+        if m.role == ChatRole::Notice {
+            return col
+                .items_center()
+                .child(
+                    div()
+                        .text_xs()
+                        .italic()
+                        .text_color(theme.muted_foreground)
+                        .child(m.text_md.clone()),
+                )
+                .into_any_element();
+        }
         if m.role == ChatRole::User {
             if let Some(label) = &m.context_label {
                 col = col.child(
@@ -1055,6 +1071,26 @@ mod tests {
         ));
         assert_eq!(c.error.as_deref(), Some("claude not found"));
         assert!(!c.busy);
+    }
+
+    #[test]
+    fn a_fresh_session_notice_shows_in_the_chat() {
+        let id = ChatId::from("c1");
+        let mut c = Conversation {
+            chat: Some(chat("c1")),
+            ..Default::default()
+        };
+        let notice = ChatMessage {
+            id: "n1".into(),
+            chat: id.clone(),
+            role: ChatRole::Notice,
+            text_md: "This chat is long".into(),
+            tool_calls: vec![],
+            context_label: None,
+            at: chrono::Utc::now(),
+        };
+        assert!(!c.apply(&id, &ChatDeltaKind::Notice(notice.clone())));
+        assert_eq!(c.messages.last(), Some(&notice));
     }
 
     #[test]

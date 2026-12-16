@@ -88,6 +88,8 @@ pub struct Chat {
 pub enum ChatRole {
     User,
     Assistant,
+    /// A note from pabrica itself, such as a switch to a fresh session.
+    Notice,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -132,8 +134,17 @@ pub struct ChatDetail {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ChatDeltaKind {
-    Text { message: MessageId, text: String },
+    Text {
+        message: MessageId,
+        text: String,
+    },
     ToolCall(ToolCallView),
-    Done { message: MessageId },
-    Error { message: String },
+    Done {
+        message: MessageId,
+    },
+    Error {
+        message: String,
+    },
+    /// pabrica added a notice to the chat.
+    Notice(ChatMessage),
 }
