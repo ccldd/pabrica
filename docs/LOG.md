@@ -115,3 +115,12 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Left: saved filters, repo picker, timeline tab, merge snooze, terminal tab (S7), virtualisation for 200 rows.
 - My slip: at 00:30 I sent S2's font warning to S11 instead of S10. Re-sent it to S10 now.
 - Integration pass needed once S10/S12/S13 finish: the shared ui crate must compile as a whole.
+
+## 2026-12-17 02:50 — S10 UI shell done
+- **S10 UI shell (opus) done**, commits 5785e68, 6459c9d. One `SHORTCUTS` table drives bindings, the `?` overlay, sidebar hints and palette. Sidebar (pages, blocked/todo badges, Recent, agents, queue pause), Ctrl+K palette over `Command::Search`, theme application with safe font fallback, toasts + feed, back/forward, screen context for Ask Claude. Wires in S11/S12/S13 views. 26 tests.
+- I looked at its screenshot: dark theme, badges, detail pane, toast and chat panel all render.
+- Polish for the integration pass: with detail + chat open, the board shrinks to a narrow strip; chat content overflows its 420px slot a little.
+- Decisions (S10): debug builds read `PABRICA_UI_DEMO` to script startup steps (key injection does not work in this session); fallback themes in `theme.rs` for FakeEngine.
+- Needs: commit `Cargo.lock` (gpui-kit-assets for icons). I will do it in the integration pass when no stream is mid-edit.
+- Known red test: `settings::form::tests::keystrokes_use_gpui_syntax` belongs to S13, still running.
+- Running: S7, S8, S12, S13.
