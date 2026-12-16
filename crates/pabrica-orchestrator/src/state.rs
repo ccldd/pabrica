@@ -1128,6 +1128,11 @@ impl State {
                 artifacts,
             } => {
                 let task = self.task(&id)?.clone();
+                let done = TransitionCause::Close {
+                    resolution: Resolution::Done,
+                };
+                // Check first: a refused report pushes nothing and adds no artifacts.
+                transition(&task, TaskStatus::Closed, done.clone())?;
                 let row_id = task.row_id.clone();
                 if matches!(task.kind, TaskKind::Develop | TaskKind::Fix)
                     && let Ok(row) = self.row(&row_id)
@@ -1153,14 +1158,7 @@ impl State {
                 for a in summary.into_iter().chain(artifacts) {
                     self.put_artifact(row_id.clone(), Some(id.clone()), a, now);
                 }
-                self.move_task(
-                    &id,
-                    TaskStatus::Closed,
-                    TransitionCause::Close {
-                        resolution: Resolution::Done,
-                    },
-                    now,
-                )?;
+                self.move_task(&id, TaskStatus::Closed, done, now)?;
                 Reply::Ok
             }
             TaskBlock { id, question } => {

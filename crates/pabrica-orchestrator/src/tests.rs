@@ -2886,3 +2886,34 @@ async fn an_agent_session_may_only_touch_its_own_task_and_some_calls_are_window_
         .unwrap();
     h.status_is(&own, TaskStatus::Closed).await;
 }
+
+#[tokio::test]
+async fn a_refused_task_complete_pushes_nothing_and_adds_no_artifacts() {
+    let h = H::new();
+    let row = h.feature("Early").await;
+    h.sessions(1).await;
+    let develop = h
+        .tasks()
+        .await
+        .into_iter()
+        .find(|t| t.kind == TaskKind::Develop)
+        .unwrap();
+    h.call(Command::TaskClose {
+        id: develop.id.clone(),
+        resolution: Resolution::Cancelled,
+        note: None,
+    })
+    .await;
+    let r = h
+        .engine
+        .call(Command::TaskComplete {
+            id: develop.id,
+            summary: "too soon".into(),
+            artifacts: vec![],
+        })
+        .await;
+    assert_eq!(r.unwrap_err().code, ErrorCode::Rule);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(h.ws.pushed.lock().unwrap().is_empty());
+    assert!(h.artifacts(&row).await.is_empty());
+}
