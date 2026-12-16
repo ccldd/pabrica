@@ -130,6 +130,8 @@ struct FakeWorkspaces {
     /// How long `ensure` takes, like a `git fetch` over a slow VPN.
     delay: Mutex<Duration>,
     pushed: Mutex<Vec<RowId>>,
+    /// The row branch each `ensure` saw.
+    branches: Mutex<Vec<Option<String>>>,
     /// Makes `push` fail with this error.
     push_error: Mutex<Option<String>>,
 }
@@ -141,6 +143,7 @@ impl Workspaces for Arc<FakeWorkspaces> {
         row: &Row,
         repo: Option<&RepoConfig>,
     ) -> Result<Workspace, WorkspaceError> {
+        self.branches.lock().unwrap().push(row.branch.clone());
         let delay = *self.delay.lock().unwrap();
         tokio::time::sleep(delay).await;
         Ok(Workspace {
@@ -2978,6 +2981,46 @@ async fn a_row_made_for_a_pr_works_on_the_pr_branch() {
     n.pr = Some(pr_ref());
     n.hold = true;
     h.call(Command::RowCreate(n)).await;
+    h.until(|| async { h.board().await.rows[0].row.branch.as_deref() == Some("feat-x") })
+        .await;
+}
+
+#[tokio::test]
+async fn a_task_that_starts_before_the_pr_detail_still_uses_the_pr_branch() {
+    let h = H::new();
+    let mut n = NewRow::new(RowKind::Feature, "Fix my PR");
+    n.repo = Some("app".into());
+    n.pr = Some(pr_ref());
+    n.hold = true;
+    h.call(Command::RowCreate(n)).await;
+    let row = h.board().await.rows.remove(0).row;
+    // The fetch at creation found nothing, so the row has no branch yet.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(row.branch, None);
+    h.provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(pr_ref(), detail(PrState::Open, "feat-x", ""));
+    h.call(Command::RowUpdate {
+        id: row.id,
+        patch: RowPatch {
+            hold: Some(false),
+            ..Default::default()
+        },
+    })
+    .await;
+    h.sessions(1).await;
+    assert_eq!(
+        h.ws.branches
+            .lock()
+            .unwrap()
+            .first()
+            .cloned()
+            .flatten()
+            .as_deref(),
+        Some("feat-x")
+    );
     h.until(|| async { h.board().await.rows[0].row.branch.as_deref() == Some("feat-x") })
         .await;
 }

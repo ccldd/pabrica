@@ -707,18 +707,34 @@ impl Core {
     }
 
     /// Prepares the workspace and starts the session in the background.
-    fn launch(&mut self, l: Launch) {
+    fn launch(&mut self, mut l: Launch) {
         let deps = self.deps.clone();
         let tx = self.tx.clone();
         let lock = self.setup_lock.clone();
         let untrusted = self.state.untrusted(&l.row);
         let token = self.state.session_token(&l.session.id);
+        // A row with a PR works on its head branch, even when the PR's detail has not arrived yet (review 2, finding 4).
+        let pr_source = l
+            .row
+            .pr
+            .clone()
+            .filter(|_| l.row.branch.is_none() && l.row.kind != RowKind::PrReview)
+            .and_then(|pr| Some((self.provider(&pr.provider)?, pr)));
         tokio::spawn(async move {
             let cfg = deps.config.current();
             let repo = l.row.repo.as_ref().and_then(|r| cfg.repo(r)).cloned();
             let ws = {
                 // Two tasks of one row must not race to create its worktree.
                 let _g = lock.lock().await;
+                if let Some((p, pr)) = pr_source {
+                    match p.pr_detail(&pr, false).await {
+                        Ok(d) => {
+                            l.row.branch = crate::state::pr_branch(l.row.kind, Some(&d.snapshot));
+                            let _ = tx.send(Internal::PrDetail(Box::new(d)));
+                        }
+                        Err(e) => tracing::warn!("PR {pr} detail before launch: {e}"),
+                    }
+                }
                 deps.workspaces.ensure(&l.row, repo.as_ref()).await
             };
             let fail = |error: String| Internal::LaunchFailed {
