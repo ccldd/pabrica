@@ -118,7 +118,7 @@ enum Internal {
     },
     /// A closed row's folder still holds work, so it was not deleted.
     WorkspaceKept {
-        row: Row,
+        row: Box<Row>,
         path: String,
         why: String,
     },
@@ -793,6 +793,7 @@ impl Core {
                     match deps.workspaces.remove(&row, repo.as_ref(), merged).await {
                         Ok(()) => {}
                         Err(crate::WorkspaceError::Kept { path, why }) => {
+                            let row = Box::new(row);
                             let _ = tx.send(Internal::WorkspaceKept { row, path, why });
                         }
                         Err(e) => {
