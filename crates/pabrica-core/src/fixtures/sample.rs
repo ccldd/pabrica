@@ -542,3 +542,134 @@ pub fn state(now: Timestamp) -> FakeState {
         ..FakeState::empty(now)
     }
 }
+
+/// Claude usage over the last two weeks: agent turns on the sample rows and some chat.
+pub fn usage(now: Timestamp) -> Vec<crate::usage::UsageRecord> {
+    use crate::usage::{CHAT_OPERATION, UsageRecord, UsageTokens};
+    // (days ago, hour, row, operation, model, output tokens, cost)
+    type Turn<'a> = (i64, i64, Option<&'a str>, &'a str, &'a str, u64, f64);
+    let turns: [Turn; 14] = [
+        (
+            13,
+            2,
+            Some("row_feature"),
+            "research",
+            "claude-fable-5",
+            3_100,
+            0.42,
+        ),
+        (
+            12,
+            3,
+            Some("row_feature"),
+            "plan",
+            "claude-fable-5",
+            4_800,
+            0.61,
+        ),
+        (
+            9,
+            1,
+            Some("row_feature"),
+            "develop",
+            "claude-opus-5-5",
+            9_200,
+            1.84,
+        ),
+        (
+            8,
+            4,
+            Some("row_feature"),
+            "develop",
+            "claude-opus-5-5",
+            7_400,
+            1.37,
+        ),
+        (
+            6,
+            2,
+            Some("row_bug"),
+            "investigate",
+            "claude-fable-5",
+            2_600,
+            0.38,
+        ),
+        (5, 5, None, CHAT_OPERATION, "claude-opus-5-5", 900, 0.12),
+        (
+            4,
+            3,
+            Some("row_review"),
+            "code_review",
+            "claude-fable-5",
+            5_300,
+            0.74,
+        ),
+        (
+            3,
+            1,
+            Some("row_feature"),
+            "address_comment",
+            "claude-opus-5-5",
+            3_900,
+            0.66,
+        ),
+        (
+            2,
+            6,
+            Some("row_bug"),
+            "investigate",
+            "claude-fable-5",
+            1_800,
+            0.27,
+        ),
+        (2, 2, None, CHAT_OPERATION, "claude-opus-5-5", 1_200, 0.15),
+        (
+            1,
+            3,
+            Some("row_feature"),
+            "develop",
+            "claude-opus-5-5",
+            11_000,
+            2.21,
+        ),
+        (
+            1,
+            1,
+            Some("row_feature"),
+            "fix_ci",
+            "claude-opus-5-5",
+            2_400,
+            0.48,
+        ),
+        (
+            0,
+            1,
+            Some("row_bug"),
+            "investigate",
+            "claude-fable-5",
+            2_100,
+            0.31,
+        ),
+        (0, 0, None, CHAT_OPERATION, "claude-opus-5-5", 700, 0.09),
+    ];
+    turns
+        .into_iter()
+        .map(|(days, hours, row, op, model, output, cost)| UsageRecord {
+            at: now - Duration::days(days) - Duration::hours(hours),
+            session: None,
+            chat: None,
+            task: None,
+            row: row.map(RowId::from),
+            agent: None,
+            operation: op.into(),
+            model: model.into(),
+            tokens: UsageTokens {
+                input: output / 20,
+                output,
+                cache_read: output * 40,
+                cache_creation: output * 6,
+            },
+            cost_usd: cost,
+        })
+        .collect()
+}

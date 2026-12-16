@@ -630,6 +630,21 @@ impl FakeState {
                 });
                 (Reply::Ok, vec![Event::changed(Topic::History, vec![])])
             }
+            UsageSummary { range } => {
+                let offset = *chrono::Local::now().offset();
+                let mut s = crate::usage::summarize_usage(
+                    &sample::usage(self.started_at),
+                    range,
+                    now,
+                    offset,
+                );
+                for g in &mut s.by_row {
+                    if let Ok(r) = self.row(&RowId::from(g.key.as_str())) {
+                        g.label = r.title.clone();
+                    }
+                }
+                (Reply::Usage(Box::new(s)), vec![])
+            }
             OrchestratorStatus => (Reply::Orchestrator(self.orchestrator()), vec![]),
             OrchestratorPause | OrchestratorResume => {
                 self.paused = matches!(cmd, OrchestratorPause);

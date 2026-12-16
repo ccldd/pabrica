@@ -412,3 +412,16 @@ fn event_json_shape() {
     let t: Topics = serde_json::from_str(r#"["board", "todo"]"#).expect("topics");
     assert_eq!(t, Topics::of(&[Topic::Board, Topic::Todo]));
 }
+
+#[test]
+fn the_fake_engine_summarises_sample_usage_with_row_titles() {
+    let h = FakeEngine::start();
+    let Ok(Reply::Usage(s)) = h.call_blocking(Command::UsageSummary {
+        range: crate::usage::UsageRange::All,
+    }) else {
+        panic!("no usage");
+    };
+    assert_eq!(s.totals.turns, 14);
+    assert!(s.by_row.iter().any(|g| g.label == "Door schedule editor"));
+    assert!(s.by_operation.iter().any(|g| g.label == "Ask Claude"));
+}
