@@ -9,6 +9,7 @@ mod chat;
 mod detail;
 mod history;
 mod keymap;
+mod lightbox;
 mod markdown;
 mod palette;
 mod settings;

@@ -118,6 +118,6 @@ UI side built by S12 (`pabrica-ui/src/todo/`, `markdown.rs`). Wired into the she
 **Left**
 
 - **Mermaid drawn in app**: done. `markdown::InApp` calls `mermaid-rs-renderer` 0.3.1 (dark or modern theme) inside `catch_unwind`. A diagram it rejects shows as code with "Open rendered in browser".
-- **Lightbox**: a diagram click opens the SVG in the browser instead.
+- **Lightbox (done 2026-12-17)**: a click on a drawn diagram opens `lightbox::Lightbox` in a dialog that fills the window. It starts fitted and centred. The mouse wheel or a pinch zooms at the pointer, drag pans, and buttons zoom out, in and fit. Esc, the close button or a click on the backdrop closes it. Debug builds can open one with `PABRICA_UI_DEMO=lightbox:<mermaid>`.
 - **`l` uses a text prompt**, not the palette's pick mode. ADO work item URLs become plain URL links.
 - **Engine side**: `attachment.add`, and deleting attachments with the todo (S8).

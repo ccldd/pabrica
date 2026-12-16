@@ -3,7 +3,8 @@
 //! [`MarkdownPane`] wraps gpui-component's markdown view. It resolves `attachment://` image
 //! URLs against the data folder and draws fenced `mermaid` blocks through a
 //! [`MermaidRenderer`]. When a diagram cannot be drawn, the block shows as code with an
-//! "Open rendered in browser" button (decision D23).
+//! "Open rendered in browser" button (decision D23). A click on a drawn diagram opens
+//! [`crate::lightbox`].
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -273,8 +274,11 @@ fn diagram(
             .rounded_md()
             .border_1()
             .border_color(theme.border)
-            // A click opens the SVG in the browser, which gives zoom and pan for free.
-            .on_click(move |_, _, cx| open_temp(cx, &svg, "svg"))
+            // A click opens the in-app lightbox with zoom and pan.
+            .on_click({
+                let image = image.clone();
+                move |_, window, cx| crate::lightbox::open(image.clone(), &svg, window, cx)
+            })
             .child(img(image).max_w_full())
             .into_any_element(),
         Err(e) => {

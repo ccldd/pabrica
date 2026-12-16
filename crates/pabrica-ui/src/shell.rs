@@ -367,7 +367,8 @@ impl Workspace {
     /// overlays without injecting keys. Steps are comma separated action names, e.g.
     /// `pabrica::OpenPalette`, `query:<text>` to type into the palette, `confirm` to press Enter
     /// in it, `notify:<title>` to raise a notification, `settings:<section>` to open Settings, or
-    /// `board::SelectDown*40` to send a page action to the focused view.
+    /// `board::SelectDown*40` to send a page action to the focused view, or
+    /// `lightbox:<mermaid>` to open the diagram viewer.
     #[cfg(debug_assertions)]
     fn run_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(steps) = std::env::var("PABRICA_UI_DEMO") else {
@@ -385,6 +386,7 @@ impl Workspace {
                     Some(("settings", slug)) => {
                         ws.go(Route::Settings(Some(slug.into())), window, cx)
                     }
+                    Some(("lightbox", src)) => crate::lightbox::demo(src, window, cx),
                     Some(("notify", title)) => ws.call(
                         Command::Notify {
                             title: title.into(),
