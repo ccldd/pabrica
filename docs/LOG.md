@@ -263,3 +263,8 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Also wired `pr.refresh` → `refresh_pr`; GitLab issue rows titled `Issue group/project#N`.
   - Decision (agent): debug-only `PABRICA_E2E_SOCKET_AS_UI` lets the socket do window-only commands in debug builds only.
 - Spawned **pipeline follow-up (opus)**: `allowed_tools` config, agent pool (count per role), push the branch without an integration, send-back re-queues review/test, dedupe Summary artifacts.
+
+## 2026-12-17 12:15 — UI polish done
+- **UI polish (opus) done**, last commit 9575426; 131 ui tests, clippy clean. Board lanes virtualised (200 rows / 2,000 tasks tested); saved board filters (`ui.board.filters`); repo picker on new row; Settings → Pipelines and Notifications (plus Allowed tools under Agents); row Timeline tab; Merge "Not yet" snooze (`task.snooze`); Ctrl+T shell; in-app diagram lightbox (wheel zoom, drag pan, Esc/close/backdrop); work-item pane shows area + links. Screenshots checked by me: lightbox and timeline look right.
+  - Decision (agent): the timeline shows each task's current status, since the engine keeps no status history.
+- Forwarded `task.snooze` engine handling to the pipeline follow-up agent.
