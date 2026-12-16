@@ -122,10 +122,11 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **Saved filters (2026-12-17):** the chips and filter text are saved to `ui.board.filters` in config 500 ms after a change, and restored at start (`nav::saved_filter`, `nav::filter_patch`). `pabrica-config` gained `Config::ui` (`UiConfig`, `BoardUiConfig`) and a `ui` section in the file.
 
+- **Repo picker (2026-12-17):** the new-row form lists "No repo" and every `config.repos` id. The first repo is picked by default; the choice fills `NewRow::repo` (`nav::config_repos`).
+
 **Left**
 
 - **Layout with chat open (done):** the board keeps at least 480 px. The detail pane narrows from 520 to 360 px first. A side panel (chat or notifications) docks only while the board and a detail pane still fit at their minimum widths; otherwise it overlays the detail pane from the right. The window cannot shrink below 1100 x 600.
 
-- New row form has no repo picker.
 - Timeline tab, "Not yet" on a Merge task (no snooze command) and Ctrl+T shell.
 - The Terminal tab waits for S7; "Take over in terminal" is disabled.

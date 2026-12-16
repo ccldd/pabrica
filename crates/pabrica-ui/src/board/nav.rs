@@ -3,8 +3,8 @@
 use std::collections::{HashMap, HashSet};
 
 use pabrica_core::{
-    Agent, AgentId, BoardFilter, BoardSnapshot, NewRow, NewTask, RowId, RowKind, RowView, TaskId,
-    TaskPatch, TaskStatus, TaskView,
+    Agent, AgentId, BoardFilter, BoardSnapshot, NewRow, NewTask, RepoId, RowId, RowKind, RowView,
+    TaskId, TaskPatch, TaskStatus, TaskView,
 };
 
 /// What the keyboard cursor is on: a row header or a card.
@@ -426,6 +426,15 @@ pub fn initials(name: &str) -> String {
         .collect()
 }
 
+/// The repo ids in `config.repos`, in file order.
+pub fn config_repos(config: &serde_json::Value) -> Vec<RepoId> {
+    let ids = config.get("repos").and_then(|r| r.as_array());
+    ids.into_iter()
+        .flatten()
+        .filter_map(|r| r.get("id")?.as_str().map(RepoId::from))
+        .collect()
+}
+
 /// The board filters saved in config at `ui.board.filters`, if any.
 pub fn saved_filter(config: &serde_json::Value) -> Option<BoardFilter> {
     serde_json::from_value(config.pointer("/ui/board/filters")?.clone()).ok()
@@ -682,6 +691,13 @@ mod tests {
             next_assignee(&agents, Some(&AgentId::me())),
             Some("architect".into())
         );
+    }
+
+    #[test]
+    fn repos_come_from_config_in_order() {
+        let c = serde_json::json!({ "repos": [{ "id": "app", "path": "." }, { "id": "web", "path": "w" }] });
+        assert_eq!(config_repos(&c), [RepoId::from("app"), RepoId::from("web")]);
+        assert!(config_repos(&serde_json::json!({})).is_empty());
     }
 
     #[test]

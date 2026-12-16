@@ -13,8 +13,8 @@ use gpui::{
 };
 use gpui_component::input::{InputEvent, InputState};
 use pabrica_core::{
-    Agent, BoardFilter, BoardSnapshot, Command, EngineHandle, Reply, Resolution, RowId, RowKind,
-    RowPatch, RowView, TaskId, TaskPatch, TaskStatus, TaskView, Topics,
+    Agent, BoardFilter, BoardSnapshot, Command, EngineHandle, NewRow, Reply, RepoId, Resolution,
+    RowId, RowKind, RowPatch, RowView, TaskId, TaskPatch, TaskStatus, TaskView, Topics,
 };
 
 use crate::detail::{DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_WI};
@@ -47,6 +47,9 @@ pub struct BoardView {
     form: Option<Form>,
     /// The kind a quick-added row gets without a `kind:` prefix.
     new_row_kind: RowKind,
+    /// Repos from config, for the new-row form, and the one picked there.
+    repos: Vec<RepoId>,
+    new_row_repo: Option<RepoId>,
     search: Option<Entity<InputState>>,
     /// Saved filter text to put in the search box on the next render.
     restore_text: Option<String>,
@@ -93,6 +96,8 @@ impl BoardView {
             detail: None,
             form: None,
             new_row_kind: RowKind::Feature,
+            repos: Vec::new(),
+            new_row_repo: None,
             search: None,
             restore_text: None,
             save_filter: None,
@@ -147,17 +152,18 @@ impl BoardView {
             .position(|r| &r.row.id == id)
     }
 
-    /// Restores `ui.board.filters` from config, unless you have filtered already.
+    /// Reads config: the repos for the new-row form, and `ui.board.filters` unless you filtered already.
     fn load_saved_filter(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
             let Ok(Reply::Config(config)) = engine.call(Command::ConfigGet).await else {
                 return;
             };
-            let Some(saved) = saved_filter(&config) else {
-                return;
-            };
+            let repos = nav::config_repos(&config);
+            let saved = saved_filter(&config).unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
+                this.new_row_repo = repos.first().cloned();
+                this.repos = repos;
                 if this.filter.is_empty() && !saved.is_empty() {
                     this.restore_text = saved.text.clone();
                     this.filter = saved;
@@ -356,7 +362,13 @@ impl BoardView {
         let text = form.input.read(cx).value().to_string();
         match form.kind.clone() {
             FormKind::Row => match nav::parse_new_row(&text, self.new_row_kind) {
-                Some(row) => self.send(vec![Command::RowCreate(row)], "Row added", cx),
+                Some(row) => {
+                    let row = NewRow {
+                        repo: row.repo.or_else(|| self.new_row_repo.clone()),
+                        ..row
+                    };
+                    self.send(vec![Command::RowCreate(row)], "Row added", cx)
+                }
                 None => self.form = Some(form),
             },
             FormKind::Task(row) => match nav::parse_new_task(&text, row, &self.agents) {

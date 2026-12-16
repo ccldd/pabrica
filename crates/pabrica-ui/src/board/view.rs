@@ -174,6 +174,27 @@ fn form_bar(
             };
             bar = bar.child(b);
         }
+        if !this.repos.is_empty() {
+            bar = bar.child(
+                div()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child("in"),
+            );
+            let picks = std::iter::once(None).chain(this.repos.iter().cloned().map(Some));
+            for (i, repo) in picks.enumerate() {
+                let label = repo.as_ref().map_or("No repo".to_owned(), |r| r.0.clone());
+                let on = this.new_row_repo == repo;
+                let b = Button::new(("repo", i))
+                    .label(label)
+                    .xsmall()
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.new_row_repo = repo.clone();
+                        cx.notify();
+                    }));
+                bar = bar.child(if on { b.primary() } else { b.ghost() });
+            }
+        }
     }
     bar.child(div().flex_1().child(Input::new(&input).small()))
         .child(
