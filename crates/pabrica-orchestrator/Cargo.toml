@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+anyhow.workspace = true
 pabrica-core.workspace = true
 pabrica-store.workspace = true
 pabrica-config.workspace = true
@@ -16,6 +17,7 @@ chrono.workspace = true
 flume.workspace = true
 futures.workspace = true
 notify-rust.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

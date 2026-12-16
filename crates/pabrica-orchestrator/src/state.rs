@@ -89,6 +89,8 @@ pub struct State {
     pub snoozed: HashMap<NotificationId, Timestamp>,
     /// Model per task kind for dynamic agents.
     pub models: std::collections::BTreeMap<TaskKind, String>,
+    /// PRs already asked to leave draft, so a second request is a no-op.
+    pub marked_ready: HashSet<PrRef>,
     pub last_toast: HashMap<RowId, Timestamp>,
     next_seq: u64,
     pub out: Outbox,
@@ -148,6 +150,7 @@ impl State {
             unlinked: HashMap::new(),
             snoozed: HashMap::new(),
             models: Default::default(),
+            marked_ready: Default::default(),
             last_toast: HashMap::new(),
             // Transcript sequence numbers stay increasing across restarts.
             next_seq: now.timestamp_micros().max(0) as u64,
@@ -197,13 +200,7 @@ impl State {
 
     fn trim_history(&mut self, now: Timestamp, days: i64) {
         let cutoff = now - chrono::Duration::days(days);
-        let (keep, drop): (Vec<_>, Vec<_>) = std::mem::take(&mut self.history)
-            .into_iter()
-            .partition(|h| h.visited_at >= cutoff || self.pinned.contains(&h.target));
-        self.history = keep;
-        self.out
-            .changes
-            .extend(drop.into_iter().map(|h| Change::DeleteHistory(h.id)));
+        self.clear_history(Some(cutoff));
     }
 
     /// Sessions cut off by a restart: resume the ones Claude can pick up, requeue the rest.
@@ -603,13 +600,13 @@ impl State {
                     s.cwd = old.cwd;
                     s.context_tokens = old.context_tokens;
                     s.context_limit = old.context_limit;
-                    let p = self.task_prompt(&row, &task);
+                    let p = with_note(self.task_prompt(&row, &task), pending);
                     (s, claude, p)
                 }
             }
             SessionPlan::Fresh => {
                 let s = self.new_session(&task, a, now);
-                (s, None, self.task_prompt(&row, &task))
+                (s, None, with_note(self.task_prompt(&row, &task), pending))
             }
         };
         match self.sessions.iter_mut().find(|s| s.id == session.id) {
@@ -817,8 +814,13 @@ impl State {
                 }
                 Reply::Ok
             }
-            TaskReopen { id, .. } => {
+            TaskReopen { id, note } => {
                 self.move_task(&id, TaskStatus::Waiting, TransitionCause::Reopen, now)?;
+                // "Send back": the agent picks the work up again with my note.
+                if let Some(n) = note.filter(|n| !n.trim().is_empty()) {
+                    self.pending_prompt
+                        .insert(id, format!("Sent back for more work: {n}"));
+                }
                 Reply::Ok
             }
             TaskComplete {
@@ -1055,15 +1057,7 @@ impl State {
                 Reply::Ok
             }
             HistoryClear { before } => {
-                let (keep, drop): (Vec<_>, Vec<_>) = std::mem::take(&mut self.history)
-                    .into_iter()
-                    .partition(|h| {
-                        self.pinned.contains(&h.target) || before.is_some_and(|b| h.visited_at >= b)
-                    });
-                self.history = keep;
-                self.out
-                    .changes
-                    .extend(drop.into_iter().map(|h| Change::DeleteHistory(h.id)));
+                self.clear_history(before);
                 self.out.events.push(Event::changed(Topic::History, vec![]));
                 Reply::Ok
             }
@@ -1280,8 +1274,9 @@ impl State {
     fn mark_ready(&mut self, row: &RowId) {
         if let Ok(r) = self.row(row)
             && let Some(pr) = r.pr.clone()
-            && self.pr_snapshot(&pr).is_none_or(|p| p.draft)
+            && self.needs_mark_ready(&pr)
         {
+            self.marked_ready.insert(pr.clone());
             self.out
                 .effects
                 .push(Effect::Provider(ProviderAction::MarkReady(pr)));
@@ -1640,5 +1635,33 @@ impl State {
             .cloned()
             .collect();
         pabrica_agents::task_prompt(row, task, &arts, &decs)
+    }
+}
+
+impl State {
+    /// Drops history before `before` (all of it when `None`), keeping pinned items.
+    fn clear_history(&mut self, before: Option<Timestamp>) {
+        let pinned = self.pinned.clone();
+        self.history
+            .retain(|h| pinned.contains(&h.target) || before.is_some_and(|b| h.visited_at >= b));
+        self.out.changes.push(Change::ClearHistory {
+            before,
+            keep: pinned,
+        });
+    }
+}
+
+impl State {
+    /// False once the PR is out of draft or we already asked; marking ready twice is a no-op.
+    pub fn needs_mark_ready(&self, pr: &PrRef) -> bool {
+        !self.marked_ready.contains(pr) && self.pr_snapshot(pr).is_none_or(|p| p.draft)
+    }
+}
+
+/// Appends a note for the agent to a fresh prompt.
+fn with_note(prompt: String, note: Option<String>) -> String {
+    match note {
+        Some(n) => format!("{prompt}\n\n{n}"),
+        None => prompt,
     }
 }

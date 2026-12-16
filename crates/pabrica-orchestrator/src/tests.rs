@@ -1,0 +1,925 @@
+//! Engine tests with fakes for every dependency. No window, network or `claude` binary.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::TimeZone;
+use pabrica_agents::{
+    AgentControl, AgentDriver, AgentError, AgentEvent, SessionHandle, SessionSpec,
+};
+use pabrica_config::{Config, ConfigApi, ConfigChange, ConfigError, RepoConfig};
+use pabrica_core::*;
+use pabrica_integrations::{Provider, ProviderAction, ProviderError, Tracked};
+
+use crate::*;
+
+// ---- fakes ----
+
+struct TestConfig(Mutex<Arc<Config>>);
+
+#[async_trait]
+impl ConfigApi for TestConfig {
+    fn current(&self) -> Arc<Config> {
+        self.0.lock().unwrap().clone()
+    }
+    async fn patch(&self, _patch: serde_json::Value) -> Result<Arc<Config>, ConfigError> {
+        Ok(self.current())
+    }
+    fn watch(&self) -> flume::Receiver<ConfigChange> {
+        flume::unbounded().1
+    }
+    fn problems(&self) -> Vec<ConfigProblem> {
+        vec![]
+    }
+}
+
+struct Live {
+    spec: SessionSpec,
+    events: flume::Sender<AgentEvent>,
+    controls: flume::Receiver<AgentControl>,
+}
+
+/// A driver whose sessions stay open until the test says otherwise.
+#[derive(Clone, Default)]
+struct LiveDriver(Arc<Mutex<Vec<Live>>>);
+
+impl LiveDriver {
+    fn count(&self) -> usize {
+        self.0.lock().unwrap().len()
+    }
+    fn spec(&self, n: usize) -> SessionSpec {
+        self.0.lock().unwrap()[n].spec.clone()
+    }
+    fn emit(&self, n: usize, ev: AgentEvent) {
+        let _ = self.0.lock().unwrap()[n].events.send(ev);
+    }
+    fn controls(&self, n: usize) -> Vec<AgentControl> {
+        self.0.lock().unwrap()[n].controls.drain().collect()
+    }
+    fn task_of(&self, n: usize) -> TaskId {
+        let spec = self.spec(n);
+        let id = spec
+            .env
+            .iter()
+            .find(|(k, _)| k == "PABRICA_TASK_ID")
+            .map(|(_, v)| v.clone())
+            .unwrap();
+        TaskId(id)
+    }
+}
+
+#[async_trait]
+impl AgentDriver for LiveDriver {
+    async fn start(&self, spec: SessionSpec) -> Result<SessionHandle, AgentError> {
+        let (etx, erx) = flume::unbounded();
+        let (ctx, crx) = flume::unbounded();
+        self.0.lock().unwrap().push(Live {
+            spec,
+            events: etx,
+            controls: crx,
+        });
+        Ok(SessionHandle {
+            events: erx,
+            control: ctx,
+        })
+    }
+}
+
+#[derive(Default)]
+struct FakeWorkspaces {
+    removed: Mutex<Vec<RowId>>,
+}
+
+#[async_trait]
+impl Workspaces for Arc<FakeWorkspaces> {
+    async fn ensure(
+        &self,
+        row: &Row,
+        repo: Option<&RepoConfig>,
+    ) -> Result<Workspace, WorkspaceError> {
+        Ok(Workspace {
+            path: format!("/ws/{}", row_slug(row)).into(),
+            branch: repo.map(|_| format!("pabrica/{}", row_slug(row))),
+        })
+    }
+    async fn remove(&self, row: &Row, _repo: Option<&RepoConfig>) -> Result<(), WorkspaceError> {
+        self.removed.lock().unwrap().push(row.id.clone());
+        Ok(())
+    }
+}
+
+#[derive(Clone, Default)]
+struct FakeProvider {
+    details: Arc<Mutex<HashMap<PrRef, PrDetail>>>,
+    actions: Arc<Mutex<Vec<ProviderAction>>>,
+}
+
+#[async_trait]
+impl Provider for FakeProvider {
+    fn id(&self) -> ProviderId {
+        "github:github.com".into()
+    }
+    async fn identity(&self) -> Result<Identity, ProviderError> {
+        Ok(Identity {
+            provider: self.id(),
+            login: "ccldd".into(),
+            display_name: None,
+        })
+    }
+    async fn poll(&self, _t: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        Ok(vec![])
+    }
+    async fn pr_detail(&self, pr: &PrRef, _fresh: bool) -> Result<PrDetail, ProviderError> {
+        self.details
+            .lock()
+            .unwrap()
+            .get(pr)
+            .cloned()
+            .ok_or_else(|| ProviderError::NotFound(pr.to_string()))
+    }
+    async fn work_item_detail(
+        &self,
+        wi: &WorkItemRef,
+        _fresh: bool,
+    ) -> Result<WorkItemDetail, ProviderError> {
+        Err(ProviderError::NotFound(wi.to_string()))
+    }
+    async fn search(&self, _q: &str) -> Result<Vec<RemoteHit>, ProviderError> {
+        Ok(vec![])
+    }
+    async fn act(&self, action: ProviderAction) -> Result<(), ProviderError> {
+        self.actions.lock().unwrap().push(action);
+        Ok(())
+    }
+    fn rate(&self) -> RateState {
+        RateState::default()
+    }
+}
+
+fn t0() -> Timestamp {
+    chrono::Utc.with_ymd_and_hms(2026, 12, 16, 9, 0, 0).unwrap()
+}
+
+fn pr_ref() -> PrRef {
+    PrRef {
+        provider: "github:github.com".into(),
+        repo: "o/app".into(),
+        number: 7,
+    }
+}
+
+fn detail(state: PrState, branch: &str, body: &str) -> PrDetail {
+    PrDetail {
+        snapshot: PrSnapshot {
+            pr: pr_ref(),
+            title: "Login fix".into(),
+            state,
+            draft: false,
+            mergeable: Mergeable::Mergeable,
+            review: ReviewDecision::Approved,
+            checks: CheckRollup::Success,
+            head_sha: "abc".into(),
+            head_branch: branch.into(),
+            base_branch: "main".into(),
+            open_threads: 0,
+            updated_at: t0(),
+            url: "https://github.com/o/app/pull/7".into(),
+        },
+        author: "sam".into(),
+        body_md: body.into(),
+        checks: vec![],
+        threads: vec![],
+        comments: vec![],
+        labels: vec![],
+        from_cache: false,
+    }
+}
+
+// ---- harness ----
+
+struct H {
+    engine: EngineHandle,
+    events_in: flume::Sender<Vec<IntegrationEvent>>,
+    events: flume::Receiver<Event>,
+    driver: LiveDriver,
+    ws: Arc<FakeWorkspaces>,
+    provider: FakeProvider,
+    notifier: Arc<RecordingNotifier>,
+    clock: Arc<FakeClock>,
+}
+
+fn config() -> Config {
+    let mut c = Config::default();
+    c.repos.push(RepoConfig {
+        id: "app".into(),
+        path: "/repo".into(),
+        default_branch: Some("main".into()),
+        isolation: Default::default(),
+    });
+    c
+}
+
+impl H {
+    fn new() -> Self {
+        Self::with(
+            Arc::new(MemoryStore::new()),
+            LiveDriver::default(),
+            config(),
+        )
+    }
+
+    fn with(store: Arc<MemoryStore>, driver: LiveDriver, cfg: Config) -> Self {
+        let ws = Arc::new(FakeWorkspaces::default());
+        let provider = FakeProvider::default();
+        let notifier = Arc::new(RecordingNotifier::default());
+        let clock = Arc::new(FakeClock::new(t0()));
+        let running = Engine::spawn(EngineDeps {
+            store: store.clone(),
+            config: Arc::new(TestConfig(Mutex::new(Arc::new(cfg)))),
+            providers: vec![Arc::new(provider.clone())],
+            driver: Arc::new(driver.clone()),
+            workspaces: Arc::new(ws.clone()),
+            clock: clock.clone(),
+            notifier: notifier.clone(),
+            autostart: Arc::new(MemoryAutostart::default()),
+            secrets: None,
+            themes: None,
+            options: EngineOptions {
+                tick: Duration::from_secs(3600),
+                poll_every: None,
+                data_dir: std::env::temp_dir(),
+            },
+        });
+        let events = running.handle.subscribe(Topics::all());
+        Self {
+            engine: running.handle,
+            events_in: running.integration_events,
+            events,
+            driver,
+            ws,
+            provider,
+            notifier,
+            clock,
+        }
+    }
+
+    async fn call(&self, c: Command) -> Reply {
+        self.engine.call(c).await.unwrap()
+    }
+
+    async fn board(&self) -> BoardSnapshot {
+        match self
+            .call(Command::BoardGet {
+                filter: BoardFilter {
+                    include_closed: true,
+                    ..Default::default()
+                },
+            })
+            .await
+        {
+            Reply::Board(b) => b,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn tasks(&self) -> Vec<Task> {
+        self.board()
+            .await
+            .rows
+            .into_iter()
+            .flat_map(|r| r.tasks.into_iter().map(|t| t.task))
+            .collect()
+    }
+
+    async fn task(&self, id: &TaskId) -> Task {
+        self.tasks()
+            .await
+            .into_iter()
+            .find(|t| &t.id == id)
+            .unwrap()
+    }
+
+    async fn notifications(&self) -> Vec<Notification> {
+        match self
+            .call(Command::NotificationList {
+                unread_only: false,
+                limit: 100,
+            })
+            .await
+        {
+            Reply::Notifications(n) => n,
+            r => panic!("{r:?}"),
+        }
+    }
+
+    async fn feature(&self, title: &str) -> RowId {
+        let mut n = NewRow::new(RowKind::Feature, title);
+        n.repo = Some("app".into());
+        match self.call(Command::RowCreate(n)).await {
+            Reply::Created { id } => RowId(id),
+            r => panic!("{r:?}"),
+        }
+    }
+
+    /// Waits until the engine has started `n` sessions in total.
+    async fn sessions(&self, n: usize) {
+        self.until(|| async { self.driver.count() >= n }).await;
+    }
+
+    async fn until<F, Fut>(&self, mut f: F)
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = bool>,
+    {
+        for _ in 0..300 {
+            if f().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let b = self.board().await;
+        let t: Vec<_> = b
+            .rows
+            .iter()
+            .flat_map(|r| {
+                r.tasks
+                    .iter()
+                    .map(|t| (t.task.kind, t.task.status, t.task.resolution))
+            })
+            .collect();
+        panic!(
+            "timed out; rows open {:?}, tasks {t:?}",
+            b.rows.iter().map(|r| r.row.is_open()).collect::<Vec<_>>()
+        );
+    }
+
+    async fn status_is(&self, id: &TaskId, s: TaskStatus) {
+        self.until(|| async { self.task(id).await.status == s })
+            .await;
+    }
+
+    fn integrate(&self, kind: EventKind) {
+        let ev = IntegrationEvent::new(EntityRef::Pr(pr_ref()), kind, self.clock.now());
+        self.events_in.send(vec![ev]).unwrap();
+    }
+
+    /// Plays the agent of session `n`: starts, then reports done through the API.
+    async fn finish(&self, n: usize) {
+        self.driver.emit(
+            n,
+            AgentEvent::Started {
+                claude_session_id: format!("claude-{n}"),
+            },
+        );
+        let id = self.driver.task_of(n);
+        self.call(Command::TaskComplete {
+            id: id.clone(),
+            summary: format!("did {n}"),
+            artifacts: vec![],
+        })
+        .await;
+    }
+}
+
+// ---- tests ----
+
+#[tokio::test]
+async fn a_feature_runs_research_to_human_review_unattended() {
+    let h = H::new();
+    let row = h.feature("Export to CSV").await;
+    for n in 0..5 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    let tasks = h.tasks().await;
+    let human = tasks
+        .iter()
+        .find(|t| t.kind == TaskKind::HumanReview)
+        .unwrap();
+    h.status_is(&human.id, TaskStatus::Blocked).await;
+    assert_eq!(h.driver.count(), 5, "no session for the human task");
+    let kinds: Vec<TaskKind> = (0..5)
+        .map(|n| {
+            let id = h.driver.task_of(n);
+            tasks.iter().find(|t| t.id == id).unwrap().kind
+        })
+        .collect();
+    use TaskKind::*;
+    assert_eq!(kinds, [Research, Plan, Develop, Review, Test]);
+    // Later phases see what earlier ones left behind.
+    assert!(h.driver.spec(1).prompt.contains("did 0"));
+    // One worktree branch for the row, recorded on it.
+    let b = h.board().await;
+    assert!(
+        b.rows[0]
+            .row
+            .branch
+            .as_deref()
+            .unwrap()
+            .starts_with("pabrica/export-to-csv")
+    );
+    assert!(
+        h.driver
+            .spec(2)
+            .cwd
+            .to_string_lossy()
+            .contains("export-to-csv")
+    );
+    let n = h.notifications().await;
+    assert!(
+        n.iter()
+            .any(|n| n.kind == NotificationKind::HumanReviewReady
+                && n.target == Some(EntityRef::Task(human.id.clone())))
+    );
+    assert_eq!(b.rows[0].row.id, row);
+}
+
+#[tokio::test]
+async fn focus_and_wip_hold_across_rows() {
+    let mut cfg = config();
+    cfg.orchestrator.max_active_rows = 1;
+    let h = H::with(Arc::new(MemoryStore::new()), LiveDriver::default(), cfg);
+    h.feature("first").await;
+    h.feature("second").await;
+    h.sessions(1).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(h.driver.count(), 1, "the second row waits for focus");
+    // Finishing research keeps the top row first: its plan starts, not the second row.
+    h.finish(0).await;
+    h.sessions(2).await;
+    let t = h.task(&h.driver.task_of(1)).await;
+    assert_eq!(t.kind, TaskKind::Plan);
+}
+
+#[tokio::test]
+async fn a_silent_turn_blocks_on_me_and_my_reply_resumes_it() {
+    let h = H::new();
+    h.feature("q").await;
+    h.sessions(1).await;
+    let id = h.driver.task_of(0);
+    h.driver.emit(
+        0,
+        AgentEvent::Started {
+            claude_session_id: "c0".into(),
+        },
+    );
+    h.driver.emit(
+        0,
+        AgentEvent::TurnEnded {
+            is_error: false,
+            last_text: "Which auth library?".into(),
+        },
+    );
+    h.status_is(&id, TaskStatus::Blocked).await;
+    let t = h.task(&id).await;
+    assert_eq!(
+        t.block,
+        Some(BlockReason::Question {
+            text: "Which auth library?".into()
+        })
+    );
+    assert!(
+        h.notifications()
+            .await
+            .iter()
+            .any(|n| n.kind == NotificationKind::AgentQuestion)
+    );
+    h.call(Command::TaskReply {
+        id: id.clone(),
+        text: "Use oauth2".into(),
+    })
+    .await;
+    assert_eq!(h.task(&id).await.status, TaskStatus::InProgress);
+    // The answer went to the live session, and no new session was started.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        h.driver
+            .controls(0)
+            .iter()
+            .any(|c| matches!(c, AgentControl::UserMessage(text) if text.contains("oauth2")))
+    );
+    assert_eq!(h.driver.count(), 1);
+    let n = h.notifications().await;
+    assert!(
+        n.iter()
+            .all(|n| n.resolved_at.is_some() || n.kind != NotificationKind::AgentQuestion)
+    );
+}
+
+#[tokio::test]
+async fn permission_requests_block_and_allow_resumes() {
+    let h = H::new();
+    h.feature("p").await;
+    h.sessions(1).await;
+    let id = h.driver.task_of(0);
+    h.driver.emit(
+        0,
+        AgentEvent::PermissionRequest {
+            request_id: "r1".into(),
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "npm install"}),
+        },
+    );
+    h.status_is(&id, TaskStatus::Blocked).await;
+    let n = h.notifications().await;
+    let ask = n
+        .iter()
+        .find(|n| n.kind == NotificationKind::AgentPermission)
+        .unwrap();
+    assert!(ask.title.contains("npm install"));
+    // Pressing Allow on the toast runs its command.
+    let allow = ask.actions.iter().find(|a| a.label == "Allow").unwrap();
+    h.call(allow.command.clone()).await;
+    assert_eq!(h.task(&id).await.status, TaskStatus::InProgress);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        h.driver
+            .controls(0)
+            .contains(&AgentControl::PermissionReply {
+                request_id: "r1".into(),
+                allow: true,
+                note: None
+            })
+    );
+    // The slot was not given away: still one session.
+    assert_eq!(h.driver.count(), 1);
+}
+
+#[tokio::test]
+async fn a_crash_retries_once_with_resume_then_blocks() {
+    let h = H::new();
+    h.feature("crash").await;
+    h.sessions(1).await;
+    let id = h.driver.task_of(0);
+    h.driver.emit(
+        0,
+        AgentEvent::Started {
+            claude_session_id: "c0".into(),
+        },
+    );
+    h.driver.emit(0, AgentEvent::Exited { code: Some(1) });
+    h.sessions(2).await;
+    assert_eq!(h.driver.spec(1).resume.as_deref(), Some("c0"));
+    assert_eq!(h.driver.task_of(1), id);
+    h.driver.emit(1, AgentEvent::Exited { code: Some(1) });
+    h.status_is(&id, TaskStatus::Blocked).await;
+    assert!(matches!(
+        h.task(&id).await.block,
+        Some(BlockReason::AgentFailed { .. })
+    ));
+    assert!(
+        h.notifications()
+            .await
+            .iter()
+            .any(|n| n.kind == NotificationKind::AgentFailed && n.level == Level::Warning)
+    );
+}
+
+#[tokio::test]
+async fn repeat_ci_failures_make_one_task() {
+    let h = H::new();
+    // Paused, so the repair task stays Waiting and can be superseded.
+    h.call(Command::OrchestratorPause).await;
+    let row = h.feature("ci").await;
+    h.call(Command::RowUpdate {
+        id: row,
+        patch: RowPatch {
+            pr: Some(Some(pr_ref())),
+            ..Default::default()
+        },
+    })
+    .await;
+    let fail = EventKind::CiFailed {
+        head_sha: "abc".into(),
+        checks: vec!["build".into()],
+    };
+    h.integrate(fail.clone());
+    h.integrate(fail);
+    h.call(Command::Version).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let n = h
+        .tasks()
+        .await
+        .iter()
+        .filter(|t| t.kind == TaskKind::FixCi)
+        .count();
+    assert_eq!(n, 1);
+    // A green commit supersedes the repair nobody started.
+    h.integrate(EventKind::CiPassed {
+        head_sha: "def".into(),
+    });
+    h.until(|| async {
+        h.tasks()
+            .await
+            .iter()
+            .any(|t| t.kind == TaskKind::FixCi && t.resolution == Some(Resolution::Superseded))
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn merge_waits_for_confirm_then_cleanup_closes_the_row() {
+    let h = H::new();
+    let row = h.feature("merge me").await;
+    h.provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(pr_ref(), detail(PrState::Open, "x", ""));
+    h.call(Command::RowUpdate {
+        id: row.clone(),
+        patch: RowPatch {
+            pr: Some(Some(pr_ref())),
+            ..Default::default()
+        },
+    })
+    .await;
+    // Close the pipeline by hand so only the merge flow is left.
+    for t in h.tasks().await {
+        let _ = h
+            .engine
+            .call(Command::TaskClose {
+                id: t.id,
+                resolution: Resolution::Done,
+                note: None,
+            })
+            .await;
+    }
+    let base = h.driver.count();
+    // Past the 30 s window that groups toasts for one row.
+    h.clock.advance(chrono::Duration::seconds(31));
+    h.integrate(EventKind::PrMergeReady {
+        head_sha: "abc".into(),
+    });
+    h.until(|| async {
+        h.tasks()
+            .await
+            .iter()
+            .any(|t| t.kind == TaskKind::Merge && t.status == TaskStatus::Blocked)
+    })
+    .await;
+    let n = h.notifications().await;
+    let ready = n
+        .iter()
+        .find(|n| n.kind == NotificationKind::MergeReady)
+        .unwrap();
+    h.until(|| async { h.notifier.shown().iter().any(|s| s.id == ready.id) })
+        .await;
+    // Merge from the toast: the engine asks for a confirmation first.
+    let merge = ready.actions.iter().find(|a| a.label == "Merge").unwrap();
+    let engine = h.engine.clone();
+    let cmd = merge.command.clone();
+    let pending = tokio::spawn(async move { engine.call(cmd).await });
+    let confirm = loop {
+        if let Ok(Event::ConfirmRequest { id, .. }) = h.events.recv_async().await {
+            break id;
+        }
+    };
+    assert!(h.provider.actions.lock().unwrap().is_empty());
+    h.provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(pr_ref(), detail(PrState::Merged, "x", ""));
+    h.call(Command::AppConfirm {
+        id: confirm,
+        allow: true,
+    })
+    .await;
+    assert_eq!(pending.await.unwrap(), Ok(Reply::Ok));
+    assert!(matches!(
+        h.provider.actions.lock().unwrap()[0],
+        ProviderAction::Merge { .. }
+    ));
+    // Merged: the merge task closes and an agent gets the cleanup.
+    h.sessions(base + 1).await;
+    let cleanup = h.driver.task_of(base);
+    assert_eq!(h.task(&cleanup).await.kind, TaskKind::CleanupMerged);
+    assert!(
+        h.tasks()
+            .await
+            .iter()
+            .any(|t| t.kind == TaskKind::Merge && t.resolution == Some(Resolution::Done))
+    );
+    h.finish(base).await;
+    h.until(|| async { !h.board().await.rows[0].row.is_open() })
+        .await;
+    h.until(|| async { h.ws.removed.lock().unwrap().contains(&row) })
+        .await;
+    assert!(
+        h.notifications()
+            .await
+            .iter()
+            .any(|n| n.kind == NotificationKind::RowClosed)
+    );
+}
+
+#[tokio::test]
+async fn closing_human_review_marks_the_pr_ready() {
+    let h = H::new();
+    let row = h.feature("ready").await;
+    h.call(Command::RowUpdate {
+        id: row,
+        patch: RowPatch {
+            pr: Some(Some(pr_ref())),
+            ..Default::default()
+        },
+    })
+    .await;
+    let human = h
+        .tasks()
+        .await
+        .into_iter()
+        .find(|t| t.kind == TaskKind::HumanReview)
+        .unwrap();
+    h.call(Command::TaskClose {
+        id: human.id,
+        resolution: Resolution::Done,
+        note: None,
+    })
+    .await;
+    h.until(|| async {
+        h.provider
+            .actions
+            .lock()
+            .unwrap()
+            .contains(&ProviderAction::MarkReady(pr_ref()))
+    })
+    .await;
+    // The board then sends `pr.mark_ready` too: no second call to the provider.
+    h.call(Command::PrMarkReady { pr: pr_ref() }).await;
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(h.provider.actions.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn review_requests_become_pr_review_rows_that_close_on_merge() {
+    let h = H::new();
+    h.provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(pr_ref(), detail(PrState::Open, "feat", "Implements AB#55"));
+    h.integrate(EventKind::ReviewRequested);
+    h.until(|| async { h.board().await.rows.len() == 1 }).await;
+    let row = h.board().await.rows.remove(0);
+    assert_eq!(row.row.kind, RowKind::PrReview);
+    assert_eq!(row.row.pr, Some(pr_ref()));
+    h.integrate(EventKind::PrMerged);
+    h.until(|| async { !h.board().await.rows[0].row.is_open() })
+        .await;
+}
+
+#[tokio::test]
+async fn a_pr_on_a_rows_branch_is_linked() {
+    let h = H::new();
+    h.feature("Branchy").await;
+    h.sessions(1).await;
+    let branch = h.board().await.rows[0].row.branch.clone().unwrap();
+    h.provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(pr_ref(), detail(PrState::Open, &branch, ""));
+    h.integrate(EventKind::PrOpened { draft: true });
+    h.until(|| async { h.board().await.rows[0].row.pr == Some(pr_ref()) })
+        .await;
+}
+
+#[tokio::test]
+async fn sessions_resume_after_a_restart() {
+    let store = Arc::new(MemoryStore::new());
+    let driver = LiveDriver::default();
+    let h = H::with(store.clone(), driver.clone(), config());
+    h.feature("survive").await;
+    h.sessions(1).await;
+    let id = driver.task_of(0);
+    driver.emit(
+        0,
+        AgentEvent::Started {
+            claude_session_id: "claude-xyz".into(),
+        },
+    );
+    h.until(|| async {
+        store
+            .snapshot()
+            .sessions
+            .iter()
+            .any(|s| s.claude_session_id.as_deref() == Some("claude-xyz"))
+    })
+    .await;
+    // Kill the engine mid-session.
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let h2 = H::with(store.clone(), driver.clone(), config());
+    h2.sessions(2).await;
+    let spec = driver.spec(1);
+    assert_eq!(spec.resume.as_deref(), Some("claude-xyz"));
+    assert_eq!(spec.prompt, "Continue where you stopped.");
+    assert_eq!(driver.task_of(1), id);
+    assert_eq!(h2.task(&id).await.status, TaskStatus::InProgress);
+}
+
+#[tokio::test]
+async fn reminders_fire_once_even_after_a_restart() {
+    let store = Arc::new(MemoryStore::new());
+    let h = H::with(store.clone(), LiveDriver::default(), config());
+    let at = t0() + chrono::Duration::minutes(5);
+    h.call(Command::TodoCreate(NewTodo {
+        title: "Send KPIs".into(),
+        body_md: String::new(),
+        due_at: None,
+        links: vec![],
+        reminders: vec![ReminderWhen::At { at }],
+    }))
+    .await;
+    assert!(h.notifications().await.is_empty());
+    h.clock.advance(chrono::Duration::minutes(6));
+    h.call(Command::Version).await;
+    let n = h.notifications().await;
+    assert_eq!(n.len(), 1);
+    assert_eq!(n[0].kind, NotificationKind::Reminder);
+    h.until(|| async { h.notifier.shown().len() == 1 }).await;
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let h2 = H::with(store, LiveDriver::default(), config());
+    h2.clock.advance(chrono::Duration::minutes(10));
+    h2.call(Command::Version).await;
+    assert_eq!(h2.notifications().await.len(), 1);
+}
+
+#[tokio::test]
+async fn history_folds_quick_revisits_and_keeps_pins() {
+    let h = H::new();
+    let row = h.feature("visited").await;
+    let target = EntityRef::Row(row);
+    for _ in 0..2 {
+        h.call(Command::HistoryRecord {
+            target: target.clone(),
+        })
+        .await;
+    }
+    h.clock.advance(chrono::Duration::minutes(2));
+    h.call(Command::HistoryRecord {
+        target: target.clone(),
+    })
+    .await;
+    let list = match h
+        .call(Command::HistoryList {
+            filter: HistoryFilter::default(),
+        })
+        .await
+    {
+        Reply::History(l) => l,
+        r => panic!("{r:?}"),
+    };
+    assert_eq!(list.len(), 2);
+    assert_eq!(list[0].title, "visited");
+    h.call(Command::HistoryPin {
+        target: target.clone(),
+        pinned: true,
+    })
+    .await;
+    h.call(Command::HistoryClear { before: None }).await;
+    match h.call(Command::HistoryRecent { limit: 15 }).await {
+        Reply::Recent(r) => assert!(r[0].pinned),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[tokio::test]
+async fn pause_stops_new_work() {
+    let h = H::new();
+    h.call(Command::OrchestratorPause).await;
+    h.feature("held").await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert_eq!(h.driver.count(), 0);
+    h.call(Command::OrchestratorResume).await;
+    h.sessions(1).await;
+}
+
+#[tokio::test]
+async fn send_back_reopens_with_my_note() {
+    let h = H::new();
+    h.feature("again").await;
+    h.sessions(1).await;
+    h.finish(0).await;
+    h.sessions(2).await;
+    let research = h.driver.task_of(0);
+    h.call(Command::TaskReopen {
+        id: research.clone(),
+        note: Some("cover the edge cases".into()),
+    })
+    .await;
+    // The one architect is on the plan; research goes next once it is free.
+    h.finish(1).await;
+    h.until(|| async { (2..h.driver.count()).any(|n| h.driver.task_of(n) == research) })
+        .await;
+    let n = (2..h.driver.count())
+        .find(|&n| h.driver.task_of(n) == research)
+        .unwrap();
+    assert!(h.driver.spec(n).prompt.contains("cover the edge cases"));
+}

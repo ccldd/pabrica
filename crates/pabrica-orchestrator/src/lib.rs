@@ -2,6 +2,7 @@
 //!
 //! Owned by stream S8. See `docs/specs/orchestrator.md`, `notifications.md` and `history.md`.
 
+mod app;
 mod autostart;
 mod clock;
 mod engine;
@@ -10,13 +11,19 @@ mod notifications;
 mod notifier;
 mod persist;
 mod scheduler;
+mod sqlite;
 mod state;
 mod workspace;
 
+pub use app::{App, start as start_app};
 pub use autostart::*;
 pub use clock::*;
 pub use engine::*;
 pub use notifier::*;
 pub use persist::*;
 pub use scheduler::*;
+pub use sqlite::*;
 pub use workspace::*;
+
+#[cfg(test)]
+mod tests;

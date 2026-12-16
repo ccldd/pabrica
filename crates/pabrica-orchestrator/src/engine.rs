@@ -579,7 +579,15 @@ impl Core {
                 self.fetch_pr(pr, true, None);
                 Ok(Reply::Ok)
             }
-            PrMarkReady { pr } => return self.act(ProviderAction::MarkReady(pr), reply, None),
+            PrMarkReady { pr } => {
+                // The UI sends `task.close` then `pr.mark_ready`; the second must not act again.
+                if !self.state.needs_mark_ready(&pr) {
+                    Ok(Reply::Ok)
+                } else {
+                    self.state.marked_ready.insert(pr.clone());
+                    return self.act(ProviderAction::MarkReady(pr), reply, None);
+                }
+            }
             PrMerge { pr, method } => {
                 // Only the human merges (D11): every merge waits for an `app.confirm`.
                 let id = NotificationId::new().0;

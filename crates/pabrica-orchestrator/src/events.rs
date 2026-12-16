@@ -95,6 +95,9 @@ impl State {
             _ => return,
         };
         let me = self.me_on(&provider);
+        // Add follow-ups first: closing the merge task may otherwise close the row before cleanup exists.
+        let new = tasks_for_event(&row, &self.tasks, ev, &me);
+        self.add_tasks(new, now);
         match &ev.kind {
             EventKind::PrMerged => self.close_kind(row_id, TaskKind::Merge, Resolution::Done, now),
             EventKind::CiPassed { .. } => {
@@ -104,8 +107,6 @@ impl State {
             }
             _ => {}
         }
-        let new = tasks_for_event(&row, &self.tasks, ev, &me);
-        self.add_tasks(new, now);
         self.check_close(row_id, now);
     }
 
@@ -164,8 +165,16 @@ impl State {
     }
 
     /// Fresh PR detail: cache it, link it to a row, maybe track it, maybe close rows.
-    pub fn on_pr_detail(&mut self, d: PrDetail, now: Timestamp) {
+    pub fn on_pr_detail(&mut self, mut d: PrDetail, now: Timestamp) {
         let pr = d.snapshot.pr.clone();
+        // A cached read can lag a merge we already saw; never reopen the same commit.
+        if let Some(old) = self.pr_snapshot(&pr)
+            && old.is_done()
+            && !d.snapshot.is_done()
+            && old.head_sha == d.snapshot.head_sha
+        {
+            d.snapshot.state = old.state;
+        }
         match self.prs.iter_mut().find(|p| p.pr == pr) {
             Some(slot) => *slot = d.snapshot.clone(),
             None => self.prs.push(d.snapshot.clone()),

@@ -41,7 +41,11 @@ pub enum Change {
     Reminder(Reminder),
     DeleteReminder(ReminderId),
     History(HistoryEntry),
-    DeleteHistory(HistoryId),
+    /// History before `before` (all when `None`), except entries for `keep`.
+    ClearHistory {
+        before: Option<Timestamp>,
+        keep: Vec<EntityRef>,
+    },
     Notification(Notification),
     DeleteNotification(NotificationId),
     Pr(PrSnapshot),
@@ -114,7 +118,9 @@ impl EngineStore for MemoryStore {
                 Change::Reminder(x) => upsert(&mut s.reminders, x, |r| r.id.clone()),
                 Change::DeleteReminder(id) => s.reminders.retain(|t| t.id != id),
                 Change::History(x) => upsert(&mut s.history, x, |r| r.id.clone()),
-                Change::DeleteHistory(id) => s.history.retain(|t| t.id != id),
+                Change::ClearHistory { before, keep } => s.history.retain(|h| {
+                    keep.contains(&h.target) || before.is_some_and(|b| h.visited_at >= b)
+                }),
                 Change::Notification(x) => upsert(&mut s.notifications, x, |r| r.id.clone()),
                 Change::DeleteNotification(id) => s.notifications.retain(|t| t.id != id),
                 Change::Pr(x) => upsert(&mut s.prs, x, |r| r.pr.clone()),

@@ -1,0 +1,249 @@
+//! The engine's store port on S1's SQLite `Store`, and the PR snapshot store S3's poller uses.
+
+use async_trait::async_trait;
+use pabrica_core::*;
+use pabrica_integrations::SnapshotStore;
+use pabrica_integrations::ado::{SeenItem, WorkItemStore};
+use pabrica_store::{Store, StoreError};
+
+use crate::persist::{Change, EngineStore, Loaded, PersistError};
+use crate::state::kv;
+
+/// `Store` is synchronous, so every call runs on the blocking pool.
+#[derive(Clone)]
+pub struct SqliteEngineStore {
+    store: Store,
+    clock: std::sync::Arc<dyn crate::Clock>,
+}
+
+impl SqliteEngineStore {
+    pub fn new(store: Store, clock: std::sync::Arc<dyn crate::Clock>) -> Self {
+        Self { store, clock }
+    }
+
+    async fn blocking<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Store) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, PersistError> {
+        let s = self.store.clone();
+        tokio::task::spawn_blocking(move || f(&s))
+            .await
+            .map_err(|e| PersistError(e.to_string()))?
+            .map_err(|e| PersistError(e.to_string()))
+    }
+}
+
+fn load(s: &Store) -> Result<Loaded, StoreError> {
+    let board = s.load_board(true)?;
+    let mut sessions = board.sessions;
+    for live in s.live_sessions()? {
+        if !sessions.iter().any(|x| x.id == live.id) {
+            sessions.push(live);
+        }
+    }
+    let mut artifacts = Vec::new();
+    let mut decisions = Vec::new();
+    for r in &board.rows {
+        artifacts.extend(s.artifacts_for_row(&r.id)?);
+        decisions.extend(s.decisions_for_row(&r.id)?);
+    }
+    let views = s.todos(&TodoFilter {
+        include_done: true,
+        ..Default::default()
+    })?;
+    let mut todos = Vec::new();
+    let mut reminders = Vec::new();
+    for v in views {
+        todos.push(v.todo);
+        reminders.extend(v.reminders);
+    }
+    let history = s.history(&HistoryFilter {
+        limit: u32::MAX,
+        ..Default::default()
+    })?;
+    let mut kvs = std::collections::BTreeMap::new();
+    for key in [kv::PAUSED, kv::PINNED, kv::DND] {
+        if let Some(v) = s.kv_get::<serde_json::Value>(key)? {
+            kvs.insert(key.to_owned(), v);
+        }
+    }
+    Ok(Loaded {
+        rows: board.rows,
+        tasks: board.tasks,
+        sessions,
+        artifacts,
+        decisions,
+        todos,
+        reminders,
+        history,
+        notifications: s.notifications(true, u32::MAX)?,
+        prs: s.pr_snapshots()?,
+        work_items: s.work_item_snapshots()?,
+        kv: kvs,
+    })
+}
+
+fn apply(s: &Store, c: &Change) -> Result<(), StoreError> {
+    match c {
+        Change::Row(x) => s.upsert_row(x),
+        Change::Task(x) => s.upsert_task(x),
+        Change::Session(x) => s.upsert_session(x),
+        Change::Artifact(x) => s.upsert_artifact(x),
+        Change::Decision(x) => s.upsert_decision(x),
+        Change::Todo(x) => s.upsert_todo(x),
+        Change::DeleteTodo(id) => s.delete_todo(id).map(|_| ()),
+        Change::Reminder(x) => s.upsert_reminder(x),
+        Change::DeleteReminder(id) => s.delete_reminder(id).map(|_| ()),
+        Change::History(h) => s
+            .record_visit(&h.target, &h.title, h.subtitle.as_deref(), h.visited_at)
+            .map(|_| ()),
+        Change::ClearHistory { before, keep } => {
+            // The store keeps pinned targets itself; make sure it knows them.
+            for t in keep {
+                s.set_pinned(t, true, chrono::Utc::now())?;
+            }
+            s.clear_history(*before).map(|_| ())
+        }
+        Change::Notification(n) => s.upsert_notification(n),
+        Change::DeleteNotification(id) => s.delete_notification(id).map(|_| ()),
+        Change::Pr(p) => s.put_pr_snapshot(p),
+        Change::WorkItem(w) => s.put_work_item_snapshot(w),
+        Change::Kv(k, v) => s.kv_set(k, v),
+        Change::Transcript(id, ev) => s.append_session_event(id, ev),
+    }
+}
+
+#[async_trait]
+impl EngineStore for SqliteEngineStore {
+    async fn load(&self) -> Result<Loaded, PersistError> {
+        self.blocking(load).await
+    }
+
+    async fn apply(&self, changes: Vec<Change>) -> Result<(), PersistError> {
+        self.blocking(move |s| {
+            // Keep going past one bad write so the rest still land.
+            let mut first: Option<StoreError> = None;
+            for c in &changes {
+                if let Err(e) = apply(s, c) {
+                    tracing::warn!("store write failed: {e}");
+                    first.get_or_insert(e);
+                }
+            }
+            first.map_or(Ok(()), Err)
+        })
+        .await
+    }
+
+    async fn transcript(
+        &self,
+        session: &SessionId,
+        after: Option<u64>,
+    ) -> Result<Vec<AgentEventRecord>, PersistError> {
+        let id = session.clone();
+        self.blocking(move |s| s.session_events(&id, after, u32::MAX))
+            .await
+    }
+
+    async fn search(&self, q: &SearchQuery) -> Result<Option<Vec<SearchHit>>, PersistError> {
+        let (q, now) = (q.clone(), self.clock.now());
+        self.blocking(move |s| s.search(&q, now)).await.map(Some)
+    }
+}
+
+/// S3's poller keeps its last PR snapshots in the database.
+#[derive(Clone)]
+pub struct StoreSnapshots(pub Store);
+
+impl SnapshotStore for StoreSnapshots {
+    fn get(&self, pr: &PrRef) -> Option<PrSnapshot> {
+        self.0.pr_snapshot(pr).ok().flatten()
+    }
+
+    fn put(&self, snap: &PrSnapshot) {
+        if let Err(e) = self.0.put_pr_snapshot(snap) {
+            tracing::warn!("could not save the snapshot of {}: {e}", snap.pr);
+        }
+    }
+}
+
+/// What ADO last showed of each work item, kept across restarts so polls diff correctly.
+#[derive(Clone)]
+pub struct StoreWorkItems(pub Store);
+
+fn seen_key(wi: &WorkItemRef) -> String {
+    format!("ado.seen:{wi}")
+}
+
+impl WorkItemStore for StoreWorkItems {
+    fn get(&self, wi: &WorkItemRef) -> Option<SeenItem> {
+        self.0.kv_get(&seen_key(wi)).ok().flatten()
+    }
+
+    fn put(&self, item: &SeenItem) {
+        if let Err(e) = self.0.kv_set(&seen_key(&item.snapshot.wi), item) {
+            tracing::warn!(
+                "could not save what ADO showed of {}: {e}",
+                item.snapshot.wi
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FakeClock;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn round_trips_through_sqlite() {
+        let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+        let es = SqliteEngineStore::new(Store::open_in_memory().unwrap(), clock);
+        let now = chrono::Utc::now();
+        let row = Row {
+            id: RowId::new(),
+            kind: RowKind::Personal,
+            title: "Groceries".into(),
+            body_md: String::new(),
+            state: RowState::Open,
+            rank: 1,
+            hold: false,
+            parent: None,
+            depends_on: vec![],
+            repo: None,
+            branch: None,
+            pr: None,
+            work_item: None,
+            created_at: now,
+            closed_at: None,
+        };
+        let task = build_tasks(
+            vec![NewTask::manual(row.id.clone(), "Milk")],
+            &[],
+            now,
+            TaskId::new,
+        )
+        .remove(0);
+        es.apply(vec![
+            Change::Row(row.clone()),
+            Change::Task(task.clone()),
+            Change::Kv(kv::PAUSED.into(), true.into()),
+        ])
+        .await
+        .unwrap();
+        let l = es.load().await.unwrap();
+        assert_eq!(l.rows, vec![row]);
+        assert_eq!(l.tasks, vec![task]);
+        assert_eq!(l.kv.get(kv::PAUSED), Some(&serde_json::Value::Bool(true)));
+        let hits = es
+            .search(&SearchQuery {
+                text: "groc".into(),
+                kinds: vec![],
+                limit: 10,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(hits.len(), 1);
+    }
+}
