@@ -16,7 +16,7 @@ mod state;
 mod terminal;
 mod workspace;
 
-pub use app::{App, start as start_app};
+pub use app::{App, start as start_app, start_from_system};
 pub use autostart::*;
 pub use clock::*;
 pub use engine::*;

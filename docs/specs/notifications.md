@@ -124,3 +124,7 @@ pub trait OsNotifier: Send + Sync {
 **UI side done (S10):** `toast::show` turns an `Event::Notified` with `in_app` into a gpui-component toast, bottom right. Action and Warning toasts stay; Info fades. Buttons are the notification's own `Command`s plus Open, and each marks it read. `Feed` (`Ctrl+Shift+N`) lists notifications newest first, unread in bold; arrows move, Enter opens and marks read, `x` dismisses, "Mark all read". The sidebar footer bell shows the unread count; Board shows the blocked-on-me count in red.
 
 **Left (S10):** grouping several toasts for one row into one; OS toasts are the engine's. Engine side is S8.
+
+**Engine side done (S8):** notifications are deduped by key and routed with `route`. OS toasts go through `OsNotifier` (notify-rust). Toasts for one row within 30 s are grouped. Kinds raised: needs-me (human review, merge ready, mention), questions, permissions, agent failed, row closed, integration problems (cleared when healthy), reminders with Open, Done and Snooze 1h. Reminders fire once, even across a restart. A task leaving Blocked resolves its notifications.
+
+**Left (S8):** window focus is assumed off for routing (no focus command in core).
