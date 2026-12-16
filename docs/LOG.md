@@ -51,3 +51,17 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Committed the user's `docs/MISSION.md` edit (GitHub account section).
 - Spawning **wave 1 (all opus)**: S1 store, S2 config, S3 GitHub, S6 Claude driver, S8 orchestrator + engine, S9 API, S10 UI shell, S11 board + detail.
 - Held for wave 2 (to limit pabrica-ui churn and wait on S3's http.rs): S4 ADO, S5 GitLab, S7 terminal, S12 todo/history, S13 settings/chat.
+
+## 2026-12-16 23:10 — Wave 1 in flight (8 agents, all opus)
+| Stream | Owns | Status |
+|---|---|---|
+| S1 Store | crates/pabrica-store | running |
+| S2 Config | crates/pabrica-config | running |
+| S3 GitHub | integrations provider/http/poller/github | running |
+| S6 Claude driver | agents driver/stream/session/context/model/prompt | running |
+| S8 Orchestrator + engine | crates/pabrica-orchestrator, src/main.rs | running |
+| S9 API | crates/pabrica-api, docs/api.md | running |
+| S10 UI shell | ui app/shell/sidebar/keymap/theme/palette/toast | running |
+| S11 Board + detail | ui board/**, detail/** | running |
+- Added "Changes to shared files after S0" to `docs/AGENTS.md`: crate leads own each crate's Cargo.toml; core takes additive changes only; main.rs is S8's.
+- Next: as each finishes, verify (build, tests, screenshot for UI), log, then start wave 2: S4 ADO + S5 GitLab (after S3), S7 terminal (after S6 + S11), S12 todo/history and S13 settings/chat (after S10).
