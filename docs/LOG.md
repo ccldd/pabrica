@@ -274,3 +274,10 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Decision (agent): the branch is pushed even when the repo has an integration account. Flip: remove `Effect::PushBranch` for repos with a provider.
 - **Verified by me:** fmt clean, **555 tests pass, 0 fail**, clippy 0 warnings, tree clean.
 - Spawned (opus): **second read-only review** of everything since 0210757 → `docs/REVIEW-2.md`; **engine follow-up**: finishing slot counting, chained-command prompts, task status history for the timeline, chat compaction.
+
+## 2026-12-17 — Second review landed
+- **Reviewer 2 (opus) done**: `docs/REVIEW-2.md` (436ad21), 12 findings: 1 critical, 1 high, 7 medium, 3 low.
+  - Critical: untrusted review sessions auto-run any non-ALWAYS_ASK `pabrica api` call, so a stranger's PR could create a row that a trusted Developer then works on.
+  - High: API calls aren't tied to the calling session, so any agent can complete/block/snooze any task.
+  - Held up: heredoc form, chat auto-approve, merge SHA guard, pipe DACL, single-instance lock, debug-only socket-as-UI hook, allowed_tools vs untrusted, snooze persistence.
+- Re-prioritised the engine agent: REVIEW-2 findings 1–5 first, then 6–12, then its remaining items.
