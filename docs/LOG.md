@@ -73,3 +73,13 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 
 ## 2026-12-17 00:00 — S12 started
 - Spawned **S12 Todo + history (opus)** into the slot S9 freed. It owns ui `todo/**`, `history.rs`, `markdown.rs` and hands back the shell wiring.
+
+## 2026-12-17 00:30 — S1 store and S2 config done; S13 started
+- **S1 Store (opus) done**, commit 2901640. Sync `Store` over SQLite (WAL, numbered migrations, FTS5 search, HTTP cache, sessions with events for restart recovery). 43 tests pass (checked by me). 10k-item search under 20 ms.
+  - Decision (S1): one connection behind a mutex; the engine calls it from `spawn_blocking`.
+  - Proposed core change, pending: `EntityRef::Agent` (agent search hits use `pabrica://agent/<id>` for now).
+- **S2 Config (opus) done**, commit 733cd5c. XDG paths on every OS, YAML config with dotted get/set and hot reload, keyring secrets with env fallback, themes folder with two built-ins. 34 tests pass, 1 ignored (real keystore).
+  - Decisions (S2): `max_active_rows: 0` = no cap (D10); patches refused while the YAML is broken; mono font `default` must be mapped by the UI because GPUI panics on missing fonts.
+- Forwarded S1 and S2 APIs to S8, and the font note to S10.
+- Spawned **S13 Settings + Ask Claude chat (opus)**.
+- Cargo.lock: I commit it myself once the tree is consistent, because it mixes streams' changes.
