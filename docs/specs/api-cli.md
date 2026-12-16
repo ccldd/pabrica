@@ -106,4 +106,18 @@ Stream S9 writes it. It is the page a Claude session reads to learn the API. It 
 
 ## Status
 
-Not started.
+Done (S9, 2026-12-16):
+
+- **Server**: `ApiServer::bind(socket)` then `run(engine)`, or `ApiServer::serve(socket, engine)`, or `spawn_server(engine, socket) -> JoinHandle` (own thread and tokio runtime; bind errors come back first). One instance per socket: a second bind returns `ApiError::AlreadyRunning`. A stale Unix socket file is replaced.
+- **Socket**: `default_socket()` / `resolve_socket(var)`: `PABRICA_SOCKET`, else pipe `pabrica-<USERNAME>` on Windows, else `$XDG_RUNTIME_DIR/pabrica.sock`, else `pabrica.sock` in the data folder. Unix socket file is `0600` in a `0700` folder. Windows keeps the default pipe DACL (other users get read only; clients need read+write) and rejects remote clients.
+- **Client**: `ApiClient::connect / request / call / stream`, plus `focus_running_app(socket)` for the second-launch check.
+- **CLI**: `run_cli(ApiArgs)` (signature unchanged), `run_cli_on(...)` for tests. `--list`, `docs`, `help <method>`, `subscribe topic,topic`, stdin `-`, `--pretty`, exit codes 0/1/2.
+- **`docs/api.md`**: hand-written guide plus a method reference generated from `Command::METHODS` and `fixtures::examples()`. `tests/docs.rs` fails when it is out of date (`PABRICA_BLESS=1` rewrites it).
+- **Tests**: end to end over a real socket with `FakeEngine` (round trip, every method by name, typed errors keep the connection, exit code 2, second server refused, subscribe, slow subscriber, CLI output, Unix file mode).
+
+Left:
+
+- **AC5** needs S8 to call `focus_running_app(&socket)` before opening the GUI.
+- **AC7** on Windows is not tested automatically; it needs a second OS user.
+- **`pr.merge` confirmation** is the engine's job (S8): the server has no way to publish `ConfirmRequest`.
+- Linux paths compile only under CI from this machine.

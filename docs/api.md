@@ -1,0 +1,891 @@
+# pabrica control API
+
+pabrica can be driven from a shell. The running app listens on a local socket. `pabrica api <method> [json]` sends one request and prints the JSON reply. A Claude session uses this instead of an MCP server to read and change the board, todos, themes and config.
+
+This page is embedded in the executable: `pabrica api docs` prints it, and `pabrica api help <method>` prints one method's section.
+
+## Call a method
+
+```sh
+pabrica api --list                                   # every method, read or write, one line each
+pabrica api help row.create                          # one method's params and example
+pabrica api board.get '{"filter":{"blocked":true}}'  # call it
+pabrica api row.create - < new-row.json              # params from stdin
+pabrica api version --pretty                         # indented output
+```
+
+- **Output** is one JSON object: `{"ok":true,"result":...}` or `{"ok":false,"error":{"code":"not_found","message":"..."}}`.
+- **`result`** is the engine's reply payload, or `null` for a plain success. Creating something returns `{"id":"..."}`.
+- **Params** are a JSON object. Leave them out for methods that take none. Fields marked optional in an example can be dropped.
+- **PowerShell** mangles quotes in JSON arguments. Pipe the JSON in with `-` instead.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Success |
+| 1 | API error (unknown method, bad params, not found, rule broken) or a usage error |
+| 2 | pabrica is not running, or it closed the connection |
+
+### Error codes
+
+`not_found`, `invalid_params`, `unknown_method`, `rule` (breaks a board rule, such as an illegal status change), `conflict`, `unsupported`, `denied` (you said no), `remote` (GitHub, ADO or GitLab failed), `internal`, `stopped` (the engine shut down).
+
+## Watch the board
+
+`subscribe` streams one JSON event per line until you press Ctrl+C. Give a comma-separated list of topics, or none for all of them.
+
+```sh
+pabrica api subscribe board,sessions
+pabrica api events.subscribe '{"topics":["todo"]}'   # the same thing, long form
+```
+
+- **Topics**: `board`, `sessions`, `todo`, `history`, `notifications`, `config`, `theme`, `chat`, `integrations`, `orchestrator`, `app`. Terminal output is only sent for `{"terminal": <id>}`.
+- **Events** have a `type`: `changed` (with `topic` and `refs`), `session_progress`, `notified`, `notifications_changed`, `theme_changed`, `config_changed`, `chat_delta`, `terminal_output`, `terminal_exited`, `navigate`, `focus`, `confirm_request`, `orchestrator_changed`.
+- **On `changed`**, refetch what you care about, for example `board.get` or `row.get` with an id from `refs`.
+- **A slow reader** misses events rather than slowing the app down. Refetch after a gap.
+
+## Talk to the socket directly
+
+You only need this if you are not using the CLI.
+
+- **Where**: the named pipe `pabrica-<username>` on Windows. Elsewhere `$XDG_RUNTIME_DIR/pabrica.sock`, else `pabrica.sock` in the data folder (`$PABRICA_DATA_DIR`, `$XDG_DATA_HOME/pabrica` or `~/.local/share/pabrica`). `PABRICA_SOCKET` overrides it on every OS.
+- **Who**: only your own OS user can connect. There is no token.
+- **Framing**: one JSON object per line each way. Requests on one connection are answered in order.
+
+```json
+{"id": 1, "method": "task.close", "params": {"id": "task_3", "resolution": "done"}}
+{"id": 1, "ok": true, "result": null}
+{"id": 2, "ok": false, "error": {"code": "not_found", "message": "No task task_9"}}
+```
+
+A bad line gets an error response with the same `id` (or 0 if it has none), and the connection stays open. After `events.subscribe` is acknowledged, the connection only carries events.
+
+## Recipes
+
+1. **What is blocked on me?** `pabrica api board.get '{"filter":{"blocked":true}}'`. Each blocked task holds the question.
+2. **Answer it.** `pabrica api task.reply '{"id":"task_3","text":"Use the existing one"}'`.
+3. **What is assigned to me?** `pabrica api board.get '{"filter":{"assigned_to_me":true}}'`.
+4. **Add a todo with a reminder an hour before it is due.** `pabrica api todo.create '{"title":"Send KPIs","due_at":"2026-12-18T15:00:00Z","reminders":[{"type":"before_due","minutes":60}]}'`. Check the exact shape with `pabrica api help todo.create`.
+5. **Queue a bug for the agents.** `pabrica api row.create '{"kind":"bug","title":"Crash on empty config"}'`. It joins the bottom of the board. Use `row.move` to raise its priority.
+6. **Show something to the user.** `pabrica api app.navigate '{"route":{"type":"entity","target":{"kind":"row","ref":"row_feature"}}}'` opens it in the window, and `pabrica api notify '{"title":"Done"}'` raises a notification.
+
+### For agents that pabrica runs
+
+When your task is finished, run `pabrica api task.complete` with a summary and any artifacts. When you need the human, run `pabrica api task.block` with your question and stop. A turn that ends with neither counts as a question for the human.
+
+## Customise pabrica with an LLM
+
+Everything below works from a Claude session in a terminal.
+
+### Change a setting
+
+1. Read the current config: `pabrica api config.get --pretty`.
+2. Send only the keys you want to change, as a JSON merge patch: `pabrica api config.patch '{"orchestrator":{"max_parallel_agents":2}}'`.
+3. Check for problems: `pabrica api config.problems`.
+
+The same settings live in `~/.config/pabrica/config.yaml` (or `$XDG_CONFIG_HOME/pabrica/config.yaml`). You can edit that file instead. The app reloads it within a second, and a broken file never crashes it. Main sections: `app` (theme, launch at login), `orchestrator` (`auto_start`, `max_parallel_agents`, `max_active_rows`), `agents` (roster, models, context limits), `repos`, `integrations` (`github`, `ado`, `gitlab`), `pipelines`, `keymap`.
+
+Tokens never go in the config. Store them with `secret.set`. `secret.status` tells you which are set, never their values.
+
+### Make a theme
+
+1. List themes: `pabrica api theme.list`. `pabrica-dark` and `pabrica-light` are built in.
+2. Read one as a starting point: `pabrica api theme.get '{"name":"pabrica-dark"}' --pretty`.
+3. Save yours with `theme.save` (the example below shows every key), or write a YAML file into `~/.config/pabrica/themes/`.
+4. Switch to it: `pabrica api theme.set '{"name":"Harbour Night"}'`. The window repaints at once.
+
+Theme keys:
+
+- **`name`**, **`appearance`** (`dark` or `light`), and **`extends`** (a theme to take missing keys from).
+- **`font`**: `ui`, `mono`, `size`.
+- **`colors`**: `background`, `surface`, `border`, `text`, `text_muted`, `accent`, `selection`.
+- **`status`**: `waiting`, `in_progress`, `blocked` (the red for "needs you"), `closed`.
+- **`pr`**: `draft`, `open`, `approved`, `changes_requested`, `merged`, `checks_failed`.
+- **`terminal`**: `foreground`, `background`, and `ansi`, a list of 16 colours.
+
+Colours are `#rrggbb` or `#rrggbbaa`. A file with only `name`, `appearance` and one colour is valid: the rest comes from the base theme.
+
+## Methods
+
+Every method, in `pabrica api --list` order. Each example is generated from the protocol's own test fixtures, so its params are valid.
+
+<!-- methods:begin (generated by crates/pabrica-api/tests/docs.rs) -->
+
+### board
+
+#### `board.get`
+
+The board: rows, tasks and counts, filtered. Read-only.
+
+```sh
+pabrica api board.get '{"filter":{"blocked":true}}'
+```
+
+### row
+
+#### `row.get`
+
+One row with tasks, artifacts, decisions and linked todos. Read-only.
+
+```sh
+pabrica api row.get '{"id":"row_feature"}'
+```
+
+#### `row.create`
+
+Create a row; its pipeline tasks are added. Changes state.
+
+```sh
+pabrica api row.create '{"kind":"bug","title":"Crash on empty config"}'
+```
+
+#### `row.update`
+
+Change a row's title, body, hold, repo, PR or work item. Changes state.
+
+```sh
+pabrica api row.update '{"id":"row_feature","patch":{"hold":true}}'
+```
+
+#### `row.move`
+
+Move a row above another, changing its priority. Changes state.
+
+```sh
+pabrica api row.move '{"before":"row_bug","id":"row_feature"}'
+```
+
+#### `row.close`
+
+Close a row and cancel its open tasks. Changes state.
+
+```sh
+pabrica api row.close '{"id":"row_feature"}'
+```
+
+#### `row.reopen`
+
+Reopen a closed row. Changes state.
+
+```sh
+pabrica api row.reopen '{"id":"row_feature"}'
+```
+
+#### `row.split`
+
+Queue a Split task so the architect splits the row. Changes state.
+
+```sh
+pabrica api row.split '{"id":"row_feature"}'
+```
+
+### task
+
+#### `task.get`
+
+One task with its row, session and artifacts. Read-only.
+
+```sh
+pabrica api task.get '{"id":"task_3"}'
+```
+
+#### `task.create`
+
+Add a task to a row. Changes state.
+
+```sh
+pabrica api task.create '{"kind":"manual","row_id":"row_feature","title":"Check the docs"}'
+```
+
+#### `task.update`
+
+Change a task's title, body, assignee, dependencies or order. Changes state.
+
+```sh
+pabrica api task.update '{"id":"task_3","patch":{"assignee":"me"}}'
+```
+
+#### `task.close`
+
+Close a task as done, cancelled or superseded. Changes state.
+
+```sh
+pabrica api task.close '{"id":"task_3","resolution":"done"}'
+```
+
+#### `task.reopen`
+
+Reopen a closed task. Changes state.
+
+```sh
+pabrica api task.reopen '{"id":"task_3","note":"Tests fail on Linux"}'
+```
+
+#### `task.complete`
+
+Agents: report a task finished, with a summary and artifacts. Changes state.
+
+```sh
+pabrica api task.complete '{"artifacts":[{"content_md":"1. Do it","kind":"plan","path":null,"row_id":null,"task_id":null,"title":"Plan"}],"id":"task_3","summary":"Added the editor"}'
+```
+
+#### `task.block`
+
+Agents: ask the human a question and stop. Changes state.
+
+```sh
+pabrica api task.block '{"id":"task_3","question":"Which auth library?"}'
+```
+
+#### `task.reply`
+
+Answer a blocked task. Changes state.
+
+```sh
+pabrica api task.reply '{"id":"task_3","text":"Use the existing one"}'
+```
+
+#### `task.start`
+
+Start a task assigned to you. Changes state.
+
+```sh
+pabrica api task.start '{"id":"task_3"}'
+```
+
+### agent
+
+#### `agent.list`
+
+The agent roster. Read-only.
+
+```sh
+pabrica api agent.list
+```
+
+### session
+
+#### `session.list`
+
+Claude sessions, optionally for one task. Read-only.
+
+```sh
+pabrica api session.list '{"task":"task_3"}'
+```
+
+#### `session.transcript`
+
+A session's recorded events. Read-only.
+
+```sh
+pabrica api session.transcript '{"after":10,"id":"ses_develop"}'
+```
+
+#### `session.permission`
+
+Allow or deny a session's permission request. Changes state.
+
+```sh
+pabrica api session.permission '{"allow":true,"id":"ses_develop","request_id":"req_1"}'
+```
+
+### artifact
+
+#### `artifact.add`
+
+Record an artifact on a row. Changes state.
+
+```sh
+pabrica api artifact.add '{"content_md":"https://example.com/doc","kind":"link","row_id":"row_feature","title":"Design doc"}'
+```
+
+#### `artifact.list`
+
+A row's artifacts. Read-only.
+
+```sh
+pabrica api artifact.list '{"row":"row_feature"}'
+```
+
+### decision
+
+#### `decision.add`
+
+Record a decision on a row. Changes state.
+
+```sh
+pabrica api decision.add '{"choice":"Slots","question":"RRULE or slots?","row_id":"row_feature","why":"Firmware"}'
+```
+
+#### `decision.list`
+
+A row's decisions. Read-only.
+
+```sh
+pabrica api decision.list '{"row":"row_feature"}'
+```
+
+### todo
+
+#### `todo.list`
+
+Your todos with their reminders. Read-only.
+
+```sh
+pabrica api todo.list
+```
+
+#### `todo.create`
+
+Add a todo, with optional due date, links and reminders. Changes state.
+
+```sh
+pabrica api todo.create '{"due_at":"2026-12-18T15:00:00Z","reminders":[{"minutes":60,"type":"before_due"}],"title":"Send KPIs"}'
+```
+
+#### `todo.update`
+
+Change a todo. Changes state.
+
+```sh
+pabrica api todo.update '{"id":"todo_kpis","patch":{"due_at":null}}'
+```
+
+#### `todo.done`
+
+Mark a todo done or not done. Changes state.
+
+```sh
+pabrica api todo.done '{"id":"todo_kpis"}'
+```
+
+#### `todo.delete`
+
+Delete a todo, its reminders and attachments. Changes state.
+
+```sh
+pabrica api todo.delete '{"id":"todo_kpis"}'
+```
+
+#### `todo.promote`
+
+Turn a todo into a personal row. Changes state.
+
+```sh
+pabrica api todo.promote '{"id":"todo_kpis"}'
+```
+
+### reminder
+
+#### `reminder.set`
+
+Add a reminder to a todo. Changes state.
+
+```sh
+pabrica api reminder.set '{"todo":"todo_kpis","when":{"at":"2026-12-18T15:00:00Z","type":"at"}}'
+```
+
+#### `reminder.snooze`
+
+Snooze a reminder until a time. Changes state.
+
+```sh
+pabrica api reminder.snooze '{"id":"rem_kpis","until":"2026-12-18T15:00:00Z"}'
+```
+
+#### `reminder.delete`
+
+Delete a reminder. Changes state.
+
+```sh
+pabrica api reminder.delete '{"id":"rem_kpis"}'
+```
+
+### attachment
+
+#### `attachment.add`
+
+Attach a file to a todo. Changes state.
+
+```sh
+pabrica api attachment.add '{"bytes":[137,80,78,71],"name":"chart.png","todo":"todo_kpis"}'
+```
+
+### search
+
+#### `search`
+
+Search everything in the local index. Read-only.
+
+```sh
+pabrica api search '{"limit":20,"text":"merg conf"}'
+```
+
+#### `search.remote`
+
+Search GitHub, GitLab and Azure DevOps. Read-only.
+
+```sh
+pabrica api search.remote '{"text":"retry"}'
+```
+
+### history
+
+#### `history.record`
+
+Record that you opened something. Changes state.
+
+```sh
+pabrica api history.record '{"target":{"kind":"pr","ref":{"number":57,"provider":"github:github.com","repo":"example/doors"}}}'
+```
+
+#### `history.list`
+
+Things you opened, newest first. Read-only.
+
+```sh
+pabrica api history.list
+```
+
+#### `history.recent`
+
+Distinct recent items, pinned first. Read-only.
+
+```sh
+pabrica api history.recent
+```
+
+#### `history.pin`
+
+Pin or unpin a recent item. Changes state.
+
+```sh
+pabrica api history.pin '{"pinned":true,"target":{"kind":"row","ref":"row_feature"}}'
+```
+
+#### `history.clear`
+
+Clear history, keeping pinned items. Changes state.
+
+```sh
+pabrica api history.clear '{"before":"2026-12-18T15:00:00Z"}'
+```
+
+### pr
+
+#### `pr.get`
+
+A pull request's detail, from cache unless fresh. Read-only.
+
+```sh
+pabrica api pr.get '{"pr":{"number":42,"provider":"github:github.com","repo":"example/doors"}}'
+```
+
+#### `pr.refresh`
+
+Poll one pull request now. Read-only.
+
+```sh
+pabrica api pr.refresh '{"pr":{"number":42,"provider":"github:github.com","repo":"example/doors"}}'
+```
+
+#### `pr.mark_ready`
+
+Mark a draft pull request ready for review. Changes state.
+
+```sh
+pabrica api pr.mark_ready '{"pr":{"number":42,"provider":"github:github.com","repo":"example/doors"}}'
+```
+
+#### `pr.merge`
+
+Merge a pull request; always asks the human first. Changes state.
+
+```sh
+pabrica api pr.merge '{"pr":{"number":42,"provider":"github:github.com","repo":"example/doors"}}'
+```
+
+### workitem
+
+#### `workitem.get`
+
+A work item's detail, from cache unless fresh. Read-only.
+
+```sh
+pabrica api workitem.get '{"fresh":true,"wi":{"id":1234,"project":"Doors","provider":"ado:work"}}'
+```
+
+### integration
+
+#### `integration.status`
+
+Health of each connected account. Read-only.
+
+```sh
+pabrica api integration.status
+```
+
+#### `integration.test`
+
+Test an account's settings without saving them. Read-only.
+
+```sh
+pabrica api integration.test '{"draft":{"host":"github.com","token":"ghp_example","type":"github"}}'
+```
+
+### config
+
+#### `config.get`
+
+The current config. Read-only.
+
+```sh
+pabrica api config.get
+```
+
+#### `config.patch`
+
+Apply a JSON merge patch to the config. Changes state.
+
+```sh
+pabrica api config.patch '{"patch":{"orchestrator":{"max_parallel_agents":2}}}'
+```
+
+#### `config.problems`
+
+Problems in config.yaml. Read-only.
+
+```sh
+pabrica api config.problems
+```
+
+### secret
+
+#### `secret.set`
+
+Store a token in the OS keystore. Changes state.
+
+```sh
+pabrica api secret.set '{"key":"github:github.com","value":"ghp_example"}'
+```
+
+#### `secret.delete`
+
+Remove a token from the OS keystore. Changes state.
+
+```sh
+pabrica api secret.delete '{"key":"github:github.com"}'
+```
+
+#### `secret.status`
+
+Which tokens are set; never their values. Read-only.
+
+```sh
+pabrica api secret.status '{"keys":["github:github.com"]}'
+```
+
+### theme
+
+#### `theme.list`
+
+Available themes. Read-only.
+
+```sh
+pabrica api theme.list
+```
+
+#### `theme.get`
+
+A theme, or the active one. Read-only.
+
+```sh
+pabrica api theme.get
+```
+
+#### `theme.set`
+
+Switch the active theme. Changes state.
+
+```sh
+pabrica api theme.set '{"name":"Harbour Night"}'
+```
+
+#### `theme.save`
+
+Write a theme file. Changes state.
+
+```sh
+pabrica api theme.save '{"appearance":"dark","colors":{"accent":"#4aa8ff","background":"#0f1419","border":"#263040","selection":"#1d3a5c","surface":"#161c24","text":"#d6dde6","text_muted":"#8a96a6"},"extends":"pabrica-dark","font":{"mono":"JetBrains Mono","size":14.0,"ui":"Inter"},"name":"Harbour Night","pr":{"approved":"#4aa8ff","changes_requested":"#ffb454","checks_failed":"#ff5c5c","draft":"#8a96a6","merged":"#b48cff","open":"#5fbf7a"},"status":{"blocked":"#ff5c5c","closed":"#5fbf7a","in_progress":"#4aa8ff","waiting":"#8a96a6"},"terminal":{"ansi":[],"background":"#0f1419","foreground":"#d6dde6"}}'
+```
+
+### autostart
+
+#### `autostart.get`
+
+Whether pabrica starts at login. Read-only.
+
+```sh
+pabrica api autostart.get
+```
+
+#### `autostart.set`
+
+Start pabrica at login, or not. Changes state.
+
+```sh
+pabrica api autostart.set '{"enabled":true}'
+```
+
+### cache
+
+#### `cache.clear`
+
+Clear the HTTP cache. Changes state.
+
+```sh
+pabrica api cache.clear
+```
+
+### orchestrator
+
+#### `orchestrator.status`
+
+Queue state, running agents and limits. Read-only.
+
+```sh
+pabrica api orchestrator.status
+```
+
+#### `orchestrator.pause`
+
+Stop agents picking up new work. Changes state.
+
+```sh
+pabrica api orchestrator.pause
+```
+
+#### `orchestrator.resume`
+
+Let agents pick up work again. Changes state.
+
+```sh
+pabrica api orchestrator.resume
+```
+
+### notification
+
+#### `notification.list`
+
+The notification feed. Read-only.
+
+```sh
+pabrica api notification.list '{"limit":50,"unread_only":true}'
+```
+
+#### `notification.read`
+
+Mark notifications read. Changes state.
+
+```sh
+pabrica api notification.read '{"ids":["ntf_mention"]}'
+```
+
+#### `notification.dismiss`
+
+Dismiss a notification. Changes state.
+
+```sh
+pabrica api notification.dismiss '{"id":"ntf_mention"}'
+```
+
+#### `notification.snooze`
+
+Snooze a notification until a time. Changes state.
+
+```sh
+pabrica api notification.snooze '{"id":"ntf_mention","until":"2026-12-18T15:00:00Z"}'
+```
+
+### notify
+
+#### `notify`
+
+Raise a custom notification. Changes state.
+
+```sh
+pabrica api notify '{"title":"Build finished"}'
+```
+
+### dnd
+
+#### `dnd.set`
+
+Turn do-not-disturb on until a time, or off. Changes state.
+
+```sh
+pabrica api dnd.set '{"until":"2026-12-18T15:00:00Z"}'
+```
+
+### chat
+
+#### `chat.list`
+
+Past Ask Claude chats. Read-only.
+
+```sh
+pabrica api chat.list
+```
+
+#### `chat.create`
+
+Start a new chat. Changes state.
+
+```sh
+pabrica api chat.create
+```
+
+#### `chat.get`
+
+A chat with its messages. Read-only.
+
+```sh
+pabrica api chat.get '{"id":"chat_1"}'
+```
+
+#### `chat.send`
+
+Send a message to a chat. Changes state.
+
+```sh
+pabrica api chat.send '{"chat":"chat_1","context":{"page":"board","summary":"Board"},"text":"What is blocked on me?"}'
+```
+
+#### `chat.confirm`
+
+Allow or deny a chat's pending change. Changes state.
+
+```sh
+pabrica api chat.confirm '{"allow":false,"call_id":"call_1","chat":"chat_1"}'
+```
+
+#### `chat.stop`
+
+Stop a chat's running answer. Changes state.
+
+```sh
+pabrica api chat.stop '{"chat":"chat_1"}'
+```
+
+#### `chat.delete`
+
+Delete a chat. Changes state.
+
+```sh
+pabrica api chat.delete '{"id":"chat_1"}'
+```
+
+#### `chat.set_allow_writes`
+
+Let a chat make changes without asking. Changes state.
+
+```sh
+pabrica api chat.set_allow_writes '{"allow":true,"chat":"chat_1"}'
+```
+
+### terminal
+
+#### `terminal.open`
+
+Open a terminal on a session or a row's workspace. Changes state.
+
+```sh
+pabrica api terminal.open '{"size":{"cols":120,"rows":40},"target":{"row":"row_feature","type":"shell"}}'
+```
+
+#### `terminal.input`
+
+Send bytes to a terminal. Changes state.
+
+```sh
+pabrica api terminal.input '{"bytes":[103,105,116,32,115,116,97,116,117,115,13],"id":1}'
+```
+
+#### `terminal.resize`
+
+Resize a terminal. Changes state.
+
+```sh
+pabrica api terminal.resize '{"id":1,"size":{"cols":120,"rows":40}}'
+```
+
+#### `terminal.close`
+
+Close a terminal. Changes state.
+
+```sh
+pabrica api terminal.close '{"id":1}'
+```
+
+### app
+
+#### `app.focus`
+
+Bring the window to the front. Read-only.
+
+```sh
+pabrica api app.focus
+```
+
+#### `app.navigate`
+
+Open a page or an item in the GUI. Read-only.
+
+```sh
+pabrica api app.navigate '{"route":{"target":{"kind":"row","ref":"row_feature"},"type":"entity"}}'
+```
+
+#### `app.screen`
+
+What is on screen now. Read-only.
+
+```sh
+pabrica api app.screen
+```
+
+#### `app.screen_set`
+
+GUI only: report what is on screen. Read-only.
+
+```sh
+pabrica api app.screen_set '{"context":{"page":"todo","summary":"Todo"}}'
+```
+
+#### `app.confirm`
+
+GUI only: answer a confirmation request. Changes state.
+
+```sh
+pabrica api app.confirm '{"allow":true,"id":"confirm_1"}'
+```
+
+### events
+
+#### `events.subscribe`
+
+Stream events, one JSON object per line. Read-only.
+
+```sh
+pabrica api events.subscribe '{"topics":["board"]}'
+```
+
+### version
+
+#### `version`
+
+pabrica's version. Read-only.
+
+```sh
+pabrica api version
+```
+
+<!-- methods:end -->

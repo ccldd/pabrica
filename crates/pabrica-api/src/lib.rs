@@ -6,10 +6,12 @@ mod cli;
 mod client;
 mod methods;
 mod server;
+mod socket;
 mod wire;
 
 pub use cli::*;
 pub use client::*;
 pub use methods::*;
 pub use server::*;
+pub use socket::*;
 pub use wire::*;
