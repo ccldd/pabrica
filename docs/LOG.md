@@ -92,3 +92,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - Forwarded the driver API to S8 (build `ModelTable` from config `agents.models`, which S2 already added).
 - Spawned **S7 Terminal (opus)**: `pty.rs` (portable-pty + vt100) and `ui/terminal/**` TerminalView for "Take over in terminal".
 - Running now: S3, S7, S8, S10, S11, S12, S13.
+
+## 2026-12-17 01:20 — S3 GitHub done; S4 ADO and S5 GitLab started
+- **S3 GitHub (opus) done**, commits b6f747d, 029e963. `Provider` trait, `CachedClient` (conditional GET via ETag, rate-limit pause on 429/403), `diff.rs` shared PR diffing, `poller::spawn`, `GithubProvider` (REST + one GraphQL detail query, Enterprise hosts). 39 tests.
+  - Decisions (S3): on first sight of a PR only standing conditions fire; event time = PR `updatedAt` so keys survive restarts; a mention counts only if the latest comment contains `@me`; events of a failed poll round are held for the next good round.
+  - Left: no paging past 100 review threads or checks on one PR.
+- Forwarded to S8: adapter for `SnapshotStore` over the store; call `act` only from `PrMarkReady` / `PrMerge`.
+- Spawned **S4 ADO (opus)** (work items only, per D21; on-prem + cloud; made-up hosts in fixtures because the repo is public) and **S5 GitLab (opus)** (same events as GitHub via `diff_pr`).
+- Running now: S4, S5, S7, S8, S10, S11, S12, S13.
