@@ -152,5 +152,5 @@ S6 driver done (2026-12-16). In `pabrica-agents`:
 - **Wired (S8):** the orchestrator picks models with `pick_model` over config `agents.models`, and runs `ContextMonitor` per task session (compact at `compact_at`, handoff and fresh session at `fresh_at`, both only while the task waits for the human between turns).
 - **U3:** per-turn usage parsing (`TurnResult::model_usage`, `turn_model_usage`, `StreamState::turn_usage`), the usage sink, `CLAUDE_KINDS`, `resolve_model`, and config overrides beating fixed agents in `pick_model`. Tests use both recorded fixtures.
 - **Left:** `real_claude_turn` has not been run.
-- **Left (U3):** the orchestrator must create the sink and record each `TurnUsage`.
+- **U3 wired (2026-12-17):** the app passes a usage sink to `ClaudeDriver`; the engine records each `TurnUsage` per model with its task, row, agent and operation (or the chat), and answers `usage.summary`.
 - **Review finding 2 (2026-12-17):** sessions on untrusted rows (PR review rows and PRs by others) run read-only with the flags above; auto-tracked review rows start on hold.

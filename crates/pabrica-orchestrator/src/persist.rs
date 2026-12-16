@@ -56,6 +56,8 @@ pub enum Change {
     Transcript(SessionId, AgentEventRecord),
     Chat(Box<StoredChat>),
     DeleteChat(ChatId),
+    /// One model's use in one turn (U3).
+    Usage(UsageRecord),
 }
 
 /// A chat as saved: what the UI shows, plus the Claude session to resume.
@@ -81,12 +83,15 @@ pub trait EngineStore: Send + Sync {
     async fn clear_http_cache(&self) -> Result<(), PersistError> {
         Ok(())
     }
+    /// Usage records at or after `since` (all when `None`).
+    async fn usage(&self, since: Option<Timestamp>) -> Result<Vec<UsageRecord>, PersistError>;
 }
 
 /// Keeps everything in memory. Used by tests, and by `main` until the SQLite store lands.
 #[derive(Default)]
 pub struct MemoryStore {
     inner: Mutex<(Loaded, BTreeMap<SessionId, Vec<AgentEventRecord>>)>,
+    usage: Mutex<Vec<UsageRecord>>,
 }
 
 impl MemoryStore {
@@ -147,6 +152,7 @@ impl EngineStore for MemoryStore {
                 Change::Transcript(id, ev) => transcripts.entry(id).or_default().push(ev),
                 Change::Chat(c) => upsert(&mut s.chats, *c, |x| x.detail.chat.id.clone()),
                 Change::DeleteChat(id) => s.chats.retain(|x| x.detail.chat.id != id),
+                Change::Usage(r) => self.usage.lock().unwrap_or_else(|e| e.into_inner()).push(r),
             }
         }
         Ok(())
@@ -172,5 +178,14 @@ impl EngineStore for MemoryStore {
 
     async fn search(&self, _q: &SearchQuery) -> Result<Option<Vec<SearchHit>>, PersistError> {
         Ok(None)
+    }
+
+    async fn usage(&self, since: Option<Timestamp>) -> Result<Vec<UsageRecord>, PersistError> {
+        let all = self.usage.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(all
+            .iter()
+            .filter(|r| since.is_none_or(|s| r.at >= s))
+            .cloned()
+            .collect())
     }
 }

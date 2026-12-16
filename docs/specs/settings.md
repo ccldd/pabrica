@@ -145,6 +145,6 @@ pub trait Autostart: Send + Sync {
 - **Live tokens (2026-12-17):** a token saved or removed here, or an added, edited or removed account, applies at once: the engine rebuilds only that provider.
 - **Keymap overrides (AC7) done:** the shell applies `keymap` at start and on `ConfigChanged`, and the sidebar, palette, top bar and key-hint overlay show the overridden keys. The engine's YAML writer breaks the file on a `keymap` patch (`keymap: "pabrica::ShowBoard": ctrl-shift-b` on one line), so saving an override from this page fails until S2 fixes it.
 - No `pipelines` or `notifications` controls yet.
-- Usage needs the engine to record turns and answer `usage.summary` (orchestrator wiring, not done).
+- Usage wiring is done: the engine records each turn from the driver's sink and answers `usage.summary` (handoff `docs/handoff/usage-wiring.md`, applied 2026-12-17).
 - No confirm-before-remove check for running sessions or tracked PRs; removal always asks.
 - AC2, AC5 and AC6 need the real engine.

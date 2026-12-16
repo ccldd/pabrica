@@ -17,6 +17,7 @@ mod scheduler;
 mod sqlite;
 mod state;
 mod terminal;
+mod usage;
 mod workspace;
 
 pub use app::{App, start as start_app, start_from_system};

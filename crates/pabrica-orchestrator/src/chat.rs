@@ -103,6 +103,14 @@ impl Chats {
         });
     }
 
+    /// The chat whose Claude session is `session`.
+    pub fn by_session(&self, session: &SessionId) -> Option<ChatId> {
+        self.list
+            .iter()
+            .find(|c| &c.detail.chat.session == session)
+            .map(|c| c.detail.chat.id.clone())
+    }
+
     pub fn list(&self) -> Reply {
         let mut chats: Vec<Chat> = self.list.iter().map(|c| c.detail.chat.clone()).collect();
         chats.sort_by_key(|c| std::cmp::Reverse(c.updated_at));

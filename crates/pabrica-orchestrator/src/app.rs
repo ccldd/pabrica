@@ -39,8 +39,9 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
     let cfg = config.current();
     let clock: Arc<dyn Clock> = Arc::new(SystemClock);
 
+    let (usage_tx, usage_rx) = flume::unbounded();
     let driver: Arc<dyn AgentDriver> = match ClaudeDriver::locate(cfg.agents.claude_path.clone()) {
-        Ok(d) => Arc::new(d),
+        Ok(d) => Arc::new(d.with_usage_sink(usage_tx)),
         // Without `claude` the board still works; agent tasks fail with a clear reason.
         Err(e) => {
             tracing::warn!("claude not found: {e}");
@@ -75,6 +76,7 @@ pub fn start(paths: &Paths) -> anyhow::Result<App> {
         themes: Some(Arc::new(themes)),
         ptys: Arc::new(OsPtys),
         connector: Arc::new(HttpConnector),
+        usage: Some(usage_rx),
         options: EngineOptions {
             tick: Duration::from_secs(5),
             poll_every: Some(Duration::from_secs(60)),

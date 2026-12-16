@@ -155,6 +155,7 @@ fn apply(s: &Store, c: &Change) -> Result<(), StoreError> {
         Change::Transcript(id, ev) => s.append_session_event(id, ev),
         Change::Chat(c) => save_chat(s, c),
         Change::DeleteChat(id) => delete_chat(s, id),
+        Change::Usage(r) => s.add_usage(r),
     }
 }
 
@@ -199,6 +200,10 @@ impl EngineStore for SqliteEngineStore {
 
     async fn clear_http_cache(&self) -> Result<(), PersistError> {
         self.blocking(|s| s.cache_clear().map(|_| ())).await
+    }
+
+    async fn usage(&self, since: Option<Timestamp>) -> Result<Vec<UsageRecord>, PersistError> {
+        self.blocking(move |s| s.usage_since(since)).await
     }
 }
 

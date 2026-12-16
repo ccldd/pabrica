@@ -309,6 +309,7 @@ struct H {
     connector: FakeConnector,
     config: Arc<TestConfig>,
     factory: FakeFactory,
+    usage: flume::Sender<pabrica_agents::TurnUsage>,
 }
 
 /// Records the tokens it is given; "bad" is refused at sign-in.
@@ -396,6 +397,7 @@ impl H {
         let connector = FakeConnector::default();
         let config = Arc::new(TestConfig::new(cfg));
         let factory = FakeFactory::default();
+        let (usage, usage_rx) = flume::unbounded();
         let running = Engine::spawn(EngineDeps {
             store: store.clone(),
             config: config.clone(),
@@ -410,6 +412,7 @@ impl H {
             themes: None,
             ptys: Arc::new(ptys.clone()),
             connector: Arc::new(connector.clone()),
+            usage: Some(usage_rx),
             options: EngineOptions {
                 tick: Duration::from_secs(3600),
                 poll_every,
@@ -431,6 +434,7 @@ impl H {
             connector,
             config,
             factory,
+            usage,
         }
     }
 
@@ -2308,4 +2312,50 @@ async fn closing_a_task_the_engine_already_closed_is_not_an_error() {
         })
         .await;
     assert_eq!(again, Ok(Reply::Ok));
+}
+
+#[tokio::test]
+async fn a_recorded_turn_shows_in_the_usage_summary_under_its_operation() {
+    let h = H::new();
+    h.feature("Export").await;
+    for n in 0..2 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    h.sessions(3).await;
+    assert_eq!(h.task(&h.driver.task_of(2)).await.kind, TaskKind::Develop);
+    // What the driver's sink sends for the recorded opus turn.
+    let fixture = include_str!("../../pabrica-agents/tests/fixtures/opus_bash_turn.ndjson");
+    let result = fixture
+        .lines()
+        .filter_map(|l| pabrica_agents::stream::parse_line(l).ok())
+        .find_map(|m| match m {
+            pabrica_agents::stream::StreamMessage::Result(r) => Some(r),
+            _ => None,
+        })
+        .unwrap();
+    let models = pabrica_agents::stream::StreamState::default().turn_usage(&result);
+    h.usage
+        .send(pabrica_agents::TurnUsage {
+            session: h.driver.spec(2).session,
+            models,
+        })
+        .unwrap();
+    let summary = || async {
+        match h
+            .call(Command::UsageSummary {
+                range: UsageRange::All,
+            })
+            .await
+        {
+            Reply::Usage(s) => s,
+            r => panic!("{r:?}"),
+        }
+    };
+    h.until(|| async { summary().await.totals.turns == 1 })
+        .await;
+    let s = summary().await;
+    let develop = s.by_operation.iter().find(|g| g.key == "develop").unwrap();
+    assert!((develop.totals.cost_usd - 0.1295206).abs() < 1e-9);
+    assert_eq!(s.by_row[0].label, "Export");
 }

@@ -1,4 +1,4 @@
-# Usage wiring for the orchestrator (U3)
+# Usage wiring for the orchestrator (U3) (applied 2026-12-17)
 
 The usage agent built everything outside `pabrica-orchestrator`. Apply this to make the Settings → Usage section show real numbers. Until then it shows "Usage is not recorded by this engine yet."
 

@@ -38,6 +38,8 @@ pub struct EngineDeps {
     pub ptys: Arc<dyn Ptys>,
     /// Builds throwaway providers for `integration.test`.
     pub connector: Arc<dyn crate::Connector>,
+    /// Per-turn token use from the driver (U3). `None` records nothing.
+    pub usage: Option<flume::Receiver<pabrica_agents::TurnUsage>>,
     pub options: EngineOptions,
 }
 
@@ -110,6 +112,7 @@ enum Internal {
     PrDetail(Box<PrDetail>),
     WorkItemDetail(Box<WorkItemDetail>),
     TerminalGone(TerminalId),
+    Usage(pabrica_agents::TurnUsage),
     ShellReady {
         row: RowId,
         workspace: Result<Workspace, String>,
@@ -229,6 +232,16 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
     };
     for l in core.state.recover(now) {
         core.launch(l);
+    }
+    if let Some(usage) = deps.usage.clone() {
+        let tx = core.tx.clone();
+        tokio::spawn(async move {
+            while let Ok(u) = usage.recv_async().await {
+                if tx.send(Internal::Usage(u)).is_err() {
+                    break;
+                }
+            }
+        });
     }
     for p in &deps.providers {
         core.add_provider(p.clone(), None);
@@ -598,6 +611,7 @@ impl Core {
                     });
                 let _ = reply.send(r);
             }
+            Internal::Usage(u) => crate::usage::record(&mut self.state, &self.chats, u, now),
             Internal::TerminalGone(id) => {
                 if let Some(s) = self.terminals.remove(&id).and_then(|t| t.session) {
                     self.state.hand_back(&s, now);
@@ -1151,6 +1165,9 @@ impl Core {
             ChatDelete { id } => self.chats.delete(&id),
             ChatSetAllowWrites { chat, allow } => self.chats.set_allow_writes(&chat, allow, now),
             EventsSubscribe { .. } => Err(EngineError::unsupported(command.method())),
+            UsageSummary { range } => {
+                crate::usage::summary(&self.deps.store, &self.state, range, now).await
+            }
             TerminalOpen {
                 target: TerminalTarget::Shell { row },
                 size,
