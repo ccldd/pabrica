@@ -123,6 +123,8 @@ History page built by S12 (`pabrica-ui/src/history.rs`). The sidebar, `NavStack`
 - **Clear history** and "Clear older than 30 days". The engine keeps pinned items.
 - **Unit tests**: day labels and grouping, filter building, chip toggling.
 
+**Shell side done (S10):** the sidebar has Board, Todo, History and Settings with `Ctrl+1` to `Ctrl+4`, badges, Recent (pinned first, state dots, `p` pins), the agents summary and queue toggle, and a footer with the bell, search and Ask Claude. `Ctrl+B` collapses it, `Ctrl+0` focuses it, arrows and Enter drive it. `NavStack` gives `Alt+Left` and `Alt+Right`. The shell shows `HistoryPage` and opens its `OpenEntity` events. `Ctrl+Tab` is not bound yet.
+
 **Left**
 
 - **Deleted targets** are not greyed out yet. That needs an engine flag on `HistoryEntry`.

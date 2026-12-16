@@ -1,4 +1,4 @@
-//! The Ctrl+K command palette and global search. Owned by stream S10.
+//! Th Ctrl+K command palette and global search. Owned by stream S10.
 //!
 //! Local commands and agents are matched here; rows, tasks, todos, PRs and work items come from
 //! `Command::Search`. Ranking is pure (`rank`) so it is unit tested.
@@ -297,6 +297,14 @@ pub fn rank(
     kept
 }
 
+/// The entry a confirmed palette row points at: sections are groups in display order.
+pub fn entry_at(entries: &[Entry], path: IndexPath) -> Option<&Entry> {
+    let mut groups: Vec<Group> = entries.iter().map(|e| e.group).collect();
+    groups.dedup();
+    let group = *groups.get(path.section)?;
+    entries.iter().filter(|e| e.group == group).nth(path.row)
+}
+
 pub fn kind_label(target: &EntityRef) -> &'static str {
     match target {
         EntityRef::Row(_) => "Row",
@@ -350,6 +358,13 @@ impl Palette {
     pub fn type_query(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.to_owned();
         self.state.update(cx, |s, cx| s.set_query(text, window, cx));
+    }
+
+    /// Confirms the highlighted row, as Enter does.
+    pub fn confirm_selected(&mut self, cx: &mut Context<Self>) {
+        if let Some(path) = self.state.read(cx).selected_index() {
+            self.confirm(path, cx);
+        }
     }
 
     /// Clears the query, reloads agents, themes and recent items, and takes focus.
@@ -419,19 +434,8 @@ impl Palette {
         );
     }
 
-    /// The entry index for a confirmed item path.
-    fn entry_at(&self, path: IndexPath) -> Option<&Entry> {
-        let mut groups = self.entries.iter().map(|e| e.group).collect::<Vec<_>>();
-        groups.dedup();
-        let group = *groups.get(path.section)?;
-        self.entries
-            .iter()
-            .filter(|e| e.group == group)
-            .nth(path.row)
-    }
-
     fn confirm(&mut self, path: IndexPath, cx: &mut Context<Self>) {
-        let Some(entry) = self.entry_at(path) else {
+        let Some(entry) = entry_at(&self.entries, path) else {
             return;
         };
         let event = match &entry.target {
@@ -622,6 +626,35 @@ mod tests {
         assert_eq!(out[0].group, Group::Agents);
         let all = rank(&parse_query("@"), &[], &agents, &commands(&[]), &[]);
         assert_eq!(all.len(), 1);
+    }
+
+    #[test]
+    fn confirmed_path_maps_to_entry() {
+        let hits = vec![
+            hit(SearchKind::Row, row("r1"), "login page", 1.0),
+            hit(
+                SearchKind::Todo,
+                EntityRef::Todo(TodoId::from("t1")),
+                "login todo",
+                1.0,
+            ),
+        ];
+        let out = rank(&parse_query("login"), &hits, &[], &commands(&[]), &[]);
+        let at = |section, row| IndexPath {
+            section,
+            row,
+            column: 0,
+        };
+        assert_eq!(
+            entry_at(&out, at(1, 0)).map(|e| e.title.as_str()),
+            Some("login todo")
+        );
+        assert_eq!(
+            entry_at(&out, at(0, 0)).map(|e| e.title.as_str()),
+            Some("login page")
+        );
+        assert!(entry_at(&out, at(0, 1)).is_none());
+        assert!(entry_at(&out, at(9, 0)).is_none());
     }
 
     #[test]

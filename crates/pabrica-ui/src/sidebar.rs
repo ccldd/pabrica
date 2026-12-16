@@ -346,17 +346,18 @@ impl Render for Sidebar {
             if let Some(keys) = keys_of(page_action(page).as_ref()) {
                 right = right.child(div().text_xs().text_color(muted).child(keys));
             }
-            let icon = Icon::new(page_icon(page)).into_any_element();
+            let mut icon = Icon::new(page_icon(page));
+            // Collapsed, the badge has no room, so the icon takes its colour.
+            if collapsed && count.0 > 0 {
+                icon = icon.text_color(count.1);
+            }
+            let icon = icon.into_any_element();
             let mut row = self.row(i, focused, icon, page.label().into(), right, cx);
             if page == self.page {
                 let t = cx.theme();
                 row = row
                     .bg(t.sidebar_accent)
                     .text_color(t.sidebar_accent_foreground);
-            }
-            // A collapsed row still shows the blocked count, as a dot.
-            if collapsed && count.0 > 0 {
-                row = row.child(div().size(px(6.0)).rounded_full().bg(count.1));
             }
             nav = nav.child(row);
         }

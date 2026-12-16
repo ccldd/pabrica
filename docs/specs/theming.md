@@ -114,4 +114,6 @@ Protocol commands: `ThemeList`, `ThemeGet { name }`, `ThemeSet { name }`, `Theme
 
 - **Fonts**: built-ins use `ui: .SystemUIFont` and `mono: default`. S10 should map `default` to gpui-component's own monospace default, because GPUI panics on a missing font family.
 
-**Left:** applying the theme (S10), `theme.set` wiring (S8), criteria 3, 6 and 8.
+**Done (S10, apply side):** `apply_theme` maps a `Theme` onto gpui-component in one function (`kit_config`), deriving hover, active and on-fill text shades, and sets `PabricaColors` (status, PR, terminal) as a global. `status_color` and `remote_state_color` read it. A font family is set only when installed, so `.SystemUIFont` and `default` fall back to gpui-component defaults. The shell applies the built-in dark theme at start, then `theme.get`, and re-applies on `Event::ThemeChanged`. Palette "Theme: X" calls `theme.set`. Tests cover the mapping, bad colours and on-fill contrast.
+
+**Left:** `theme.set` wiring (S8), criteria 3, 6 and 8.

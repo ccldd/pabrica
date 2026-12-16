@@ -21,15 +21,20 @@ use pabrica_core::{
 };
 
 use crate::board::BoardView;
+use crate::chat::{ChatPanel, ChatPanelEvent};
+use crate::detail::{DetailEvent, DetailPane, DetailTarget};
+use crate::history::{HistoryPage, OpenEntity};
 use crate::keymap::{
     self, AskClaude, Dismiss, FocusSidebar, GoBack, GoForward, OpenFeed, OpenPalette, Quit,
     SHORTCUTS, ShowBoard, ShowHistory, ShowSettings, ShowTodo, ToggleKeyHints, ToggleQueue,
     ToggleSidebar, display_keys,
 };
 use crate::palette::{Palette, PaletteEvent, Run, kind_label};
+use crate::settings::SettingsPage;
 use crate::sidebar::{Sidebar, SidebarEvent};
 use crate::theme::{apply_theme, builtin};
 use crate::toast::{self, Feed, FeedEvent};
+use crate::todo::TodoPage;
 
 /// In-memory back/forward stack for this run.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -93,11 +98,16 @@ pub struct Workspace {
     nav: NavStack,
     sidebar: Entity<Sidebar>,
     board: Entity<BoardView>,
+    todo: Entity<TodoPage>,
+    history: Entity<HistoryPage>,
+    settings: Entity<SettingsPage>,
+    /// Detail of the entity opened from search, history or a toast.
+    detail: Option<(Entity<DetailPane>, Subscription)>,
+    chat_panel: Entity<ChatPanel>,
     palette: Entity<Palette>,
     feed: Entity<Feed>,
     feed_open: bool,
-    /// The chat slot S13 fills; holds the screen captured when it opened.
-    chat: Option<ScreenContext>,
+    chat_open: bool,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _events: Task<()>,
@@ -117,7 +127,25 @@ impl Workspace {
         let sidebar = cx.new(|cx| Sidebar::new(engine.clone(), cx));
         let palette = cx.new(|cx| Palette::new(engine.clone(), window, cx));
         let feed = cx.new(|cx| Feed::new(engine.clone(), cx));
+        let todo = cx.new(|cx| TodoPage::new(engine.clone(), window, cx));
+        let history = cx.new(|cx| HistoryPage::new(engine.clone(), window, cx));
+        let settings = cx.new(|cx| SettingsPage::new(engine.clone(), window, cx));
+        let chat_panel = cx.new(|cx| ChatPanel::new(engine.clone(), window, cx));
         let subs = vec![
+            cx.subscribe_in(&todo, window, |this, _, ev: &OpenEntity, window, cx| {
+                this.go(Route::Entity(ev.0.clone()), window, cx)
+            }),
+            cx.subscribe_in(&history, window, |this, _, ev: &OpenEntity, window, cx| {
+                this.go(Route::Entity(ev.0.clone()), window, cx)
+            }),
+            cx.subscribe_in(
+                &chat_panel,
+                window,
+                |this, _, ev: &ChatPanelEvent, window, cx| match ev {
+                    ChatPanelEvent::Close => this.close_chat(window, cx),
+                    ChatPanelEvent::Open(e) => this.go(Route::Entity(e.clone()), window, cx),
+                },
+            ),
             cx.subscribe_in(
                 &sidebar,
                 window,
@@ -173,10 +201,15 @@ impl Workspace {
             nav: NavStack::default(),
             sidebar,
             board,
+            todo,
+            history,
+            settings,
+            detail: None,
+            chat_panel,
             palette,
             feed,
             feed_open: false,
-            chat: None,
+            chat_open: false,
             focus,
             _subs: subs,
             _events: watch,
@@ -191,19 +224,46 @@ impl Workspace {
 
     /// Goes to `route`, records it for back/forward and, for an entity, in history.
     pub fn go(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
+        // Agent hits are `pabrica://agent/<id>` links; other links open in the browser.
+        let route = match route {
+            Route::Entity(EntityRef::Url(u)) if u.starts_with("pabrica://agent/") => {
+                Route::Settings(Some("agents".into()))
+            }
+            Route::Entity(EntityRef::Url(u)) => {
+                cx.open_url(&u);
+                return;
+            }
+            r => r,
+        };
+        if let Route::Entity(e) = &route {
+            self.call(Command::HistoryRecord { target: e.clone() }, cx);
+        }
         self.nav.push(route.clone());
         self.show(route, window, cx);
     }
 
-    fn show(&mut self, route: Route, _window: &mut Window, cx: &mut Context<Self>) {
+    fn show(&mut self, route: Route, window: &mut Window, cx: &mut Context<Self>) {
         self.page = page_of(&route);
         self.open = match &route {
-            Route::Entity(e) => {
-                self.call(Command::HistoryRecord { target: e.clone() }, cx);
-                Some(e.clone())
-            }
+            Route::Entity(e) => Some(e.clone()),
             _ => None,
         };
+        if let Route::Settings(Some(slug)) = &route {
+            self.settings
+                .update(cx, |s, cx| s.show_section(Some(slug), cx));
+        }
+        self.detail = detail_target(self.open.as_ref()).map(|target| {
+            let pane = cx.new(|cx| DetailPane::new(self.engine.clone(), target, cx));
+            let sub = cx.subscribe_in(&pane, window, |this, _, ev: &DetailEvent, window, cx| {
+                this.detail = None;
+                if *ev == DetailEvent::FocusBoard || *ev == DetailEvent::Close {
+                    window.focus(&this.focus, cx);
+                }
+                cx.notify();
+            });
+            window.focus(&pane.focus_handle(cx), cx);
+            (pane, sub)
+        });
         self.sidebar.update(cx, |s, cx| {
             s.page = self.page;
             cx.notify();
@@ -243,11 +303,17 @@ impl Workspace {
         } else if is(&ToggleKeyHints) {
             self.toggle_key_hints(window, cx);
         } else if is(&AskClaude) {
-            self.chat = match self.chat {
-                Some(_) => None,
-                None => Some(self.screen()),
-            };
-            cx.notify();
+            if self.chat_open {
+                self.close_chat(window, cx);
+            } else {
+                self.chat_open = true;
+                let ctx = self.screen(cx);
+                self.chat_panel.update(cx, |c, cx| {
+                    c.set_context(ctx, cx);
+                    c.focus_input(window, cx);
+                });
+                cx.notify();
+            }
         } else if is(&OpenFeed) {
             self.feed_open = !self.feed_open;
             if self.feed_open {
@@ -261,7 +327,8 @@ impl Workspace {
             self.sidebar.update(cx, |s, cx| s.toggle_queue(cx));
         } else if is(&Dismiss) {
             self.feed_open = false;
-            self.chat = None;
+            self.chat_open = false;
+            self.detail = None;
             window.focus(&self.focus, cx);
             cx.notify();
         } else if is(&Quit) {
@@ -271,7 +338,8 @@ impl Workspace {
 
     /// Debug builds only: runs `PABRICA_UI_DEMO` steps at start-up, so screenshots can show
     /// overlays without injecting keys. Steps are comma separated action names, e.g.
-    /// `pabrica::OpenPalette`, or `query:<text>` to type into the open palette.
+    /// `pabrica::OpenPalette`, `query:<text>` to type into the palette, `confirm` to press Enter
+    /// in it, or `notify:<title>` to raise a notification.
     #[cfg(debug_assertions)]
     fn run_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(steps) = std::env::var("PABRICA_UI_DEMO") else {
@@ -282,9 +350,20 @@ impl Workspace {
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(600))
                     .await;
-                let _ = this.update_in(cx, |ws, window, cx| match step.strip_prefix("query:") {
-                    Some(q) => ws.palette.update(cx, |p, cx| p.type_query(q, window, cx)),
-                    None => {
+                let _ = this.update_in(cx, |ws, window, cx| match step.split_once(':') {
+                    Some(("query", q)) => {
+                        ws.palette.update(cx, |p, cx| p.type_query(q, window, cx))
+                    }
+                    Some(("notify", title)) => ws.call(
+                        Command::Notify {
+                            title: title.into(),
+                            body: "Sent by PABRICA_UI_DEMO".into(),
+                            target: None,
+                        },
+                        cx,
+                    ),
+                    _ if step == "confirm" => ws.palette.update(cx, |p, cx| p.confirm_selected(cx)),
+                    _ => {
                         if let Ok(a) = cx.build_action(step, None) {
                             ws.run_action(a.as_ref(), window, cx);
                         }
@@ -420,17 +499,27 @@ impl Workspace {
         });
     }
 
-    fn screen(&self) -> ScreenContext {
+    fn screen(&self, cx: &gpui::App) -> ScreenContext {
+        if self.page == Page::Settings && self.open.is_none() {
+            return self.settings.read(cx).screen_context();
+        }
         screen_context(self.page, self.open.as_ref())
     }
 
+    /// Tells the engine (for `app.screen`) and an open chat what is on screen.
     fn report_screen(&self, cx: &mut Context<Self>) {
-        self.call(
-            Command::AppScreenSet {
-                context: self.screen(),
-            },
-            cx,
-        );
+        let ctx = self.screen(cx);
+        if self.chat_open {
+            let c = ctx.clone();
+            self.chat_panel.update(cx, |p, cx| p.set_context(c, cx));
+        }
+        self.call(Command::AppScreenSet { context: ctx }, cx);
+    }
+
+    fn close_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat_open = false;
+        window.focus(&self.focus, cx);
+        cx.notify();
     }
 
     fn call(&self, cmd: Command, cx: &mut Context<Self>) {
@@ -518,50 +607,24 @@ impl Workspace {
             )
     }
 
-    fn page_view(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn page_view(&self) -> gpui::AnyElement {
         match self.page {
             Page::Board => self.board.clone().into_any_element(),
-            other => {
-                placeholder(&format!("{} is not built yet", other.label()), cx).into_any_element()
-            }
+            Page::Todo => self.todo.clone().into_any_element(),
+            Page::History => self.history.clone().into_any_element(),
+            Page::Settings => self.settings.clone().into_any_element(),
         }
     }
+}
 
-    /// The chat slot: S13's panel goes here, opened with the screen it captured.
-    fn chat_slot(&self, ctx: &ScreenContext, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme();
-        side_panel(cx)
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(div().text_lg().child("Ask Claude"))
-                    .child(
-                        Button::new("chat-close")
-                            .icon(IconName::Close)
-                            .ghost()
-                            .xsmall()
-                            .on_click(
-                                cx.listener(|ws, _, window, cx| {
-                                    ws.run_action(&Dismiss, window, cx)
-                                }),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .px_2()
-                    .py_1()
-                    .rounded_md()
-                    .bg(theme.secondary)
-                    .text_sm()
-                    .child(ctx.summary.clone()),
-            )
-            .child(
-                div()
-                    .text_sm()
-                    .text_color(theme.muted_foreground)
-                    .child("The chat panel lands with stream S13."),
-            )
+/// The detail pane for an opened entity; todos and links have none.
+fn detail_target(e: Option<&EntityRef>) -> Option<DetailTarget> {
+    match e? {
+        EntityRef::Row(id) => Some(DetailTarget::Row(id.clone())),
+        EntityRef::Task(id) => Some(DetailTarget::Task(id.clone())),
+        EntityRef::Pr(pr) => Some(DetailTarget::Pr(pr.clone())),
+        EntityRef::WorkItem(wi) => Some(DetailTarget::WorkItem(wi.clone())),
+        EntityRef::Todo(_) | EntityRef::Url(_) => None,
     }
 }
 
@@ -586,15 +649,6 @@ fn send(engine: &EngineHandle, cmd: Command, cx: &mut gpui::App) {
     .detach();
 }
 
-fn placeholder(text: &str, cx: &Context<Workspace>) -> impl IntoElement {
-    v_flex()
-        .size_full()
-        .items_center()
-        .justify_center()
-        .text_color(cx.theme().muted_foreground)
-        .child(text.to_owned())
-}
-
 impl Render for Workspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut main = h_flex().flex_1().min_h(px(0.0)).child(
@@ -602,13 +656,21 @@ impl Render for Workspace {
                 .flex_1()
                 .h_full()
                 .min_w(px(0.0))
-                .child(self.page_view(cx)),
+                .child(self.page_view()),
         );
         if self.feed_open {
             main = main.child(side_panel(cx).p_0().child(self.feed.clone()));
         }
-        if let Some(ctx) = &self.chat {
-            main = main.child(self.chat_slot(ctx, cx));
+        if let Some((pane, _)) = &self.detail {
+            main = main.child(pane.clone());
+        }
+        if self.chat_open {
+            main = main.child(
+                side_panel(cx)
+                    .w(px(420.0))
+                    .p_0()
+                    .child(self.chat_panel.clone()),
+            );
         }
         let mut root = h_flex()
             .size_full()
