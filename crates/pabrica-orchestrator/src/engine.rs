@@ -110,6 +110,12 @@ enum Internal {
     PrDetail(Box<PrDetail>),
     WorkItemDetail(Box<WorkItemDetail>),
     TerminalGone(TerminalId),
+    ShellReady {
+        row: RowId,
+        workspace: Result<Workspace, String>,
+        size: PtySize,
+        reply: ReplyTx,
+    },
     /// A closed row's folder still holds work, so it was not deleted.
     WorkspaceKept {
         row: Row,
@@ -576,6 +582,21 @@ impl Core {
                     format!("kept:{}", row.id),
                     now,
                 );
+            }
+            Internal::ShellReady {
+                row,
+                workspace,
+                size,
+                reply,
+            } => {
+                let r = workspace
+                    .map_err(|e| EngineError::new(ErrorCode::Internal, e))
+                    .and_then(|ws| {
+                        let mut spec = PtySpec::shell(ws.path, size);
+                        spec.env = vec![("PABRICA_ROW_ID".into(), row.to_string())];
+                        self.start_terminal(spec, None, now)
+                    });
+                let _ = reply.send(r);
             }
             Internal::TerminalGone(id) => {
                 if let Some(s) = self.terminals.remove(&id).and_then(|t| t.session) {
@@ -1124,7 +1145,20 @@ impl Core {
             ChatDelete { id } => self.chats.delete(&id),
             ChatSetAllowWrites { chat, allow } => self.chats.set_allow_writes(&chat, allow, now),
             EventsSubscribe { .. } => Err(EngineError::unsupported(command.method())),
-            TerminalOpen { target, size } => self.open_terminal(target, size, now).await,
+            TerminalOpen {
+                target: TerminalTarget::Shell { row },
+                size,
+            } => match self.state.row(&row) {
+                Ok(r) => {
+                    self.open_shell(r.clone(), size, reply);
+                    return;
+                }
+                Err(e) => Err(e),
+            },
+            TerminalOpen {
+                target: TerminalTarget::Session { id },
+                size,
+            } => self.open_session_terminal(id, size, now),
             TerminalInput { id, bytes } => self.to_terminal(id, PtyInput::Bytes(bytes)),
             TerminalResize { id, size } => {
                 let r = self.to_terminal(id, PtyInput::Resize(size));
@@ -1346,47 +1380,56 @@ impl Core {
         Ok(Reply::Ok)
     }
 
-    async fn open_terminal(
+    /// A shell in the row's folder. Preparing it may fetch, so it runs off the engine loop.
+    fn open_shell(&self, row: Row, size: PtySize, reply: ReplyTx) {
+        let (deps, tx, lock) = (self.deps.clone(), self.tx.clone(), self.setup_lock.clone());
+        tokio::spawn(async move {
+            let cfg = deps.config.current();
+            let repo = row.repo.as_ref().and_then(|id| cfg.repo(id)).cloned();
+            let ws = {
+                let _g = lock.lock().await;
+                deps.workspaces.ensure(&row, repo.as_ref()).await
+            };
+            let _ = tx.send(Internal::ShellReady {
+                row: row.id,
+                workspace: ws.map_err(|e| e.to_string()),
+                size,
+                reply,
+            });
+        });
+    }
+
+    fn open_session_terminal(
         &mut self,
-        target: TerminalTarget,
+        id: SessionId,
         size: PtySize,
         now: Timestamp,
     ) -> Result<Reply, EngineError> {
+        let t = self.state.take_over(&id, now)?;
+        let claude = self
+            .deps
+            .config
+            .current()
+            .agents
+            .claude_path
+            .as_ref()
+            .map_or_else(|| "claude".to_owned(), |p| p.to_string_lossy().into_owned());
+        let mut spec = PtySpec::claude_resume(claude, &t.claude_id, t.cwd, size);
+        if t.untrusted {
+            spec.args
+                .extend(pabrica_agents::UNTRUSTED_ARGS.map(String::from));
+        }
+        spec.env = t.env;
+        self.start_terminal(spec, Some(id), now)
+    }
+
+    fn start_terminal(
+        &mut self,
+        spec: PtySpec,
+        session: Option<SessionId>,
+        now: Timestamp,
+    ) -> Result<Reply, EngineError> {
         let internal = |e: String| EngineError::new(ErrorCode::Internal, e);
-        let (spec, session) = match target {
-            TerminalTarget::Session { id } => {
-                let t = self.state.take_over(&id, now)?;
-                let claude = self
-                    .deps
-                    .config
-                    .current()
-                    .agents
-                    .claude_path
-                    .as_ref()
-                    .map_or_else(|| "claude".to_owned(), |p| p.to_string_lossy().into_owned());
-                let mut spec = PtySpec::claude_resume(claude, &t.claude_id, t.cwd, size);
-                if t.untrusted {
-                    spec.args
-                        .extend(pabrica_agents::UNTRUSTED_ARGS.map(String::from));
-                }
-                spec.env = t.env;
-                (spec, Some(id))
-            }
-            TerminalTarget::Shell { row } => {
-                let r = self.state.row(&row)?.clone();
-                let cfg = self.deps.config.current();
-                let repo = r.repo.as_ref().and_then(|id| cfg.repo(id));
-                let ws = self
-                    .deps
-                    .workspaces
-                    .ensure(&r, repo)
-                    .await
-                    .map_err(|e| internal(e.to_string()))?;
-                let mut spec = PtySpec::shell(ws.path, size);
-                spec.env = vec![("PABRICA_ROW_ID".into(), row.to_string())];
-                (spec, None)
-            }
-        };
         let pty = match self.deps.ptys.spawn(spec) {
             Ok(p) => p,
             Err(e) => {

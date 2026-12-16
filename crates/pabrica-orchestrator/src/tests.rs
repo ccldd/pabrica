@@ -118,6 +118,8 @@ impl AgentDriver for LiveDriver {
 #[derive(Default)]
 struct FakeWorkspaces {
     removed: Mutex<Vec<RowId>>,
+    /// How long `ensure` takes, like a `git fetch` over a slow VPN.
+    delay: Mutex<Duration>,
 }
 
 #[async_trait]
@@ -127,6 +129,8 @@ impl Workspaces for Arc<FakeWorkspaces> {
         row: &Row,
         repo: Option<&RepoConfig>,
     ) -> Result<Workspace, WorkspaceError> {
+        let delay = *self.delay.lock().unwrap();
+        tokio::time::sleep(delay).await;
         Ok(Workspace {
             path: format!("/ws/{}", row_slug(row)).into(),
             branch: repo.map(|_| format!("pabrica/{}", row_slug(row))),
@@ -2250,4 +2254,26 @@ async fn a_permission_granted_after_a_restart_says_to_run_it_again() {
         "{prompt}"
     );
     assert!(prompt.contains("run it again"));
+}
+
+#[tokio::test]
+async fn a_slow_shell_checkout_does_not_freeze_the_engine() {
+    let h = H::new();
+    h.call(Command::OrchestratorPause).await;
+    let row = h.feature("shell").await;
+    *h.ws.delay.lock().unwrap() = Duration::from_millis(500);
+    let engine = h.engine.clone();
+    let open = tokio::spawn(async move {
+        engine
+            .call(Command::TerminalOpen {
+                target: TerminalTarget::Shell { row },
+                size: PtySize { rows: 24, cols: 80 },
+            })
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let board = tokio::time::timeout(Duration::from_millis(200), h.engine.call(Command::Version));
+    assert!(board.await.is_ok(), "the engine answered while git ran");
+    assert!(matches!(open.await.unwrap(), Ok(Reply::Terminal { .. })));
+    assert_eq!(h.ptys.0.lock().unwrap().len(), 1);
 }
