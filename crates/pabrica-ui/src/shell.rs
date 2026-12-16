@@ -31,7 +31,7 @@ use crate::keymap::{
 };
 use crate::palette::{Palette, PaletteEvent, Run, kind_label};
 use crate::settings::SettingsPage;
-use crate::sidebar::{Sidebar, SidebarEvent};
+use crate::sidebar::{self, Sidebar, SidebarEvent};
 use crate::theme::{apply_theme, builtin};
 use crate::toast::{self, Feed, FeedEvent};
 use crate::todo::TodoPage;
@@ -44,6 +44,13 @@ pub struct NavStack {
 }
 
 impl NavStack {
+    /// The stack the app starts with: just the board.
+    pub fn start() -> Self {
+        let mut nav = Self::default();
+        nav.push(Route::Board);
+        nav
+    }
+
     /// Adds `route` after the current one, dropping anything forward of it.
     pub fn push(&mut self, route: Route) {
         if self.entries.get(self.cursor) == Some(&route) {
@@ -79,6 +86,14 @@ pub fn page_of(route: &Route) -> Page {
         Route::Settings(_) => Page::Settings,
         Route::Entity(_) => Page::Board,
     }
+}
+
+/// The page `app.default_page` names in a `config.get` reply; Board if it names none.
+pub fn start_page(config: &serde_json::Value) -> Page {
+    config
+        .pointer("/app/default_page")
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
+        .unwrap_or(Page::Board)
 }
 
 /// What Ask Claude sees: the page and the open item.
@@ -183,6 +198,7 @@ impl Workspace {
             Topic::Theme,
             Topic::Notifications,
             Topic::App,
+            Topic::Config,
         ]));
         let watch = cx.spawn_in(window, async move |this, cx| {
             while let Ok(ev) = events.recv_async().await {
@@ -214,7 +230,8 @@ impl Workspace {
             _subs: subs,
             _events: watch,
         };
-        ws.nav.push(Route::Board);
+        ws.nav = NavStack::start();
+        ws.load_config(true, window, cx);
         ws.load_theme(cx);
         ws.report_screen(cx);
         #[cfg(debug_assertions)]
@@ -274,10 +291,8 @@ impl Workspace {
             (_, Page::History) => window.focus(&self.history.focus_handle(cx), cx),
             _ => {}
         }
-        self.sidebar.update(cx, |s, cx| {
-            s.page = self.page;
-            cx.notify();
-        });
+        let page = self.page;
+        self.sidebar.update(cx, |s, cx| s.set_page(page, cx));
         self.report_screen(cx);
         cx.notify();
     }
@@ -438,6 +453,7 @@ impl Workspace {
     fn on_event(&mut self, ev: Event, window: &mut Window, cx: &mut Context<Self>) {
         match ev {
             Event::ThemeChanged { theme } => apply_theme(&theme, cx),
+            Event::ConfigChanged => self.load_config(false, window, cx),
             Event::Notified {
                 notification,
                 delivery,
@@ -534,6 +550,27 @@ impl Workspace {
 
     fn call(&self, cmd: Command, cx: &mut Context<Self>) {
         send(&self.engine, cmd, cx);
+    }
+
+    /// Reads config; at start-up also opens `app.default_page` unless you have moved already.
+    fn load_config(&self, starting: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let engine = self.engine.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(pabrica_core::Reply::Config(config)) = engine.call(Command::ConfigGet).await
+            else {
+                return;
+            };
+            let _ = this.update_in(cx, |ws, window, cx| {
+                let page = start_page(&config);
+                if starting && ws.nav == NavStack::start() && page != ws.page {
+                    let route = sidebar::page_route(page);
+                    ws.nav = NavStack::start();
+                    ws.nav.push(route.clone());
+                    ws.show(route, window, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     /// Applies the engine's active theme; the built-in dark theme stays if it has none.
@@ -758,6 +795,15 @@ mod tests {
             Page::Todo
         );
         assert_eq!(page_of(&row("r1")), Page::Board);
+    }
+
+    #[test]
+    fn start_page_reads_app_default_page() {
+        let cfg = |v: &str| serde_json::json!({ "app": { "default_page": v } });
+        assert_eq!(start_page(&cfg("todo")), Page::Todo);
+        assert_eq!(start_page(&cfg("board")), Page::Board);
+        assert_eq!(start_page(&cfg("nonsense")), Page::Board);
+        assert_eq!(start_page(&serde_json::json!({})), Page::Board);
     }
 
     #[test]

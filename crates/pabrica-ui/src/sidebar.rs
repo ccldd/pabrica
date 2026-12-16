@@ -155,6 +155,15 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// Marks `page` as current and moves the keyboard cursor onto it, so one row stands out.
+    pub fn set_page(&mut self, page: Page, cx: &mut Context<Self>) {
+        self.page = page;
+        if let Some(i) = Page::ALL.iter().position(|p| *p == page) {
+            self.cursor = i;
+        }
+        cx.notify();
+    }
+
     /// Pauses a running queue or resumes a paused one.
     pub fn toggle_queue(&mut self, cx: &mut Context<Self>) {
         let cmd = if self.queue.as_ref().is_some_and(|q| q.paused) {
@@ -348,7 +357,8 @@ impl Render for Sidebar {
                 let t = cx.theme();
                 row = row
                     .bg(t.sidebar_accent)
-                    .text_color(t.sidebar_accent_foreground);
+                    .text_color(t.sidebar_accent_foreground)
+                    .font_weight(FontWeight::SEMIBOLD);
             }
             nav = nav.child(row);
         }
@@ -445,7 +455,8 @@ impl Sidebar {
             .rounded_md()
             .border_1()
             .border_color(theme.transparent)
-            .hover(|s| s.bg(theme.sidebar_accent))
+            // Fainter than the current page, so a stale hover never looks like a second selection.
+            .hover(|s| s.bg(theme.sidebar_accent.opacity(0.4)))
             .on_click(cx.listener(move |s, _, _, cx| s.open(i, cx)))
             .child(icon);
         if !self.collapsed {
