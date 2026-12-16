@@ -226,3 +226,8 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - engine-gaps agent also takes 8, 10, 11, 12, 19, 20, 24 (polling/integrations area).
   - usage agent will not edit the orchestrator; it hands back the wiring.
   - a security-fix agent takes the rest (1–7, 9, 13–18, 21–23, 25, 26) once engine-gaps commits, plus the usage wiring.
+
+## 2026-12-17 — U3 usage + models built (engine wiring pending)
+- **Usage agent (opus) done**, commits ab1154e…f207550+. Core usage types + `usage.summary`, store migration 2 (`usage` table), driver usage sink per turn, Settings → **Models** (picker per operation + chat, shows the resolved model) and Settings → **Usage** (ranges, totals, cost-per-day chart, by model/operation/row).
+  - Decision (agent): a per-kind override in `agents.models` now beats an agent's fixed model (otherwise the pickers did nothing with the default all-fixed roster).
+- Engine wiring saved to `docs/handoff/usage-wiring.md`; the security-fix agent applies it.
