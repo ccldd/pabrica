@@ -48,3 +48,12 @@ Under 300 words:
 - **Needs S0:** exact dependency, type or wiring changes, if any.
 - **Decisions:** calls you made that could have gone the other way.
 - **Left:** what is not done.
+
+## Changes to shared files after S0 (wave 1 onward)
+
+S0 has finished, so these rules replace "only S0 edits" for shared files:
+
+- **Your crate's `Cargo.toml`:** the lead stream of each crate may add dependencies to it. Leads: S1 store, S2 config, S3 integrations, S6 agents, S8 orchestrator, S9 api, S10 ui. Others ask the lead in their hand-back. Put the version straight in the crate's `Cargo.toml`. Leave the root `Cargo.toml` alone.
+- **`pabrica-core`:** frozen, except for small **additive** changes you truly need: a new field with `#[serde(default)]`, a new variant, a new helper. Fix every match inside core, keep `cargo test -p pabrica-core --all-features` green, and list the change in your hand-back. Never rename or remove anything.
+- **`src/main.rs`:** S8 only.
+- **`lib.rs` of your crate:** you may add `mod` lines for new files that you own.
