@@ -29,7 +29,7 @@ pabrica api version --pretty                         # indented output
 
 `not_found`, `invalid_params`, `unknown_method`, `rule` (breaks a board rule, such as an illegal status change), `conflict`, `unsupported`, `denied` (you said no), `remote` (GitHub, ADO or GitLab failed), `internal`, `stopped` (the engine shut down), `forbidden` (only the pabrica window may do this, or an agent session reached past its own task).
 
-Inside an agent session the CLI sends `PABRICA_SESSION_ID` with each call. A call from a session may change only its own task and row, and may not use `config.patch` or `terminal.*`. Snoozing or reopening a Human review or Merge task works only from the window.
+Inside an agent session the CLI sends `PABRICA_SESSION_ID` and `PABRICA_SESSION_TOKEN` with each call. A session id without its matching token is refused. A call from a session may change only its own task and row, and may not use `config.patch` or `terminal.*`. Snoozing or reopening a Human review or Merge task works only from the window.
 
 ## Watch the board
 

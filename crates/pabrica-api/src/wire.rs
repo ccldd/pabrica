@@ -77,6 +77,13 @@ pub fn request_session(line: &str) -> Option<pabrica_core::SessionId> {
     (!s.is_empty()).then(|| s.into())
 }
 
+/// The `token` a request sends: the secret the engine gave its agent session (`PABRICA_SESSION_TOKEN`).
+pub fn request_token(line: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let t = v.get("token")?.as_str()?;
+    (!t.is_empty()).then(|| t.to_owned())
+}
+
 pub fn parse_request(line: &str) -> Result<(u64, Command), Response> {
     let v: serde_json::Value = serde_json::from_str(line)
         .map_err(|e| Response::err(0, ErrorCode::InvalidParams, format!("Malformed JSON: {e}")))?;

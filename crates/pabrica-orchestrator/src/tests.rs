@@ -86,6 +86,15 @@ impl LiveDriver {
     fn controls(&self, n: usize) -> Vec<AgentControl> {
         self.0.lock().unwrap()[n].controls.drain().collect()
     }
+    fn env_of(&self, n: usize, key: &str) -> String {
+        let spec = self.spec(n);
+        let v = spec
+            .env
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.clone());
+        v.unwrap()
+    }
     fn task_of(&self, n: usize) -> TaskId {
         let spec = self.spec(n);
         let id = spec
@@ -2819,7 +2828,7 @@ async fn row_get_carries_each_task_status_change_and_who_made_it() {
 }
 
 #[tokio::test]
-async fn an_agent_session_may_only_touch_its_own_task_and_some_calls_are_window_only() {
+async fn an_agent_session_may_only_touch_its_own_task_and_must_prove_its_id() {
     let h = H::new();
     h.feature("own").await;
     h.sessions(1).await;
@@ -2838,7 +2847,12 @@ async fn an_agent_session_may_only_touch_its_own_task_and_some_calls_are_window_
         .unwrap()
         .id
         .clone();
-    let agent = h.engine.for_socket().as_session(Some(session));
+    let token = h.driver.env_of(0, "PABRICA_SESSION_TOKEN");
+    let agent = h
+        .engine
+        .for_socket()
+        .as_session(Some(session.clone()))
+        .with_token(Some(token.clone()));
     let forbidden = |r: Result<Reply, EngineError>| {
         assert_eq!(r.unwrap_err().code, ErrorCode::Forbidden);
     };
@@ -2872,6 +2886,39 @@ async fn an_agent_session_may_only_touch_its_own_task_and_some_calls_are_window_
         agent
             .call(Command::ConfigPatch {
                 patch: serde_json::json!({}),
+            })
+            .await,
+    );
+    // The id alone proves nothing: no token, a wrong token, or a token for another id is refused.
+    let mine = || Command::TaskComplete {
+        id: own.clone(),
+        summary: "spoof".into(),
+        artifacts: vec![],
+    };
+    let socket = h.engine.for_socket();
+    forbidden(socket.as_session(Some(session.clone())).call(mine()).await);
+    forbidden(
+        socket
+            .as_session(Some(session.clone()))
+            .with_token(Some("guess".into()))
+            .call(mine())
+            .await,
+    );
+    forbidden(
+        socket
+            .as_session(Some("ses_other".into()))
+            .with_token(Some(token.clone()))
+            .call(mine())
+            .await,
+    );
+    // The token alone still binds the caller to its own task.
+    forbidden(
+        socket
+            .with_token(Some(token.clone()))
+            .call(Command::TaskComplete {
+                id: other.clone(),
+                summary: "not mine".into(),
+                artifacts: vec![],
             })
             .await,
     );

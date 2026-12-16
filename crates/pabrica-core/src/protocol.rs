@@ -1130,6 +1130,8 @@ pub struct Envelope {
     pub origin: Origin,
     /// The agent session the caller says it runs in; socket calls from it touch only its own task.
     pub session: Option<SessionId>,
+    /// The secret the engine gave that session (`PABRICA_SESSION_TOKEN`); it proves the claim.
+    pub token: Option<String>,
     pub reply: flume::Sender<Result<Reply, EngineError>>,
 }
 
@@ -1141,6 +1143,7 @@ pub struct EngineHandle {
     origin: Origin,
     /// The agent session a socket client says it runs in (`PABRICA_SESSION_ID`).
     session: Option<SessionId>,
+    token: Option<String>,
 }
 
 /// The engine's end: requests to answer and the bus to publish on.
@@ -1160,6 +1163,7 @@ impl EngineHandle {
                 bus: bus.clone(),
                 origin: Origin::Ui,
                 session: None,
+                token: None,
             },
             EngineInbox { requests: rx, bus },
         )
@@ -1173,6 +1177,7 @@ impl EngineHandle {
                 command,
                 origin: self.origin,
                 session: self.session.clone(),
+                token: self.token.clone(),
                 reply,
             })
             .await
@@ -1188,6 +1193,7 @@ impl EngineHandle {
                 command,
                 origin: self.origin,
                 session: self.session.clone(),
+                token: self.token.clone(),
                 reply,
             })
             .map_err(|_| stopped())?;
@@ -1211,6 +1217,14 @@ impl EngineHandle {
     pub fn as_session(&self, session: Option<SessionId>) -> EngineHandle {
         EngineHandle {
             session,
+            ..self.clone()
+        }
+    }
+
+    /// The same handle, sending the session token the caller holds (`PABRICA_SESSION_TOKEN`).
+    pub fn with_token(&self, token: Option<String>) -> EngineHandle {
+        EngineHandle {
+            token,
             ..self.clone()
         }
     }

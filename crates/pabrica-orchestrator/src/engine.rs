@@ -712,6 +712,7 @@ impl Core {
         let tx = self.tx.clone();
         let lock = self.setup_lock.clone();
         let untrusted = self.state.untrusted(&l.row);
+        let token = self.state.session_token(&l.session.id);
         tokio::spawn(async move {
             let cfg = deps.config.current();
             let repo = l.row.repo.as_ref().and_then(|r| cfg.repo(r)).cloned();
@@ -749,6 +750,7 @@ impl Core {
                     ("PABRICA_TASK_ID".into(), l.task.id.0.clone()),
                     ("PABRICA_ROW_ID".into(), l.row.id.0.clone()),
                     ("PABRICA_SESSION_ID".into(), l.session.id.0.clone()),
+                    ("PABRICA_SESSION_TOKEN".into(), token),
                 ],
             };
             let msg = match deps.driver.start(spec).await {
@@ -1006,8 +1008,19 @@ impl Core {
             command,
             origin,
             session,
+            token,
             reply,
         } = env;
+        let session = match self
+            .state
+            .claimed_session(session.as_ref(), token.as_deref())
+        {
+            Ok(s) => s,
+            Err(why) => {
+                let _ = reply.send(Err(EngineError::new(ErrorCode::Forbidden, why)));
+                return;
+            }
+        };
         let refused = (origin == Origin::Socket && !socket_acts_as_window())
             .then(|| self.ui_only(&command))
             .flatten()

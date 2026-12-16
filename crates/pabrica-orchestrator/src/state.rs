@@ -113,6 +113,8 @@ pub struct State {
     /// Repos checked out in place, from config.
     pub in_place: HashSet<RepoId>,
     pub last_toast: HashMap<RowId, Timestamp>,
+    /// The secret each agent session was given (`PABRICA_SESSION_TOKEN`); never stored or shown.
+    tokens: HashMap<SessionId, String>,
     next_seq: u64,
     pub out: Outbox,
 }
@@ -197,6 +199,7 @@ impl State {
                 .and_then(|v| serde_json::from_value(v.clone()).ok())
                 .unwrap_or_default(),
             last_toast: HashMap::new(),
+            tokens: HashMap::new(),
             // Transcript sequence numbers stay increasing across restarts.
             next_seq: now.timestamp_micros().max(0) as u64,
             out: Outbox::default(),
@@ -2119,4 +2122,39 @@ pub(crate) fn pr_branch(kind: RowKind, pr: Option<&PrSnapshot>) -> Option<String
     pr.filter(|_| kind != RowKind::PrReview)
         .map(|s| s.head_branch.clone())
         .filter(|b| !b.is_empty())
+}
+
+impl State {
+    /// The secret for `id`, made on first use; the session's processes get it in their environment.
+    pub fn session_token(&mut self, id: &SessionId) -> String {
+        self.tokens
+            .entry(id.clone())
+            .or_insert_with(|| uuid::Uuid::new_v4().simple().to_string())
+            .clone()
+    }
+
+    /// The session a socket client speaks for. A named session or a token must be proven by the
+    /// token the engine gave that session, so an agent cannot borrow another session's id.
+    pub fn claimed_session(
+        &self,
+        session: Option<&SessionId>,
+        token: Option<&str>,
+    ) -> Result<Option<SessionId>, String> {
+        let Some(token) = token else {
+            return match session {
+                None => Ok(None),
+                Some(s) => Err(format!("session {s} sent no PABRICA_SESSION_TOKEN")),
+            };
+        };
+        let owner = self
+            .tokens
+            .iter()
+            .find(|(_, t)| t.as_str() == token)
+            .map(|(s, _)| s.clone())
+            .ok_or("PABRICA_SESSION_TOKEN is not valid")?;
+        match session {
+            Some(s) if *s != owner => Err(format!("PABRICA_SESSION_TOKEN does not belong to {s}")),
+            _ => Ok(Some(owner)),
+        }
+    }
 }

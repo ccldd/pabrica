@@ -45,6 +45,22 @@ A row is **untrusted** when it is a PR review row, or when its PR's author is no
 - **Review requests start on hold.** With `auto_track_review_requests` on, a review request creates the row with **hold** set. No agent starts until I release the hold.
 - **Authors are remembered.** The engine records PRs written by someone else in the `prs.foreign` key, so a restart keeps them untrusted.
 
+## An agent cannot speak for another session
+
+Writes from an agent session are limited to its own task and row. The engine checks who is calling like this:
+
+1. **Each session gets a secret.** At launch the engine makes a random token (UUID v4, kept only in memory) and passes it as `PABRICA_SESSION_TOKEN`, next to `PABRICA_SESSION_ID`. "Take over in terminal" passes the same pair.
+2. **The CLI sends both.** `pabrica api` adds `session` and `token` to each request.
+3. **The engine checks the pair.** A request that names a session must carry that session's token. No token, a wrong token, or a token for a different id is refused with `forbidden`. A token alone binds the caller to the token's session.
+4. **No id and no token is a plain client.** That is the human's own CLI, with full socket rights.
+
+What an agent cannot do:
+
+- **Borrow another session.** Setting `PABRICA_SESSION_ID` to another id fails without that session's token, and tokens are never stored, logged or returned by the API.
+- **Drop its identity from the command line without asking you.** None of these is auto-approved: `PABRICA_SESSION_ID= pabrica api ...`, `env -u ...`, `env -i ...`, `unset ...; pabrica api ...`, `export ...=x; ...`, a heredoc with any of those, `sh -c`, or writing to the pipe directly. The rules `shell::is_read_only`, `api_call`, `heredoc_api_call` and the untrusted rule all refuse `$`, `=` prefixes, chains with non-read parts, and anything not starting `pabrica api`. Each one reaches you as a permission card (test: `commands_that_drop_or_swap_the_session_identity_always_ask`).
+
+**The gap left:** a trusted session in `acceptEdits` can write a script and run it through a command you pre-allowed in `allowed_tools` (for example, editing the `test` script, then `npm test`). That script can call `pabrica api` with no id and no token, as a plain client. Keep `allowed_tools` to commands whose behaviour the agent cannot change, or use `default` permission mode. Closing this fully needs the server to check the caller's process ancestry, which is not built.
+
 ## Key types
 
 ```rust

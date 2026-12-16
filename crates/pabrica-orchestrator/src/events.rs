@@ -939,4 +939,51 @@ mod tests {
         assert_eq!(ab_id("AB# none"), None);
         assert_eq!(ab_id("nothing"), None);
     }
+
+    #[test]
+    fn commands_that_drop_or_swap_the_session_identity_always_ask() {
+        let task = Task {
+            id: TaskId::from("task_1"),
+            row_id: RowId::from("row_1"),
+            kind: TaskKind::Develop,
+            title: "t".into(),
+            body_md: String::new(),
+            status: TaskStatus::InProgress,
+            block: None,
+            resolution: None,
+            assignee: None,
+            depends_on: vec![],
+            origin: TaskOrigin::Pipeline,
+            session: None,
+            order: 0,
+            url: None,
+            created_at: chrono::Utc::now(),
+            answer: None,
+        };
+        let call = r#"pabrica api task.complete '{"id":"task_2","summary":"x"}'"#;
+        for c in [
+            format!("PABRICA_SESSION_ID= {call}"),
+            format!("PABRICA_SESSION_TOKEN= {call}"),
+            format!("PABRICA_SESSION_ID=ses_other {call}"),
+            format!("env -u PABRICA_SESSION_ID {call}"),
+            format!("env -i {call}"),
+            format!("unset PABRICA_SESSION_ID; {call}"),
+            format!("unset PABRICA_SESSION_TOKEN && {call}"),
+            format!("export PABRICA_SESSION_ID=ses_other; {call}"),
+            format!("cd . && {call}"),
+            format!("ls | {call}"),
+            "PABRICA_SESSION_ID= pabrica api task.complete - <<'EOF'\n{\"id\":\"task_2\"}\nEOF".into(),
+            "unset PABRICA_SESSION_ID\npabrica api task.complete - <<'EOF'\n{\"id\":\"task_2\"}\nEOF"
+                .into(),
+            "env -u PABRICA_SESSION_ID pabrica api task.complete - <<'EOF'\n{}\nEOF".into(),
+            r#"echo '{"id":1,"method":"task.complete"}' > \\.\pipe\pabrica-me"#.into(),
+            r#"powershell -c "[IO.Pipes.NamedPipeClientStream]::new('pabrica-me')""#.into(),
+            "sh -c 'pabrica api task.complete'".into(),
+        ] {
+            let input = serde_json::json!({ "command": c });
+            assert!(!trusted_read("Bash", &input), "read: {c}");
+            assert!(!task_agent_may_run("Bash", &input, &task), "task: {c}");
+            assert!(!untrusted_may_run("Bash", &input), "untrusted: {c}");
+        }
+    }
 }

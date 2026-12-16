@@ -57,7 +57,10 @@ impl State {
             m.updated_at = now;
         }
         self.save_session(id);
-        let mut env = vec![("PABRICA_SESSION_ID".into(), id.to_string())];
+        let mut env = vec![
+            ("PABRICA_SESSION_ID".into(), id.to_string()),
+            ("PABRICA_SESSION_TOKEN".into(), self.session_token(id)),
+        ];
         let mut untrusted = false;
         if let Some(t) = &s.task_id {
             env.push(("PABRICA_TASK_ID".into(), t.to_string()));

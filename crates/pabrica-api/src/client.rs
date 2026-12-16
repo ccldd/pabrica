@@ -43,6 +43,11 @@ impl ApiClient {
         {
             req["session"] = s.into();
         }
+        if let Ok(t) = std::env::var("PABRICA_SESSION_TOKEN")
+            && !t.is_empty()
+        {
+            req["token"] = t.into();
+        }
         let mut line = serde_json::to_vec(&req)?;
         line.push(b'\n');
         self.send_raw(&line)?;
