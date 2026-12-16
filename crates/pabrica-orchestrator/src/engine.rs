@@ -873,6 +873,26 @@ impl Core {
         }
     }
 
+    /// Polls one PR now: its events go in as a poll's would, then the pane gets fresh detail.
+    fn refresh_pr(&self, pr: PrRef) {
+        let Some(p) = self.provider(&pr.provider) else {
+            return;
+        };
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            match p.refresh_pr(&pr).await {
+                Ok(evs) if !evs.is_empty() => {
+                    let _ = tx.send(Internal::Integration(evs));
+                }
+                Ok(_) | Err(ProviderError::Unsupported) => {}
+                Err(e) => tracing::warn!("pr.refresh {pr}: {e}"),
+            }
+            if let Ok(d) = p.pr_detail(&pr, true).await {
+                let _ = tx.send(Internal::PrDetail(Box::new(d)));
+            }
+        });
+    }
+
     fn fetch_pr(&self, pr: PrRef, fresh: bool, reply: Option<ReplyTx>) {
         let Some(p) = self.provider(&pr.provider) else {
             if let Some(r) = reply {
@@ -967,7 +987,7 @@ impl Core {
                 .map_err(|e| EngineError::new(ErrorCode::Internal, e.to_string())),
             PrGet { pr, fresh } => return self.fetch_pr(pr, fresh, Some(reply)),
             PrRefresh { pr } => {
-                self.fetch_pr(pr, true, None);
+                self.refresh_pr(pr);
                 Ok(Reply::Ok)
             }
             PrMarkReady { pr } => {

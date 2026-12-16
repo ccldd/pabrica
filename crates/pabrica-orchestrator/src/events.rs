@@ -820,6 +820,12 @@ fn issue_row(rows: &[Row], tasks: &[Task], url: &str) -> Option<RowId> {
 fn issue_title(url: &str) -> String {
     let path = url.split_once("://").map_or(url, |(_, p)| p);
     let parts: Vec<&str> = path.split('/').skip(1).collect();
+    // GitLab: `host/group/sub/project/-/issues/5`.
+    if let Some(i) = parts.iter().position(|p| *p == "-")
+        && let ["issues", n, ..] = &parts[i + 1..]
+    {
+        return format!("Issue {}#{n}", parts[..i].join("/"));
+    }
     match parts.as_slice() {
         [owner, repo, "issues", n, ..] => format!("Issue {owner}/{repo}#{n}"),
         _ => format!("Issue {url}"),
@@ -829,6 +835,38 @@ fn issue_title(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gitlab_issue_mentions_are_tracked_and_titled() {
+        const URL: &str = "https://gitlab.example.com/grp/sub/web/-/issues/5";
+        assert_eq!(issue_title(URL), "Issue grp/sub/web#5");
+        assert_eq!(
+            issue_title("https://github.com/o/r/issues/7"),
+            "Issue o/r#7"
+        );
+        let target = EntityRef::Url(URL.into());
+        let task = Task {
+            id: TaskId::from("task_1"),
+            row_id: RowId::from("row_1"),
+            kind: TaskKind::ClaudeMention,
+            title: "@claude".into(),
+            body_md: String::new(),
+            status: TaskStatus::InProgress,
+            block: None,
+            resolution: None,
+            assignee: None,
+            depends_on: vec![],
+            origin: TaskOrigin::Event {
+                key: pabrica_core::claude_mention_key(&target, "n1"),
+            },
+            session: None,
+            order: 0,
+            url: None,
+            created_at: chrono::Utc::now(),
+            answer: None,
+        };
+        assert_eq!(issue_url_of(&task), Some(URL));
+    }
 
     #[test]
     fn parses_pasted_urls() {

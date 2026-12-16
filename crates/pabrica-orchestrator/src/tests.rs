@@ -160,6 +160,8 @@ struct FakeProvider {
     /// How many of the next identity calls fail, like a network that is not up yet.
     identity_failures: Arc<Mutex<u32>>,
     polls: Arc<Mutex<u32>>,
+    /// What the next `refresh_pr` returns.
+    refreshed: Arc<Mutex<Vec<IntegrationEvent>>>,
 }
 
 #[async_trait]
@@ -199,6 +201,9 @@ impl Provider for FakeProvider {
             .get(pr)
             .cloned()
             .ok_or_else(|| ProviderError::NotFound(pr.to_string()))
+    }
+    async fn refresh_pr(&self, _pr: &PrRef) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        Ok(std::mem::take(&mut *self.refreshed.lock().unwrap()))
     }
     async fn work_item_detail(
         &self,
@@ -840,6 +845,33 @@ async fn a_crash_retries_once_with_resume_then_blocks() {
             .iter()
             .any(|n| n.kind == NotificationKind::AgentFailed && n.level == Level::Warning)
     );
+}
+
+#[tokio::test]
+async fn pr_refresh_feeds_the_polled_events_in() {
+    let h = H::new();
+    h.call(Command::OrchestratorPause).await;
+    let row = h.feature("refresh").await;
+    h.call(Command::RowUpdate {
+        id: row,
+        patch: RowPatch {
+            pr: Some(Some(pr_ref())),
+            ..Default::default()
+        },
+    })
+    .await;
+    let fail = EventKind::CiFailed {
+        head_sha: "abc".into(),
+        checks: vec!["build".into()],
+    };
+    *h.provider.refreshed.lock().unwrap() = vec![IntegrationEvent::new(
+        EntityRef::Pr(pr_ref()),
+        fail,
+        h.clock.now(),
+    )];
+    h.call(Command::PrRefresh { pr: pr_ref() }).await;
+    h.until(|| async { h.tasks().await.iter().any(|t| t.kind == TaskKind::FixCi) })
+        .await;
 }
 
 #[tokio::test]
