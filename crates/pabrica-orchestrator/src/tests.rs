@@ -132,7 +132,12 @@ impl Workspaces for Arc<FakeWorkspaces> {
             branch: repo.map(|_| format!("pabrica/{}", row_slug(row))),
         })
     }
-    async fn remove(&self, row: &Row, _repo: Option<&RepoConfig>) -> Result<(), WorkspaceError> {
+    async fn remove(
+        &self,
+        row: &Row,
+        _repo: Option<&RepoConfig>,
+        _merged: bool,
+    ) -> Result<(), WorkspaceError> {
         self.removed.lock().unwrap().push(row.id.clone());
         Ok(())
     }

@@ -56,7 +56,7 @@ pub trait Workspaces: Send + Sync {
 | `worktree` (default) | `git worktree add <data>/worktrees/<repo>/<row-slug> -b pabrica/<row-slug>` from the default branch |
 | `clone` | A full clone in the same place |
 | `in_place` | Uses the repo path as is; only one row per repo may be in flight |
-
+ `remove` never deletes a folder with uncommitted changes, or with commits that are on no remote and not on the base branch (unless the PR merged). It keeps the folder and raises a notification instead.
 PR review rows check out the PR head in a detached worktree. Rows with no repo run in a scratch folder. The `CleanupMerged` task ends with `remove`.
 
 ## Events to tasks

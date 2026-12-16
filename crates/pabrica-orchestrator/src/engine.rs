@@ -110,6 +110,12 @@ enum Internal {
     PrDetail(Box<PrDetail>),
     WorkItemDetail(Box<WorkItemDetail>),
     TerminalGone(TerminalId),
+    /// A closed row's folder still holds work, so it was not deleted.
+    WorkspaceKept {
+        row: Row,
+        path: String,
+        why: String,
+    },
     /// Clears the "already asked" mark so a retry can try again.
     MarkReadyFailed {
         pr: PrRef,
@@ -560,6 +566,17 @@ impl Core {
             Internal::MarkReadyFailed { pr, error, notify } => {
                 self.state.mark_ready_failed(&pr, error, notify, now);
             }
+            Internal::WorkspaceKept { row, path, why } => {
+                self.state.notify(
+                    NotificationKind::RowClosed,
+                    format!("Kept the folder of {}: {why}", row.title),
+                    format!("Nothing was deleted. Save or push the work in {path}, then delete the folder."),
+                    Some(EntityRef::Row(row.id.clone())),
+                    vec![crate::state::open_action(EntityRef::Row(row.id.clone()))],
+                    format!("kept:{}", row.id),
+                    now,
+                );
+            }
             Internal::TerminalGone(id) => {
                 if let Some(s) = self.terminals.remove(&id).and_then(|t| t.session) {
                     self.state.hand_back(&s, now);
@@ -743,12 +760,23 @@ impl Core {
                 }
             }
             Effect::RemoveWorkspace(row) => {
-                let deps = self.deps.clone();
+                let (deps, tx) = (self.deps.clone(), self.tx.clone());
+                let merged = row
+                    .pr
+                    .as_ref()
+                    .and_then(|p| self.state.pr_snapshot(p))
+                    .is_some_and(|s| s.state == PrState::Merged);
                 tokio::spawn(async move {
                     let cfg = deps.config.current();
                     let repo = row.repo.as_ref().and_then(|r| cfg.repo(r)).cloned();
-                    if let Err(e) = deps.workspaces.remove(&row, repo.as_ref()).await {
-                        tracing::warn!("could not remove the workspace of {}: {e}", row.id);
+                    match deps.workspaces.remove(&row, repo.as_ref(), merged).await {
+                        Ok(()) => {}
+                        Err(crate::WorkspaceError::Kept { path, why }) => {
+                            let _ = tx.send(Internal::WorkspaceKept { row, path, why });
+                        }
+                        Err(e) => {
+                            tracing::warn!("could not remove the workspace of {}: {e}", row.id)
+                        }
                     }
                 });
             }

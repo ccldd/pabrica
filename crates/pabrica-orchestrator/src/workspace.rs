@@ -13,6 +13,9 @@ pub enum WorkspaceError {
     Git(String),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    /// Not removed, so no work is lost.
+    #[error("kept {path}: {why}")]
+    Kept { path: String, why: String },
 }
 
 /// A prepared working folder, and the branch it is on when the row owns one.
@@ -30,7 +33,14 @@ pub trait Workspaces: Send + Sync {
         row: &Row,
         repo: Option<&RepoConfig>,
     ) -> Result<Workspace, WorkspaceError>;
-    async fn remove(&self, row: &Row, repo: Option<&RepoConfig>) -> Result<(), WorkspaceError>;
+    /// Deletes the folder, unless it holds uncommitted work, or commits that are not pushed
+    /// and not `merged`.
+    async fn remove(
+        &self,
+        row: &Row,
+        repo: Option<&RepoConfig>,
+        merged: bool,
+    ) -> Result<(), WorkspaceError>;
 }
 
 /// `fix-login-a1b2c3`: the title, then the end of the row id so slugs never collide.
@@ -99,6 +109,25 @@ fn pr_head_ref(row: &Row) -> Option<String> {
     } else {
         Some(format!("pull/{}/head", pr.number))
     }
+}
+
+/// Why deleting `path` would lose work: uncommitted changes, or (when `pushed` names the base
+/// branch) commits on no remote and not on the base.
+async fn unsaved_work(path: &Path, pushed: Option<&str>) -> Result<Option<String>, WorkspaceError> {
+    if !git(path, &["status", "--porcelain"]).await?.is_empty() {
+        return Ok(Some("it has uncommitted changes".into()));
+    }
+    if let Some(base) = pushed {
+        let ahead = git(
+            path,
+            &["rev-list", "--count", "HEAD", "--not", "--remotes", base],
+        )
+        .await?;
+        if ahead != "0" {
+            return Ok(Some(format!("it has {ahead} commits that are not pushed")));
+        }
+    }
+    Ok(None)
 }
 
 /// `in_place`: the repo folder itself, switched to the row's branch (or PR head) when clean.
@@ -225,10 +254,29 @@ impl Workspaces for GitWorkspaces {
         Ok(Workspace { path, branch })
     }
 
-    async fn remove(&self, row: &Row, repo: Option<&RepoConfig>) -> Result<(), WorkspaceError> {
+    async fn remove(
+        &self,
+        row: &Row,
+        repo: Option<&RepoConfig>,
+        merged: bool,
+    ) -> Result<(), WorkspaceError> {
         let path = self.place(row, repo);
         if !path.exists() {
             return Ok(());
+        }
+        if repo.is_some_and(|r| r.isolation != Isolation::InPlace) {
+            let review = row.kind == pabrica_core::RowKind::PrReview;
+            let base = match repo.and_then(|r| r.default_branch.clone()) {
+                Some(b) => b,
+                None => git(&path, &["rev-parse", "--abbrev-ref", "origin/HEAD"])
+                    .await
+                    .unwrap_or_else(|_| "main".into()),
+            };
+            let pushed = (!review && !merged).then_some(base.as_str());
+            if let Some(why) = unsaved_work(&path, pushed).await? {
+                let path = path.display().to_string();
+                return Err(WorkspaceError::Kept { path, why });
+            }
         }
         match repo {
             Some(r) if r.isolation == Isolation::Worktree => {
@@ -326,7 +374,7 @@ mod tests {
         assert_eq!(Some(head), wb.branch);
         // Ensuring again is a no-op.
         assert_eq!(ws.ensure(&a, Some(&repo)).await.unwrap(), wa);
-        ws.remove(&a, Some(&repo)).await.unwrap();
+        ws.remove(&a, Some(&repo), false).await.unwrap();
         assert!(!wa.path.exists());
     }
 
@@ -380,5 +428,44 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(Some(head), wa.branch);
+    }
+
+    #[tokio::test]
+    async fn a_worktree_with_unsaved_work_is_kept() {
+        if !have_git() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo_path = dir.path().join("repo");
+        std::fs::create_dir_all(&repo_path).unwrap();
+        git(&repo_path, &["init", "-q", "-b", "main"])
+            .await
+            .unwrap();
+        let commit = ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q"];
+        let mut args = commit.to_vec();
+        args.extend(["--allow-empty", "-m", "i"]);
+        git(&repo_path, &args).await.unwrap();
+        let repo = RepoConfig {
+            id: "app".into(),
+            path: repo_path.clone(),
+            default_branch: Some("main".into()),
+            isolation: Isolation::Worktree,
+        };
+        let ws = GitWorkspaces::new(&dir.path().join("data"));
+        let a = row("Keep me");
+        let w = ws.ensure(&a, Some(&repo)).await.unwrap();
+        std::fs::write(w.path.join("wip.txt"), "half done").unwrap();
+        let kept = ws.remove(&a, Some(&repo), false).await.unwrap_err();
+        assert!(kept.to_string().contains("uncommitted"), "{kept}");
+        git(&w.path, &["add", "."]).await.unwrap();
+        let mut args = commit.to_vec();
+        args.extend(["-m", "wip"]);
+        git(&w.path, &args).await.unwrap();
+        let kept = ws.remove(&a, Some(&repo), false).await.unwrap_err();
+        assert!(kept.to_string().contains("not pushed"), "{kept}");
+        assert!(w.path.exists());
+        // A merged PR's squashed commits are safe on the host.
+        ws.remove(&a, Some(&repo), true).await.unwrap();
+        assert!(!w.path.exists());
     }
 }
