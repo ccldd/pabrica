@@ -13,6 +13,7 @@ use pabrica_core::*;
 use pabrica_integrations::{Provider, ProviderAction, ProviderError, Tracked};
 use tokio::sync::watch;
 
+use crate::chat::{ChatLaunch, Chats};
 use crate::persist::EngineStore;
 use crate::state::{Effect, Launch, State};
 use crate::{Autostart, Clock, OsNotifier, Ptys, Workspace, Workspaces};
@@ -104,6 +105,25 @@ enum Internal {
     PrDetail(Box<PrDetail>),
     WorkItemDetail(Box<WorkItemDetail>),
     TerminalGone(TerminalId),
+    ChatLaunched {
+        chat: ChatId,
+        epoch: u64,
+        handle: SessionHandle,
+    },
+    ChatLaunchFailed {
+        chat: ChatId,
+        epoch: u64,
+        error: String,
+    },
+    ChatEvent {
+        chat: ChatId,
+        epoch: u64,
+        event: AgentEvent,
+    },
+    ChatGone {
+        chat: ChatId,
+        epoch: u64,
+    },
 }
 
 /// An open PTY. `ready` fires on the first resize, once the view listens.
@@ -128,11 +148,14 @@ struct Core {
     setup_lock: Arc<tokio::sync::Mutex<()>>,
     terminals: HashMap<TerminalId, Term>,
     next_terminal: u64,
+    chats: Chats,
+    /// The live chat processes, by epoch.
+    chat_controls: HashMap<ChatId, (u64, flume::Sender<AgentControl>)>,
 }
 
 async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<IntegrationEvent>>) {
     let deps = Arc::new(deps);
-    let loaded = match deps.store.load().await {
+    let mut loaded = match deps.store.load().await {
         Ok(l) => l,
         Err(e) => {
             tracing::error!("engine could not load its state: {e}");
@@ -145,6 +168,7 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
             return;
         }
     };
+    let chats = Chats::new(std::mem::take(&mut loaded.chats));
     let now = deps.clock.now();
     let (tx, rx) = flume::unbounded();
     let (tracked, _) = watch::channel(Tracked::default());
@@ -160,6 +184,8 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
         setup_lock: Arc::new(tokio::sync::Mutex::new(())),
         terminals: HashMap::new(),
         next_terminal: 0,
+        chats,
+        chat_controls: HashMap::new(),
     };
     for l in core.state.recover(now) {
         core.launch(l);
@@ -355,6 +381,27 @@ impl Core {
                     self.state.hand_back(&s, now);
                 }
             }
+            Internal::ChatLaunched {
+                chat,
+                epoch,
+                handle,
+            } => self.chat_launched(chat, epoch, handle),
+            Internal::ChatLaunchFailed { chat, epoch, error } => {
+                self.chats.launch_failed(&chat, epoch, error, now);
+            }
+            Internal::ChatEvent { chat, epoch, event } => {
+                self.chats.on_event(&chat, epoch, event, now)
+            }
+            Internal::ChatGone { chat, epoch } => {
+                if self
+                    .chat_controls
+                    .get(&chat)
+                    .is_some_and(|(g, _)| *g == epoch)
+                {
+                    self.chat_controls.remove(&chat);
+                }
+                self.chats.gone(&chat, epoch, now);
+            }
         }
     }
 
@@ -465,6 +512,7 @@ impl Core {
     }
 
     async fn flush(&mut self) {
+        self.flush_chats();
         let out = std::mem::take(&mut self.state.out);
         for e in out.effects {
             self.effect(e);
@@ -760,15 +808,23 @@ impl Core {
                 .await
                 .map(|_| Reply::Ok)
                 .map_err(|e| EngineError::new(ErrorCode::Internal, e.to_string())),
-            ChatList
-            | ChatCreate
-            | ChatGet { .. }
-            | ChatSend { .. }
-            | ChatConfirm { .. }
-            | ChatStop { .. }
-            | ChatDelete { .. }
-            | ChatSetAllowWrites { .. }
-            | EventsSubscribe { .. } => Err(EngineError::unsupported(command.method())),
+            ChatList => Ok(self.chats.list()),
+            ChatCreate => Ok(self.chats.create(now)),
+            ChatGet { id } => self.chats.get(&id),
+            ChatSend {
+                chat,
+                text,
+                context,
+            } => self.chats.send(&chat, text, context, now),
+            ChatConfirm {
+                chat,
+                call_id,
+                allow,
+            } => self.chats.confirm(&chat, &call_id, allow),
+            ChatStop { chat } => self.chats.stop(&chat, now),
+            ChatDelete { id } => self.chats.delete(&id),
+            ChatSetAllowWrites { chat, allow } => self.chats.set_allow_writes(&chat, allow, now),
+            EventsSubscribe { .. } => Err(EngineError::unsupported(command.method())),
             TerminalOpen { target, size } => self.open_terminal(target, size, now).await,
             TerminalInput { id, bytes } => self.to_terminal(id, PtyInput::Bytes(bytes)),
             TerminalResize { id, size } => {
@@ -1051,5 +1107,83 @@ impl Core {
             },
         );
         Ok(Reply::Terminal { id })
+    }
+}
+
+impl Core {
+    /// Moves what the chats produced into the outbox, and sends or starts their processes.
+    fn flush_chats(&mut self) {
+        let out = std::mem::take(&mut self.chats.out);
+        self.state.out.changes.extend(out.changes);
+        self.state.out.events.extend(out.events);
+        for (chat, msg) in out.controls {
+            let stop = msg == AgentControl::Stop;
+            if let Some((_, c)) = self.chat_controls.get(&chat) {
+                let _ = c.send(msg);
+            }
+            if stop {
+                self.chat_controls.remove(&chat);
+            }
+        }
+        for l in out.launches {
+            self.launch_chat(l);
+        }
+    }
+
+    fn launch_chat(&self, l: ChatLaunch) {
+        let (deps, tx) = (self.deps.clone(), self.tx.clone());
+        tokio::spawn(async move {
+            let cfg = deps.config.current();
+            // Chats run in a scratch folder: they read and change pabrica, not code.
+            let cwd = deps.options.data_dir.join("chat");
+            if let Err(e) = tokio::fs::create_dir_all(&cwd).await {
+                tracing::warn!("could not create the chat folder: {e}");
+            }
+            let spec = SessionSpec {
+                session: l.session,
+                resume: l.resume,
+                cwd,
+                model: crate::chat::chat_model(&cfg.agents.chat_model),
+                prompt: l.prompt,
+                system_append: crate::chat::system_prompt(),
+                permission_mode: PermissionMode::Default,
+                env: vec![("PABRICA_CHAT_ID".into(), l.chat.0.clone())],
+            };
+            let (chat, epoch) = (l.chat, l.epoch);
+            let msg = match deps.driver.start(spec).await {
+                Ok(handle) => Internal::ChatLaunched {
+                    chat,
+                    epoch,
+                    handle,
+                },
+                Err(e) => Internal::ChatLaunchFailed {
+                    chat,
+                    epoch,
+                    error: e.to_string(),
+                },
+            };
+            let _ = tx.send(msg);
+        });
+    }
+
+    fn chat_launched(&mut self, chat: ChatId, epoch: u64, handle: SessionHandle) {
+        if !self.chats.launched(&chat, epoch) {
+            // The chat was deleted, or a newer process replaced this one.
+            let _ = handle.control.send(AgentControl::Stop);
+            return;
+        }
+        self.chat_controls
+            .insert(chat.clone(), (epoch, handle.control));
+        let (tx, events) = (self.tx.clone(), handle.events);
+        tokio::spawn(async move {
+            while let Ok(event) = events.recv_async().await {
+                let _ = tx.send(Internal::ChatEvent {
+                    chat: chat.clone(),
+                    epoch,
+                    event,
+                });
+            }
+            let _ = tx.send(Internal::ChatGone { chat, epoch });
+        });
     }
 }

@@ -26,6 +26,8 @@ pub struct Loaded {
     pub work_items: Vec<WorkItemSnapshot>,
     /// Small state: pins, pause, do-not-disturb.
     pub kv: BTreeMap<String, serde_json::Value>,
+    /// Ask Claude chats with their messages.
+    pub chats: Vec<StoredChat>,
 }
 
 /// One write. The engine batches them after each message it handles.
@@ -52,6 +54,16 @@ pub enum Change {
     WorkItem(WorkItemSnapshot),
     Kv(String, serde_json::Value),
     Transcript(SessionId, AgentEventRecord),
+    Chat(Box<StoredChat>),
+    DeleteChat(ChatId),
+}
+
+/// A chat as saved: what the UI shows, plus the Claude session to resume.
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct StoredChat {
+    pub detail: ChatDetail,
+    #[serde(default)]
+    pub claude_session_id: Option<String>,
 }
 
 #[async_trait]
@@ -133,6 +145,8 @@ impl EngineStore for MemoryStore {
                     s.kv.insert(k, v);
                 }
                 Change::Transcript(id, ev) => transcripts.entry(id).or_default().push(ev),
+                Change::Chat(c) => upsert(&mut s.chats, *c, |x| x.detail.chat.id.clone()),
+                Change::DeleteChat(id) => s.chats.retain(|x| x.detail.chat.id != id),
             }
         }
         Ok(())

@@ -80,7 +80,44 @@ fn load(s: &Store) -> Result<Loaded, StoreError> {
         prs: s.pr_snapshots()?,
         work_items: s.work_item_snapshots()?,
         kv: kvs,
+        chats: load_chats(s)?,
     })
+}
+
+/// Chats live in kv: `chat:<id>` each, and `chats.index` lists the ids.
+const CHAT_INDEX: &str = "chats.index";
+
+fn chat_key(id: &ChatId) -> String {
+    format!("chat:{id}")
+}
+
+fn load_chats(s: &Store) -> Result<Vec<crate::StoredChat>, StoreError> {
+    let ids: Vec<ChatId> = s.kv_get(CHAT_INDEX)?.unwrap_or_default();
+    let mut out = Vec::new();
+    for id in ids {
+        if let Some(c) = s.kv_get(&chat_key(&id))? {
+            out.push(c);
+        }
+    }
+    Ok(out)
+}
+
+fn save_chat(s: &Store, c: &crate::StoredChat) -> Result<(), StoreError> {
+    let id = &c.detail.chat.id;
+    s.kv_set(&chat_key(id), c)?;
+    let mut ids: Vec<ChatId> = s.kv_get(CHAT_INDEX)?.unwrap_or_default();
+    if !ids.contains(id) {
+        ids.push(id.clone());
+        s.kv_set(CHAT_INDEX, &ids)?;
+    }
+    Ok(())
+}
+
+fn delete_chat(s: &Store, id: &ChatId) -> Result<(), StoreError> {
+    s.kv_delete(&chat_key(id))?;
+    let mut ids: Vec<ChatId> = s.kv_get(CHAT_INDEX)?.unwrap_or_default();
+    ids.retain(|x| x != id);
+    s.kv_set(CHAT_INDEX, &ids)
 }
 
 fn apply(s: &Store, c: &Change) -> Result<(), StoreError> {
@@ -110,6 +147,8 @@ fn apply(s: &Store, c: &Change) -> Result<(), StoreError> {
         Change::WorkItem(w) => s.put_work_item_snapshot(w),
         Change::Kv(k, v) => s.kv_set(k, v),
         Change::Transcript(id, ev) => s.append_session_event(id, ev),
+        Change::Chat(c) => save_chat(s, c),
+        Change::DeleteChat(id) => delete_chat(s, id),
     }
 }
 
@@ -268,5 +307,44 @@ mod tests {
         es.clear_http_cache().await.unwrap();
         assert_eq!(store.cache_get("a").unwrap(), None);
         assert_eq!(store.cache_get("b").unwrap(), None);
+    }
+}
+
+#[cfg(test)]
+mod chat_tests {
+    use super::*;
+    use crate::{FakeClock, StoredChat};
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn chats_round_trip_and_delete() {
+        let clock = Arc::new(FakeClock::new(chrono::Utc::now()));
+        let es = SqliteEngineStore::new(Store::open_in_memory().unwrap(), clock);
+        let chat = |title: &str| StoredChat {
+            detail: ChatDetail {
+                chat: Chat {
+                    id: ChatId::new(),
+                    title: title.into(),
+                    session: SessionId::new(),
+                    allow_writes: false,
+                    updated_at: chrono::Utc::now(),
+                },
+                messages: vec![],
+            },
+            claude_session_id: Some("c1".into()),
+        };
+        let (a, b) = (chat("a"), chat("b"));
+        es.apply(vec![
+            Change::Chat(Box::new(a.clone())),
+            Change::Chat(Box::new(b.clone())),
+            Change::Chat(Box::new(a.clone())),
+        ])
+        .await
+        .unwrap();
+        assert_eq!(es.load().await.unwrap().chats, vec![a.clone(), b.clone()]);
+        es.apply(vec![Change::DeleteChat(a.detail.chat.id.clone())])
+            .await
+            .unwrap();
+        assert_eq!(es.load().await.unwrap().chats, vec![b]);
     }
 }

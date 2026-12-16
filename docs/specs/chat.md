@@ -115,7 +115,16 @@ pub trait ProvidesContext {
 - **Tests**: AC1 against a scripted engine, AC4 (confirm state), AC7 (link parsing), AC8 (scrubbing), and labels.
 
 **Left:**
-- The engine side: sessions, the system prompt (it must ask for `pabrica://` links), and the read-only auto-allow.
-- AC3, AC5 and AC6 need the real engine.
+
+- AC3 (real CLI) has not been run.
 - "Turn into row".
 - The `Ctrl+Shift+J` binding (S10).
+
+**Engine (S8 follow-up):** `Chats` in `pabrica-orchestrator/src/chat.rs`.
+
+- **Sessions**: one Claude process per chat, through `AgentDriver`, in `<data>/chat`, outside the agent slots. Model is `agents.chat_model`, but never sonnet or haiku (falls back to opus).
+- **Prompt**: the system prompt says what pabrica is, to use `pabrica api ...` from the shell, and to link items as `pabrica://row/<id>`, `pabrica://task/<id>`, `pabrica://todo/<id>`. Each turn starts with the `ScreenContext` as a fenced JSON block, with token, secret and password keys dropped.
+- **Streaming**: `ChatDelta` Text, ToolCall (one card per tool use), Error and Done.
+- **Permissions**: a plain `pabrica api <read method>` runs at once. Writes show a card until `chat.confirm`, unless "allow changes" is on. `pr.merge`, `app.confirm`, `chat.*` writes and `secret.*` always ask. Any other tool that asks gets a card.
+- **Saved**: chats and the Claude session id persist in kv, so a chat resumes with `--resume` after a restart.
+- **Tests**: AC1, AC4, AC5, AC6 and AC8 with fakes.

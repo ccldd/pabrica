@@ -1,0 +1,679 @@
+//! Ask Claude chats: one Claude session per chat, outside the agent slots.
+//!
+//! `Chats` holds no IO. Each call leaves what to persist, publish, send and launch in its
+//! outbox, and the engine carries it out.
+
+use std::collections::HashMap;
+
+use pabrica_agents::{AgentControl, AgentEvent};
+use pabrica_core::*;
+use serde_json::{Value, json};
+
+use crate::persist::{Change, StoredChat};
+
+/// Methods a chat may never run without asking, even with changes allowed.
+const ALWAYS_ASK: [&str; 6] = [
+    "pr.merge",
+    "app.confirm",
+    "chat.confirm",
+    "chat.set_allow_writes",
+    "secret.set",
+    "secret.delete",
+];
+
+const NEW_TITLE: &str = "New chat";
+
+/// What the engine starts for a chat that has no live process.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatLaunch {
+    pub chat: ChatId,
+    pub epoch: u64,
+    pub session: SessionId,
+    pub resume: Option<String>,
+    pub prompt: String,
+}
+
+#[derive(Default)]
+pub struct ChatOut {
+    pub changes: Vec<Change>,
+    pub events: Vec<Event>,
+    pub controls: Vec<(ChatId, AgentControl)>,
+    pub launches: Vec<ChatLaunch>,
+}
+
+/// The live side of one chat. Lost on restart; the Claude session id is not.
+#[derive(Default)]
+struct Run {
+    /// Bumped per process, so events from an old one are ignored.
+    epoch: u64,
+    live: bool,
+    starting: bool,
+    /// Turns typed while the process was starting.
+    queued: Vec<String>,
+    /// The assistant message being streamed.
+    answer: Option<MessageId>,
+    /// Card id to the CLI's permission request id.
+    permissions: HashMap<String, String>,
+    /// An open ask-the-user request; the next message answers it.
+    question: Option<String>,
+    next_call: u64,
+}
+
+#[derive(Default)]
+pub struct Chats {
+    list: Vec<StoredChat>,
+    runs: HashMap<ChatId, Run>,
+    pub out: ChatOut,
+}
+
+impl Chats {
+    pub fn new(list: Vec<StoredChat>) -> Self {
+        Self {
+            list,
+            ..Self::default()
+        }
+    }
+
+    fn index(&self, id: &ChatId) -> Result<usize, EngineError> {
+        self.list
+            .iter()
+            .position(|c| &c.detail.chat.id == id)
+            .ok_or_else(|| EngineError::not_found(format!("chat {id}")))
+    }
+
+    fn save(&mut self, i: usize) {
+        self.out
+            .changes
+            .push(Change::Chat(Box::new(self.list[i].clone())));
+    }
+
+    fn delta(&mut self, chat: &ChatId, delta: ChatDeltaKind) {
+        self.out.events.push(Event::ChatDelta {
+            chat: chat.clone(),
+            delta,
+        });
+    }
+
+    pub fn list(&self) -> Reply {
+        let mut chats: Vec<Chat> = self.list.iter().map(|c| c.detail.chat.clone()).collect();
+        chats.sort_by_key(|c| std::cmp::Reverse(c.updated_at));
+        Reply::Chats(chats)
+    }
+
+    pub fn get(&self, id: &ChatId) -> Result<Reply, EngineError> {
+        let i = self.index(id)?;
+        Ok(Reply::Chat(Box::new(self.list[i].detail.clone())))
+    }
+
+    pub fn create(&mut self, now: Timestamp) -> Reply {
+        let chat = Chat {
+            id: ChatId::new(),
+            title: NEW_TITLE.into(),
+            session: SessionId::new(),
+            allow_writes: false,
+            updated_at: now,
+        };
+        self.list.push(StoredChat {
+            detail: ChatDetail {
+                chat,
+                messages: Vec::new(),
+            },
+            claude_session_id: None,
+        });
+        let i = self.list.len() - 1;
+        self.save(i);
+        Reply::Chat(Box::new(self.list[i].detail.clone()))
+    }
+
+    pub fn delete(&mut self, id: &ChatId) -> Result<Reply, EngineError> {
+        let i = self.index(id)?;
+        self.list.remove(i);
+        if self.runs.remove(id).is_some_and(|r| r.live) {
+            self.out.controls.push((id.clone(), AgentControl::Stop));
+        }
+        self.out.changes.push(Change::DeleteChat(id.clone()));
+        Ok(Reply::Ok)
+    }
+
+    pub fn set_allow_writes(
+        &mut self,
+        id: &ChatId,
+        allow: bool,
+        now: Timestamp,
+    ) -> Result<Reply, EngineError> {
+        let i = self.index(id)?;
+        self.list[i].detail.chat.allow_writes = allow;
+        self.list[i].detail.chat.updated_at = now;
+        self.save(i);
+        if allow {
+            // Cards already waiting go through too, except the ones that always ask.
+            let waiting: Vec<String> = self.list[i]
+                .detail
+                .messages
+                .iter()
+                .flat_map(|m| &m.tool_calls)
+                .filter(|c| c.state == ToolCallState::AwaitingConfirm)
+                .filter(|c| !ALWAYS_ASK.contains(&c.method.as_str()))
+                .map(|c| c.call_id.clone())
+                .collect();
+            for call in waiting {
+                self.confirm(id, &call, true)?;
+            }
+        }
+        Ok(Reply::Ok)
+    }
+
+    /// Adds my message and sends it, starting or resuming Claude as needed.
+    pub fn send(
+        &mut self,
+        id: &ChatId,
+        text: String,
+        context: Option<ScreenContext>,
+        now: Timestamp,
+    ) -> Result<Reply, EngineError> {
+        let i = self.index(id)?;
+        let run = self.runs.entry(id.clone()).or_default();
+        if run.answer.is_some() {
+            return Err(EngineError::new(
+                ErrorCode::Rule,
+                "Claude is still answering. Stop it first.",
+            ));
+        }
+        let answer = MessageId::new();
+        run.answer = Some(answer.clone());
+        let turn = turn_text(&text, context.as_ref());
+        let msg = if let Some(request_id) = run.question.take() {
+            Some(AgentControl::Answer {
+                request_id,
+                text: turn,
+            })
+        } else if run.live {
+            Some(AgentControl::UserMessage(turn))
+        } else if run.starting {
+            run.queued.push(turn);
+            None
+        } else {
+            run.epoch += 1;
+            run.starting = true;
+            self.out.launches.push(ChatLaunch {
+                chat: id.clone(),
+                epoch: run.epoch,
+                session: self.list[i].detail.chat.session.clone(),
+                resume: self.list[i].claude_session_id.clone(),
+                prompt: turn,
+            });
+            None
+        };
+        if let Some(m) = msg {
+            self.out.controls.push((id.clone(), m));
+        }
+
+        let c = &mut self.list[i].detail;
+        if c.chat.title == NEW_TITLE {
+            c.chat.title = crate::state::first_line(&text);
+        }
+        c.chat.updated_at = now;
+        c.messages.push(ChatMessage {
+            id: MessageId::new(),
+            chat: id.clone(),
+            role: ChatRole::User,
+            text_md: text,
+            tool_calls: Vec::new(),
+            context_label: context.as_ref().map(context_label),
+            at: now,
+        });
+        c.messages.push(ChatMessage {
+            id: answer,
+            chat: id.clone(),
+            role: ChatRole::Assistant,
+            text_md: String::new(),
+            tool_calls: Vec::new(),
+            context_label: None,
+            at: now,
+        });
+        self.save(i);
+        Ok(Reply::Ok)
+    }
+
+    pub fn stop(&mut self, id: &ChatId, now: Timestamp) -> Result<Reply, EngineError> {
+        self.index(id)?;
+        if let Some(run) = self.runs.get(id)
+            && run.answer.is_some()
+        {
+            if run.live {
+                self.out
+                    .controls
+                    .push((id.clone(), AgentControl::Interrupt));
+            }
+            self.finish(id, None, now);
+        }
+        Ok(Reply::Ok)
+    }
+
+    /// My Allow or Deny on a card.
+    pub fn confirm(&mut self, id: &ChatId, call: &str, allow: bool) -> Result<Reply, EngineError> {
+        self.index(id)?;
+        let request_id = self
+            .runs
+            .get_mut(id)
+            .and_then(|r| r.permissions.remove(call))
+            .ok_or_else(|| EngineError::not_found(format!("pending call {call}")))?;
+        let note = (!allow).then(|| "The user denied this. Do not retry it.".to_owned());
+        self.out.controls.push((
+            id.clone(),
+            AgentControl::PermissionReply {
+                request_id,
+                allow,
+                note,
+            },
+        ));
+        let state = if allow {
+            ToolCallState::Running
+        } else {
+            ToolCallState::Denied
+        };
+        self.set_call_state(id, call, state);
+        Ok(Reply::Ok)
+    }
+
+    pub fn launched(&mut self, id: &ChatId, epoch: u64) -> bool {
+        let Some(run) = self.runs.get_mut(id).filter(|r| r.epoch == epoch) else {
+            return false;
+        };
+        run.starting = false;
+        run.live = true;
+        for turn in std::mem::take(&mut run.queued) {
+            self.out
+                .controls
+                .push((id.clone(), AgentControl::UserMessage(turn)));
+        }
+        true
+    }
+
+    pub fn launch_failed(&mut self, id: &ChatId, epoch: u64, error: String, now: Timestamp) {
+        let Some(run) = self.runs.get_mut(id).filter(|r| r.epoch == epoch) else {
+            return;
+        };
+        run.starting = false;
+        run.queued.clear();
+        // A stale Claude session should not fail every later message too.
+        if let Ok(i) = self.index(id) {
+            self.list[i].claude_session_id = None;
+        }
+        self.finish(id, Some(error), now);
+    }
+
+    /// The process is gone.
+    pub fn gone(&mut self, id: &ChatId, epoch: u64, now: Timestamp) {
+        let Some(run) = self.runs.get_mut(id).filter(|r| r.epoch == epoch) else {
+            return;
+        };
+        run.live = false;
+        run.starting = false;
+        run.permissions.clear();
+        run.question = None;
+        if run.answer.is_some() {
+            self.finish(id, Some("Claude stopped unexpectedly.".into()), now);
+        }
+    }
+
+    pub fn on_event(&mut self, id: &ChatId, epoch: u64, ev: AgentEvent, now: Timestamp) {
+        let Ok(i) = self.index(id) else { return };
+        if self.runs.get(id).is_none_or(|r| r.epoch != epoch) {
+            return;
+        }
+        match ev {
+            AgentEvent::Started { claude_session_id } => {
+                self.list[i].claude_session_id = Some(claude_session_id);
+                self.save(i);
+            }
+            AgentEvent::AssistantText(text) => self.append(id, &text),
+            AgentEvent::ToolUse { name, summary } => {
+                let command = summary
+                    .strip_prefix(&format!("{name}: "))
+                    .unwrap_or(&summary);
+                let (method, params) = match api_call(command) {
+                    Some(c) if name == "Bash" => c,
+                    _ => (name, json!({ "summary": command })),
+                };
+                let call_id = self.new_call_id(id);
+                self.push_call(
+                    id,
+                    ToolCallView {
+                        call_id,
+                        method,
+                        params,
+                        state: ToolCallState::Running,
+                    },
+                );
+            }
+            AgentEvent::PermissionRequest {
+                request_id,
+                tool,
+                input,
+            } => self.permission(id, i, request_id, &tool, input),
+            AgentEvent::Question {
+                request_id, text, ..
+            } => {
+                self.append(id, &text);
+                if let Some(r) = self.runs.get_mut(id) {
+                    r.question = Some(request_id);
+                }
+                self.finish(id, None, now);
+            }
+            AgentEvent::Usage { .. } => {}
+            AgentEvent::TurnEnded {
+                is_error,
+                last_text,
+            } => {
+                let empty = self.answer_mut(id).is_none_or(|m| m.text_md.is_empty());
+                if !is_error && empty && !last_text.is_empty() {
+                    self.append(id, &last_text);
+                }
+                let error = is_error.then(|| {
+                    if last_text.is_empty() {
+                        "Claude stopped with an error.".to_owned()
+                    } else {
+                        last_text
+                    }
+                });
+                self.finish(id, error, now);
+            }
+            AgentEvent::Exited { .. } => self.gone(id, epoch, now),
+        }
+    }
+
+    /// Reads run at once; changes wait for me unless the chat allows them.
+    fn permission(&mut self, id: &ChatId, i: usize, request_id: String, tool: &str, input: Value) {
+        let command = input.get("command").and_then(Value::as_str).unwrap_or("");
+        let call = (tool == "Bash").then(|| api_call(command)).flatten();
+        let allow = match &call {
+            Some((method, _)) => match Command::METHODS.iter().find(|m| m.name == method) {
+                Some(m) if !m.writes => true,
+                Some(m) => self.list[i].detail.chat.allow_writes && !ALWAYS_ASK.contains(&m.name),
+                None => false,
+            },
+            None => false,
+        };
+        if allow {
+            self.out.controls.push((
+                id.clone(),
+                AgentControl::PermissionReply {
+                    request_id,
+                    allow: true,
+                    note: None,
+                },
+            ));
+            return;
+        }
+        let (method, params) = call.unwrap_or_else(|| (tool.to_owned(), input));
+        // The card for this call is usually already there from its ToolUse.
+        let existing = self.answer_mut(id).and_then(|m| {
+            m.tool_calls
+                .iter()
+                .rev()
+                .find(|c| c.state == ToolCallState::Running && c.method == method)
+                .map(|c| c.call_id.clone())
+        });
+        let call_id = existing.unwrap_or_else(|| self.new_call_id(id));
+        if let Some(r) = self.runs.get_mut(id) {
+            r.permissions.insert(call_id.clone(), request_id);
+        }
+        self.push_call(
+            id,
+            ToolCallView {
+                call_id,
+                method,
+                params,
+                state: ToolCallState::AwaitingConfirm,
+            },
+        );
+    }
+
+    fn new_call_id(&mut self, id: &ChatId) -> String {
+        let r = self.runs.entry(id.clone()).or_default();
+        r.next_call += 1;
+        format!("call-{}-{}", r.epoch, r.next_call)
+    }
+
+    fn answer_mut(&mut self, id: &ChatId) -> Option<&mut ChatMessage> {
+        let answer = self.runs.get(id)?.answer.clone()?;
+        let i = self.index(id).ok()?;
+        self.list[i]
+            .detail
+            .messages
+            .iter_mut()
+            .find(|m| m.id == answer)
+    }
+
+    fn append(&mut self, id: &ChatId, text: &str) {
+        let Some(m) = self.answer_mut(id) else { return };
+        let piece = if m.text_md.is_empty() {
+            text.to_owned()
+        } else {
+            format!("\n\n{text}")
+        };
+        m.text_md.push_str(&piece);
+        let message = m.id.clone();
+        self.delta(
+            id,
+            ChatDeltaKind::Text {
+                message,
+                text: piece,
+            },
+        );
+    }
+
+    fn push_call(&mut self, id: &ChatId, call: ToolCallView) {
+        if let Some(m) = self.answer_mut(id) {
+            match m.tool_calls.iter_mut().find(|c| c.call_id == call.call_id) {
+                Some(c) => *c = call.clone(),
+                None => m.tool_calls.push(call.clone()),
+            }
+        }
+        self.delta(id, ChatDeltaKind::ToolCall(call));
+    }
+
+    fn set_call_state(&mut self, id: &ChatId, call: &str, state: ToolCallState) {
+        let Ok(i) = self.index(id) else { return };
+        let found = self.list[i]
+            .detail
+            .messages
+            .iter_mut()
+            .flat_map(|m| m.tool_calls.iter_mut())
+            .find(|c| c.call_id == call);
+        if let Some(c) = found {
+            c.state = state;
+            let c = c.clone();
+            self.save(i);
+            self.delta(id, ChatDeltaKind::ToolCall(c));
+        }
+    }
+
+    /// Ends the streamed answer: settles its cards, saves it and tells the UI.
+    fn finish(&mut self, id: &ChatId, error: Option<String>, now: Timestamp) {
+        let Some(answer) = self.runs.get_mut(id).and_then(|r| r.answer.take()) else {
+            return;
+        };
+        let Ok(i) = self.index(id) else { return };
+        let mut settled = Vec::new();
+        if let Some(m) = self.list[i]
+            .detail
+            .messages
+            .iter_mut()
+            .find(|m| m.id == answer)
+        {
+            for c in m.tool_calls.iter_mut() {
+                let to = match c.state {
+                    ToolCallState::Running => ToolCallState::Done,
+                    ToolCallState::AwaitingConfirm => ToolCallState::Denied,
+                    _ => continue,
+                };
+                c.state = to;
+                settled.push(c.clone());
+            }
+        }
+        if let Some(r) = self.runs.get_mut(id) {
+            r.permissions.clear();
+        }
+        self.list[i].detail.chat.updated_at = now;
+        self.save(i);
+        for c in settled {
+            self.delta(id, ChatDeltaKind::ToolCall(c));
+        }
+        if let Some(message) = error {
+            self.delta(id, ChatDeltaKind::Error { message });
+        }
+        self.delta(id, ChatDeltaKind::Done { message: answer });
+    }
+}
+
+/// The model for chats: config's `agents.chat_model`, but never sonnet or haiku.
+pub fn chat_model(configured: &str) -> String {
+    let m = configured.trim();
+    let lower = m.to_lowercase();
+    if m.is_empty() || lower.contains("sonnet") || lower.contains("haiku") {
+        "opus".into()
+    } else {
+        m.to_owned()
+    }
+}
+
+/// Tells Claude what pabrica is and how to act inside it.
+pub fn system_prompt() -> String {
+    "You are the pabrica assistant, the \"Ask Claude\" panel inside pabrica. pabrica is a \
+desktop app where one person runs a board of rows (features, bugs, PR reviews, personal \
+items). Each row has tasks that Claude agents or the person work on. pabrica also has a \
+todo list with reminders, a history of what the person opened, and notifications.
+
+How to work:
+- Read and change pabrica only through its API, from the shell: \
+`pabrica api <method> '<json params>'`. Run `pabrica api docs` to see every method and \
+its parameters. Example: `pabrica api board.get '{\"filter\":{\"blocked\":true}}'`.
+- Run one `pabrica api` call per command, with nothing chained to it.
+- Reads run at once. Changes (create, update, close, config and theme changes) wait for \
+the person to allow them, unless they allowed changes for this chat. If one is denied, \
+say so and do not try it again another way.
+- Merging always needs the person's confirmation. Never merge unless they ask.
+- Each message starts with a JSON block that describes the person's screen. Use it to \
+work out what \"this\" or \"here\" means. Only the newest block is current.
+- Link every item you mention so it opens in pabrica: rows as \
+[title](pabrica://row/<id>), tasks as [title](pabrica://task/<id>), todos as \
+[title](pabrica://todo/<id>). Link PRs with their web URL.
+- Do not edit files in the working folder.
+- Answer in short markdown."
+        .to_owned()
+}
+
+/// The turn Claude gets: the screen as a fenced JSON block, then my text.
+fn turn_text(text: &str, context: Option<&ScreenContext>) -> String {
+    let Some(c) = context else {
+        return text.to_owned();
+    };
+    let mut c = c.clone();
+    if c.summary.chars().count() > ScreenContext::SUMMARY_CAP {
+        c.summary = c.summary.chars().take(ScreenContext::SUMMARY_CAP).collect();
+    }
+    if let Some(d) = c.detail.as_mut() {
+        scrub(d);
+    }
+    let json = serde_json::to_string_pretty(&c).unwrap_or_default();
+    format!("Screen context:\n```json\n{json}\n```\n\n{text}")
+}
+
+/// Drops anything that looks like a credential. The UI scrubs too; this is the backstop.
+fn scrub(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            map.retain(|k, _| {
+                let k = k.to_lowercase();
+                !["token", "secret", "password"]
+                    .iter()
+                    .any(|w| k.contains(w))
+            });
+            map.values_mut().for_each(scrub);
+        }
+        Value::Array(items) => items.iter_mut().for_each(scrub),
+        _ => {}
+    }
+}
+
+fn context_label(c: &ScreenContext) -> String {
+    let line = crate::state::first_line(&c.summary);
+    if line.is_empty() {
+        c.page.label().to_owned()
+    } else {
+        line
+    }
+}
+
+/// `pabrica api <method> '<json>'` as method and params, when the command is only that.
+pub fn api_call(command: &str) -> Option<(String, Value)> {
+    let command = command.trim();
+    if ["&&", "||", ";", "|", ">", "<", "`", "$(", "\n"]
+        .iter()
+        .any(|op| command.contains(op))
+    {
+        return None;
+    }
+    let at = command.find(" api ")?;
+    let program = command[..at].trim().trim_matches('"').to_lowercase();
+    let program = program.replace('\\', "/");
+    let name = program.rsplit('/').next().unwrap_or("");
+    let quoted = command.starts_with('"');
+    if !(name == "pabrica" || name == "pabrica.exe") || (!quoted && program.contains(' ')) {
+        return None;
+    }
+    let rest = command[at + 5..].trim();
+    let (method, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+    let args = args.trim().trim_matches('\'');
+    let params = if args.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(args).unwrap_or_else(|_| Value::String(args.to_owned()))
+    };
+    Some((method.to_owned(), params))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_only_plain_api_calls() {
+        let (m, p) = api_call(r#"pabrica api board.get '{"filter":{"blocked":true}}'"#).unwrap();
+        assert_eq!(m, "board.get");
+        assert_eq!(p, json!({"filter": {"blocked": true}}));
+        assert_eq!(api_call("pabrica api docs").unwrap().0, "docs");
+        assert!(api_call(r#""C:/Program Files/pabrica/pabrica.exe" api row.get '{}'"#).is_some());
+        assert_eq!(api_call("pabrica api board.get && rm -rf /"), None);
+        assert_eq!(api_call("rm -rf / pabrica api board.get"), None);
+        assert_eq!(api_call("ls"), None);
+    }
+
+    #[test]
+    fn the_chat_model_is_never_sonnet_or_haiku() {
+        assert_eq!(chat_model("opus"), "opus");
+        assert_eq!(chat_model("claude-sonnet-4"), "opus");
+        assert_eq!(chat_model("Haiku"), "opus");
+        assert_eq!(chat_model(" "), "opus");
+        assert_eq!(chat_model("fable"), "fable");
+    }
+
+    #[test]
+    fn the_context_goes_first_without_secrets() {
+        let mut c = ScreenContext::page_only(Page::Settings);
+        c.detail = Some(json!({"github": {"host": "github.com", "token": "ghp_x"}}));
+        let t = turn_text("why?", Some(&c));
+        assert!(t.starts_with("Screen context:\n```json"));
+        assert!(t.ends_with("why?"));
+        assert!(t.contains("github.com") && !t.contains("ghp_x"));
+    }
+
+    #[test]
+    fn the_prompt_asks_for_pabrica_links() {
+        let p = system_prompt();
+        assert!(p.contains("pabrica://row/<id>") && p.contains("pabrica://task/<id>"));
+        assert!(p.contains("pabrica api"));
+    }
+}

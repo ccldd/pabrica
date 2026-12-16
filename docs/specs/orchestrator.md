@@ -107,7 +107,7 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 
 ## Status
 
-**Engine done (S8)** in `crates/pabrica-orchestrator`. 35 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
+**Engine done (S8)** in `crates/pabrica-orchestrator`. 47 tests pass with fakes for the driver, providers, workspaces, PTYs, clock and notifier.
 
 - **Loop:** `Engine::spawn(EngineDeps)` owns a sync `State`; every message runs reminders, `plan`, `begin`, launch, then persists through `EngineStore` (`SqliteEngineStore` over S1, or `MemoryStore`).
 - **Scheduler:** ready tasks, started rows first, focus rule, WIP limit, row write lock, role matching, repair-first, resume of the develop session for repairs.
@@ -118,9 +118,8 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **Send back:** `task.reopen` with a note passes the note to the agent.
 - **Terminal:** `terminal.*` takes a session over (headless stopped, D8), buffers output until the first resize, and hands the task back when the PTY exits. PTYs die on shutdown.
 - **App wiring:** `start_from_system()` builds config, store, GitHub, GitLab and ADO providers, the Claude driver, worktrees, toasts and autostart.
-
-- **Integrations:** `integration.test` signs in through a `Connector` (real: `HttpConnector`, no cache) with the typed token, or the saved one when the field is blank, and replies `Identity` or a plain-language error. `integration.status` also lists configured accounts that are not connected.
-
+- **Integration test:** `integration.test` signs in through a `Connector` (real: `HttpConnector`, no cache) with the typed token, or the saved one when the field is blank, and replies `Identity` or a plain-language error. `integration.status` also lists configured accounts that are not connected.
 - **Cache:** `cache.clear` empties the HTTP cache (`Store::cache_clear`).
+- **Chat:** `chat.*` runs in `chat.rs` (see `chat.md`). Chats are saved in kv (`chat:<id>` plus `chats.index`) and take no agent slot.
 
-**Left:** `chat.*` returns Unsupported. A token saved in Settings takes effect after a restart (providers are built at start-up). Chats are not persisted. S3's `poller::spawn` is not used yet (built-in poll loop). ContextMonitor compaction and `ModelTable` are not wired. `main.rs` still runs FakeEngine until the root Cargo.toml depends on `pabrica-orchestrator`.
+**Left:** A token saved in Settings takes effect after a restart (providers are built at start-up). S3's `poller::spawn` is not used yet (built-in poll loop). ContextMonitor compaction and `ModelTable` are not wired.

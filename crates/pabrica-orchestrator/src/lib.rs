@@ -4,6 +4,7 @@
 
 mod app;
 mod autostart;
+mod chat;
 mod clock;
 mod connect;
 mod engine;
