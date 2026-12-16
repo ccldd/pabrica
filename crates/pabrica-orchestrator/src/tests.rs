@@ -2277,3 +2277,27 @@ async fn a_slow_shell_checkout_does_not_freeze_the_engine() {
     assert!(matches!(open.await.unwrap(), Ok(Reply::Terminal { .. })));
     assert_eq!(h.ptys.0.lock().unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn closing_a_task_the_engine_already_closed_is_not_an_error() {
+    let h = H::new();
+    merge_ready(&h).await;
+    let merge = h
+        .tasks()
+        .await
+        .into_iter()
+        .find(|t| t.kind == TaskKind::Merge)
+        .unwrap()
+        .id;
+    h.integrate(EventKind::PrMerged);
+    h.until(|| async { !h.task(&merge).await.is_open() }).await;
+    let again = h
+        .engine
+        .call(Command::TaskClose {
+            id: merge,
+            resolution: Resolution::Done,
+            note: None,
+        })
+        .await;
+    assert_eq!(again, Ok(Reply::Ok));
+}

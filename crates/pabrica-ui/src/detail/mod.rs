@@ -584,7 +584,7 @@ impl DetailPane {
         .detach();
     }
 
-    /// Merge task: merge the PR, then close the task.
+    /// Merge task: merge the PR. The engine closes the task when the merge lands.
     fn merge(&mut self, cx: &mut Context<Self>) {
         let Some(t) = &self.task else { return };
         let Some(pr) = t.row.pr.clone() else {
@@ -592,18 +592,11 @@ impl DetailPane {
             cx.notify();
             return;
         };
-        let cmds = vec![
-            Command::PrMerge {
-                pr,
-                method: pabrica_core::MergeMethod::Squash,
-            },
-            Command::TaskClose {
-                id: t.view.task.id.clone(),
-                resolution: Resolution::Done,
-                note: None,
-            },
-        ];
-        self.run(cmds, "Merged", cx);
+        let cmd = Command::PrMerge {
+            pr,
+            method: pabrica_core::MergeMethod::Squash,
+        };
+        self.run(vec![cmd], "Merged", cx);
     }
 }
 

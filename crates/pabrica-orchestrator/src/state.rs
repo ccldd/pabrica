@@ -917,6 +917,10 @@ impl State {
             }
             TaskClose { id, resolution, .. } => {
                 let task = self.task(&id)?.clone();
+                // The engine may have closed it first, e.g. a Merge task when the merge lands.
+                if task.status == TaskStatus::Closed {
+                    return Ok(Reply::Ok);
+                }
                 self.move_task(
                     &id,
                     TaskStatus::Closed,
