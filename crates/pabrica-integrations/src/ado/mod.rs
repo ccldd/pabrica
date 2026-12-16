@@ -238,10 +238,11 @@ impl AdoProvider {
 
     fn comments_url(&self, wi: &WorkItemRef) -> String {
         format!(
-            "{}/_apis/wit/workItems/{}/comments?api-version={}-preview.3",
+            "{}/_apis/wit/workItems/{}/comments?api-version={}-preview.{}",
             self.project_url(&wi.project),
             wi.id,
-            self.cfg.api_version
+            self.cfg.api_version,
+            comments_preview(&self.cfg.api_version)
         )
     }
 
@@ -594,10 +595,12 @@ impl AdoProvider {
                 .next(),
             children: related("System.LinkTypes.Hierarchy-Forward"),
             from_cache: false,
+            area: item.str("System.AreaPath").map(str::to_owned),
+            links: links.clone(),
         };
         let out = AdoWorkItem {
+            area: detail.area.clone(),
             detail,
-            area: item.str("System.AreaPath").map(str::to_owned),
             links,
         };
         self.client.remember(&key, &out);
@@ -696,6 +699,18 @@ impl Provider for AdoProvider {
 
     fn rate(&self) -> RateState {
         self.client.rate()
+    }
+}
+
+/// The comments API went from `preview.2` (revision-keyed, up to 5.0) to `preview.3` in 5.1.
+fn comments_preview(api_version: &str) -> u8 {
+    let mut parts = api_version
+        .split('.')
+        .map(|p| p.parse::<u32>().unwrap_or(0));
+    match (parts.next().unwrap_or(0), parts.next().unwrap_or(0)) {
+        (major, _) if major < 5 => 2,
+        (5, 0) => 2,
+        _ => 3,
     }
 }
 

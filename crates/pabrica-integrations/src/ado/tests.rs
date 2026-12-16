@@ -286,6 +286,8 @@ async fn detail_converts_html_and_reads_links() {
     );
     assert_eq!(d.snapshot.state, "Active");
     assert_eq!(full.area.as_deref(), Some("Door Works\\Locks"));
+    assert_eq!(d.area, full.area, "the core detail carries the area too");
+    assert_eq!(d.links, full.links);
     let md = &d.description_md;
     assert!(md.contains("1.  Update the lock firmware"), "{md}");
     assert!(md.contains("| Front | Sticks |"), "{md}");
@@ -440,4 +442,44 @@ async fn pull_requests_and_writes_are_unsupported() {
     ));
     let act = p.act(ProviderAction::MarkReady(pr)).await;
     assert!(matches!(act, Err(ProviderError::Unsupported)));
+}
+
+#[tokio::test]
+async fn api_5_0_reads_the_revision_keyed_comments() {
+    let fake = FakeTransport::new();
+    let item = format!("{BASE}/_apis/wit/workitems/100?$expand=relations&api-version=5.0");
+    let old = json!({ "totalCount": 2, "count": 2, "value": [
+        { "revision": 2, "text": "Moved to <b>Locks</b>.",
+          "revisedBy": { "displayName": "Sam Example", "uniqueName": "EXAMPLE\\sam", "id": "aaaa" },
+          "revisedDate": "2026-12-10T08:00:00Z" },
+        { "revision": 4, "text": "Firmware 2.1 fixes it.",
+          "revisedBy": { "displayName": "Kim Example", "id": "bbbb" },
+          "revisedDate": "2026-12-11T08:00:00Z" }
+    ] });
+    fake.on(Method::Get, &item, ok("item_100")).on(
+        Method::Get,
+        &format!("{PROJ}/_apis/wit/workItems/100/comments?api-version=5.0-preview.2"),
+        json(200, &old.to_string()),
+    );
+    let mut cfg = AdoConfig::new("ado:work", BASE, "Door Works");
+    cfg.api_version = "5.0".into();
+    let d = provider_with(&fake, cfg)
+        .work_item_detail(&wi(100), true)
+        .await
+        .unwrap();
+    let got: Vec<(&str, &str)> = d
+        .comments
+        .iter()
+        .map(|c| (c.id.as_str(), c.author.as_str()))
+        .collect();
+    assert_eq!(got, [("2", "Sam Example"), ("4", "Kim Example")]);
+    assert_eq!(d.comments[0].body_md, "Moved to **Locks**.");
+}
+
+#[test]
+fn comments_preview_follows_the_api_version() {
+    assert_eq!(comments_preview("4.1"), 2);
+    assert_eq!(comments_preview("5.0"), 2);
+    assert_eq!(comments_preview("5.1"), 3);
+    assert_eq!(comments_preview("7.0"), 3);
 }

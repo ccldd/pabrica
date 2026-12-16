@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 
 use pabrica_core::{EntityRef, PrRef, ProviderId, Timestamp, WorkItemRef};
 use regex::Regex;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use serde_json::{Map, Value};
 
 #[derive(Deserialize)]
@@ -71,20 +71,24 @@ pub(super) struct Relation {
     pub attributes: Map<String, Value>,
 }
 
+/// The comments list. The 5.0 (`preview.2`) shape keys comments by revision, with
+/// `revisedBy` / `revisedDate`, and its samples call the list `value`.
 #[derive(Deserialize)]
 pub(super) struct CommentList {
-    #[serde(default)]
+    #[serde(default, alias = "value")]
     pub comments: Vec<AdoComment>,
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct AdoComment {
+    #[serde(alias = "revision")]
     pub id: u64,
     #[serde(default)]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "revisedBy")]
     pub created_by: Value,
+    #[serde(alias = "revisedDate")]
     pub created_date: Timestamp,
     #[serde(default)]
     pub is_deleted: bool,
@@ -193,16 +197,7 @@ pub(super) fn changed_fields(
     keys.into_iter().cloned().collect()
 }
 
-/// A link on a work item, ready for the detail pane.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct WorkItemLink {
-    /// `Parent`, `Child`, `Related`, `GitHub Pull Request`, `Hyperlink`...
-    pub name: String,
-    pub url: String,
-    /// What pabrica can open natively: a work item, or a GitHub PR from a hyperlink.
-    #[serde(default)]
-    pub target: Option<EntityRef>,
-}
+pub use pabrica_core::WorkItemLink;
 
 static WI_API_URL: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)/_apis/wit/workItems/(\d+)$").expect("constant regex"));

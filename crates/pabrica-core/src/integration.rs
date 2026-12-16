@@ -308,6 +308,23 @@ pub struct WorkItemDetail {
     pub children: Vec<WorkItemRef>,
     #[serde(default)]
     pub from_cache: bool,
+    /// The area path, e.g. `Door Works\Locks`.
+    #[serde(default)]
+    pub area: Option<String>,
+    /// Every relation on the item: parent, children, related items, PRs, hyperlinks.
+    #[serde(default)]
+    pub links: Vec<WorkItemLink>,
+}
+
+/// A link on a work item, ready for the detail pane.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct WorkItemLink {
+    /// `Parent`, `Child`, `Related`, `GitHub Pull Request`, `Hyperlink`...
+    pub name: String,
+    pub url: String,
+    /// What pabrica can open natively: a work item, or a GitHub PR from a hyperlink.
+    #[serde(default)]
+    pub target: Option<EntityRef>,
 }
 
 /// The state dot on recent items and remote search hits.

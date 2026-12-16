@@ -528,6 +528,8 @@ fn remote_snapshots_and_details_round_trip() {
         parent: None,
         children: vec![],
         from_cache: false,
+        area: None,
+        links: vec![],
     };
     s.put_work_item_detail(&wi, now()).unwrap();
     assert_eq!(
