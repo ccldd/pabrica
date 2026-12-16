@@ -653,9 +653,67 @@ pub fn api_call(command: &str) -> Option<(String, Value)> {
     Some((method.to_owned(), params))
 }
 
+/// `pabrica api <method> - <<'EOF'` (or `cat <<'EOF' | pabrica api <method> -`), JSON lines, `EOF`.
+///
+/// A quoted delimiter means no expansion, and the closing line must be the last one, so nothing else runs.
+pub fn heredoc_api_call(command: &str) -> Option<(String, Value)> {
+    let lines: Vec<&str> = command
+        .trim()
+        .lines()
+        .map(|l| l.trim_end_matches('\r'))
+        .collect();
+    let (first, rest) = lines.split_first()?;
+    let (last, body) = rest.split_last()?;
+    let first = first.trim();
+    let (call, tag) = if let Some(r) = first.strip_prefix("cat <<") {
+        let (tag, call) = r.split_once(" | ")?;
+        (call, tag)
+    } else {
+        first.split_once(" <<")?
+    };
+    let tag = tag.trim();
+    let word = tag
+        .strip_prefix('\'')
+        .and_then(|t| t.strip_suffix('\''))
+        .or_else(|| tag.strip_prefix('"').and_then(|t| t.strip_suffix('"')))?;
+    let plain_word = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if word.is_empty() || !word.chars().all(plain_word) || last.trim() != word {
+        return None;
+    }
+    if body.iter().any(|l| l.trim() == word) {
+        return None;
+    }
+    let (method, _) = api_call(call.trim().strip_suffix(" -")?)?;
+    let params = serde_json::from_str(&body.join("\n")).ok()?;
+    Some((method, params))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn heredoc_api_calls_parse_only_in_the_safe_form() {
+        let a = "pabrica api task.complete - <<'EOF'\n{\"id\":\"t1\",\"summary\":\"It's done (a | b) $HOME\"}\nEOF";
+        let (m, p) = heredoc_api_call(a).unwrap();
+        assert_eq!(m, "task.complete");
+        assert_eq!(p["summary"], "It's done (a | b) $HOME");
+        let b = "cat <<'JSON' | pabrica api task.block -\r\n{\"id\":\"t1\",\"question\":\"?\"}\r\nJSON\r\n";
+        assert_eq!(heredoc_api_call(b).unwrap().0, "task.block");
+        for bad in [
+            // Unquoted delimiter expands $(...).
+            "pabrica api task.complete - <<EOF\n{}\nEOF",
+            // Something runs after the heredoc ends.
+            "pabrica api task.complete - <<'EOF'\n{}\nEOF\nrm -rf /",
+            "pabrica api task.complete - <<'EOF'\nEOF\nrm -rf /\nEOF",
+            "pabrica api task.complete - <<'EOF' && rm -rf /\n{}\nEOF",
+            "cat <<'EOF' | sh -c x | pabrica api task.complete -\n{}\nEOF",
+            "pabrica api task.complete <<'EOF'\n{}\nEOF",
+            "pabrica api task.complete - <<'EOF'\nnot json\nEOF",
+        ] {
+            assert_eq!(heredoc_api_call(bad), None, "{bad}");
+        }
+    }
 
     #[test]
     fn reads_only_plain_api_calls() {

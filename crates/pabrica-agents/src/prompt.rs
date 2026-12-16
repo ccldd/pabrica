@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use pabrica_core::{Artifact, Decision, Row, Task};
+use pabrica_core::{Artifact, Decision, Row, Task, TaskKind};
 
 /// The rules every agent gets, appended to Claude Code's system prompt.
 pub fn system_rules(task: &Task) -> String {
@@ -17,9 +17,42 @@ pub fn system_rules(task: &Task) -> String {
          3. Record choices that could have gone another way with `pabrica api decision.add '{{\"row_id\":\"{row}\",\"question\":\"...\",\"choice\":\"...\",\"why\":\"...\"}}'`. \
          Run `pabrica api docs` to learn the rest of the API.\n\
          4. Stay inside your working folder and on your branch.\n\
-         For long JSON, pass `-` instead of the JSON and pipe it on stdin.",
+         For long JSON, run `pabrica api <method> - <<'EOF'`, then the JSON, then `EOF` alone on the last line, with nothing else in the command.",
         row = task.row_id,
     )
+}
+
+/// What one pipeline phase does, so a Research agent does not build the whole feature.
+pub fn kind_brief(kind: TaskKind) -> Option<&'static str> {
+    Some(match kind {
+        TaskKind::Research => {
+            "This is the research phase only. Read the code and find out what the row needs. \
+             Do not change, create or commit any files. Report your findings as a `research` artifact."
+        }
+        TaskKind::Plan => {
+            "This is the planning phase only. Turn the research into a short step-by-step plan. \
+             Do not change, create or commit any files. Report it as a `plan` artifact."
+        }
+        TaskKind::Investigate => {
+            "This is the investigation phase only. Find the cause of the bug and propose a fix. \
+             Do not change, create or commit any files. Report it as a `research` artifact."
+        }
+        TaskKind::Develop => {
+            "Build what the plan describes, with tests. Run the tests, then commit to your branch."
+        }
+        TaskKind::Fix => {
+            "Fix the bug, with a test that fails without the fix. Run the tests, then commit to your branch."
+        }
+        TaskKind::Review => {
+            "Review the commits on your branch against the default branch. Fix small problems \
+             yourself and commit; report the rest as a `review_report` artifact."
+        }
+        TaskKind::Test => {
+            "Run the project's tests and check the change does what the row asks. \
+             Add any missing test and commit it. Report the results."
+        }
+        _ => return None,
+    })
 }
 
 /// The first user turn: the row, the task, and what earlier phases left behind.
@@ -31,6 +64,9 @@ pub fn task_prompt(
 ) -> String {
     let mut p = String::new();
     let _ = writeln!(p, "# Task: {} ({})", task.title, task.kind.label());
+    if let Some(brief) = kind_brief(task.kind) {
+        let _ = writeln!(p, "\n{brief}");
+    }
     if !task.body_md.trim().is_empty() {
         let _ = writeln!(p, "\n{}", task.body_md.trim());
     }
@@ -132,6 +168,21 @@ mod tests {
             created_at: now(),
             answer: None,
         }
+    }
+
+    #[test]
+    fn read_only_phases_are_told_not_to_change_files() {
+        let mut t = task();
+        for kind in [TaskKind::Research, TaskKind::Plan, TaskKind::Investigate] {
+            t.kind = kind;
+            let p = task_prompt(&row(), &t, &[], &[]);
+            assert!(
+                p.contains("Do not change, create or commit any files"),
+                "{kind:?}"
+            );
+        }
+        t.kind = TaskKind::Develop;
+        assert!(task_prompt(&row(), &t, &[], &[]).contains("commit to your branch"));
     }
 
     #[test]

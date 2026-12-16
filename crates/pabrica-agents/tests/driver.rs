@@ -86,6 +86,7 @@ fn spec(resume: Option<&str>) -> SessionSpec {
         system_append: "rules".into(),
         permission_mode: PermissionMode::Default,
         untrusted: false,
+        allowed_tools: Vec::new(),
         env: vec![],
     }
 }

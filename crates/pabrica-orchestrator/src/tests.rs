@@ -689,6 +689,67 @@ async fn a_silent_turn_blocks_on_me_and_my_reply_resumes_it() {
 }
 
 #[tokio::test]
+async fn task_agents_may_report_without_asking_and_cards_show_one_tool_name() {
+    let h = H::new();
+    h.feature("r").await;
+    h.sessions(1).await;
+    let tools = h.driver.spec(0).allowed_tools;
+    assert!(tools.contains(&"Bash(pabrica api task.complete *)".to_owned()));
+    assert!(tools.contains(&"Bash(pabrica api task.block *)".to_owned()));
+    h.driver.emit(
+        0,
+        AgentEvent::ToolUse {
+            name: "Bash".into(),
+            summary: "Bash: ls".into(),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let Reply::Sessions(s) = h.call(Command::SessionList { task: None }).await else {
+        panic!("sessions")
+    };
+    assert_eq!(s[0].last_action.as_deref(), Some("Bash: ls"));
+}
+
+#[tokio::test]
+async fn a_heredoc_report_runs_without_asking_but_other_commands_still_ask() {
+    let h = H::new();
+    h.feature("h").await;
+    h.sessions(1).await;
+    let id = h.driver.task_of(0);
+    let report = format!(
+        "pabrica api task.complete - <<'EOF'\n{{\"id\":\"{id}\",\"summary\":\"Found it (see lib.js)\"}}\nEOF"
+    );
+    h.driver.emit(
+        0,
+        AgentEvent::PermissionRequest {
+            request_id: "r1".into(),
+            tool: "Bash".into(),
+            input: serde_json::json!({ "command": report }),
+        },
+    );
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        h.driver
+            .controls(0)
+            .contains(&AgentControl::PermissionReply {
+                request_id: "r1".into(),
+                allow: true,
+                note: None
+            })
+    );
+    assert_eq!(h.task(&id).await.status, TaskStatus::InProgress);
+    h.driver.emit(
+        0,
+        AgentEvent::PermissionRequest {
+            request_id: "r2".into(),
+            tool: "Bash".into(),
+            input: serde_json::json!({"command": "pabrica api config.patch '{}'"}),
+        },
+    );
+    h.status_is(&id, TaskStatus::Blocked).await;
+}
+
+#[tokio::test]
 async fn permission_requests_block_and_allow_resumes() {
     let h = H::new();
     h.feature("p").await;

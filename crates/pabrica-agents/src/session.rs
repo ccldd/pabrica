@@ -44,6 +44,7 @@ pub fn resume_spec(
         system_append,
         permission_mode,
         untrusted: false,
+        allowed_tools: Vec::new(),
         env: Vec::new(),
     })
 }

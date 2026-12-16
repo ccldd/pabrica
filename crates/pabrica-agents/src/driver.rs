@@ -10,6 +10,23 @@ use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::session::run_session;
 
+/// `path` with `exe_dir` in front, so an agent's `pabrica api` finds this binary.
+pub fn path_with_exe_dir(
+    path: Option<&std::ffi::OsStr>,
+    exe_dir: &std::path::Path,
+) -> std::ffi::OsString {
+    let rest = path.map(|p| std::env::split_paths(p).collect::<Vec<_>>());
+    let all = std::iter::once(exe_dir.to_path_buf()).chain(rest.into_iter().flatten());
+    std::env::join_paths(all).unwrap_or_else(|_| exe_dir.as_os_str().to_owned())
+}
+
+/// PATH for a child process: this pabrica's folder first, then the inherited PATH.
+pub fn child_path() -> Option<std::ffi::OsString> {
+    let exe = std::env::current_exe().ok()?;
+    let path = std::env::var_os("PATH");
+    Some(path_with_exe_dir(path.as_deref(), exe.parent()?))
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PermissionMode {
@@ -47,7 +64,36 @@ pub struct SessionSpec {
     pub permission_mode: PermissionMode,
     /// Code from someone else (a PR I review): read-only tools, no repo settings, hooks or MCP.
     pub untrusted: bool,
+    /// Permission rules passed as `--allowedTools`; ignored for untrusted sessions.
+    pub allowed_tools: Vec<String>,
     pub env: Vec<(String, String)>,
+}
+
+/// The `pabrica api` methods a task agent calls without asking: reporting and reading its row.
+pub const TASK_AGENT_METHODS: [&str; 10] = [
+    "task.complete",
+    "task.block",
+    "decision.add",
+    "artifact.add",
+    "docs",
+    "help",
+    "row.get",
+    "task.get",
+    "artifact.list",
+    "decision.list",
+];
+
+/// `--allowedTools` rules for [`TASK_AGENT_METHODS`].
+pub fn task_agent_tools() -> Vec<String> {
+    TASK_AGENT_METHODS
+        .iter()
+        .flat_map(|m| {
+            [
+                format!("Bash(pabrica api {m})"),
+                format!("Bash(pabrica api {m} *)"),
+            ]
+        })
+        .collect()
 }
 
 pub struct SessionHandle {
@@ -167,6 +213,7 @@ impl Launcher for TokioLauncher {
         let mut cmd = tokio::process::Command::new(&spec.program);
         cmd.args(&spec.args)
             .current_dir(&spec.cwd)
+            .envs(child_path().map(|p| ("PATH", p)))
             .envs(spec.env.iter().map(|(k, v)| (k, v)))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -304,8 +351,13 @@ pub fn claude_args(spec: &SessionSpec) -> Vec<String> {
     if spec.untrusted {
         // Never acceptEdits or bypass here, whatever the config says.
         a.extend(UNTRUSTED_ARGS.map(String::from));
-    } else if let Some(mode) = spec.permission_mode.cli_value() {
-        a.extend(["--permission-mode".into(), mode.into()]);
+    } else {
+        if let Some(mode) = spec.permission_mode.cli_value() {
+            a.extend(["--permission-mode".into(), mode.into()]);
+        }
+        if !spec.allowed_tools.is_empty() {
+            a.extend(["--allowedTools".into(), spec.allowed_tools.join(",")]);
+        }
     }
     if !spec.system_append.is_empty() {
         a.extend(["--append-system-prompt".into(), spec.system_append.clone()]);
@@ -380,6 +432,15 @@ impl AgentDriver for FakeDriver {
 mod tests {
     use super::*;
 
+    #[test]
+    fn child_path_puts_the_pabrica_folder_first() {
+        let dir = std::path::Path::new("pabrica-bin");
+        let old = std::env::join_paths(["a", "b"]).unwrap();
+        let parts: Vec<_> = std::env::split_paths(&path_with_exe_dir(Some(&old), dir)).collect();
+        assert_eq!(parts, ["pabrica-bin", "a", "b"].map(PathBuf::from));
+        assert_eq!(path_with_exe_dir(None, dir), "pabrica-bin");
+    }
+
     fn spec() -> SessionSpec {
         SessionSpec {
             session: SessionId::from("ses_1"),
@@ -390,6 +451,7 @@ mod tests {
             system_append: "rules".into(),
             permission_mode: PermissionMode::AcceptEdits,
             untrusted: false,
+            allowed_tools: Vec::new(),
             env: vec![],
         }
     }
@@ -416,6 +478,17 @@ mod tests {
         assert!(!a.contains("--permission-mode"));
         assert!(a.contains("--restricted --safe-mode --strict-mcp-config"));
         assert!(a.contains("--tools Read,Grep,Glob,Bash"));
+    }
+
+    #[test]
+    fn allowed_tools_pass_for_trusted_sessions_only() {
+        let mut s = spec();
+        s.allowed_tools = vec!["Bash(pabrica api task.complete *)".into(), "Read".into()];
+        let a = claude_args(&s);
+        let i = a.iter().position(|x| x == "--allowedTools").unwrap();
+        assert_eq!(a[i + 1], "Bash(pabrica api task.complete *),Read");
+        s.untrusted = true;
+        assert!(!claude_args(&s).contains(&"--allowedTools".to_owned()));
     }
 
     #[test]

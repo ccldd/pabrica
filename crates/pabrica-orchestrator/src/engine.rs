@@ -282,6 +282,11 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
     }
 }
 
+/// Debug builds only: lets an end-to-end run answer window-only prompts over the socket.
+fn socket_acts_as_window() -> bool {
+    cfg!(debug_assertions) && std::env::var_os("PABRICA_E2E_SOCKET_AS_UI").is_some()
+}
+
 fn short(sha: &str) -> &str {
     sha.get(..7).unwrap_or(sha)
 }
@@ -719,6 +724,7 @@ impl Core {
                 system_append: pabrica_agents::system_rules(&l.task),
                 permission_mode: permission_mode(&cfg.agents.permission_mode),
                 untrusted,
+                allowed_tools: pabrica_agents::task_agent_tools(),
                 env: vec![
                     ("PABRICA_TASK_ID".into(), l.task.id.0.clone()),
                     ("PABRICA_ROW_ID".into(), l.row.id.0.clone()),
@@ -925,6 +931,7 @@ impl Core {
             reply,
         } = env;
         if origin == Origin::Socket
+            && !socket_acts_as_window()
             && let Some(why) = self.ui_only(&command)
         {
             let _ = reply.send(Err(EngineError::new(ErrorCode::Forbidden, why)));
@@ -1537,6 +1544,7 @@ impl Core {
                 system_append: crate::chat::system_prompt(),
                 permission_mode: PermissionMode::Default,
                 untrusted: false,
+                allowed_tools: Vec::new(),
                 env: vec![("PABRICA_CHAT_ID".into(), l.chat.0.clone())],
             };
             let (chat, epoch) = (l.chat, l.epoch);

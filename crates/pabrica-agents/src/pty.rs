@@ -98,6 +98,9 @@ pub fn spawn_pty(spec: PtySpec) -> Result<PtyHandle, PtyError> {
     cmd.cwd(&spec.cwd);
     #[cfg(not(windows))]
     cmd.env("TERM", "xterm-256color");
+    if let Some(path) = crate::driver::child_path() {
+        cmd.env("PATH", path);
+    }
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
