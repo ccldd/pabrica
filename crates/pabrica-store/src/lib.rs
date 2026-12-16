@@ -3,11 +3,16 @@
 //! Owned by stream S1. See `docs/specs/store-and-search.md`.
 
 mod api;
+mod board;
 mod http_cache;
 mod migrations;
+mod personal;
+mod remote;
 mod search;
 mod sqlite;
 
 pub use api::{StoreApi, StoreError};
+pub use board::{BoardData, agent_target};
 pub use http_cache::{CacheEntry, HttpCache};
-pub use sqlite::Store;
+pub use migrations::SCHEMA_VERSION;
+pub use sqlite::{PruneReport, Retention, Store};

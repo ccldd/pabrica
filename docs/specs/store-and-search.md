@@ -95,4 +95,12 @@ The palette calls `Command::Search` for local hits and `Command::SearchRemote` f
 
 ## Status
 
-Not started.
+**Store side done (S1).** 43 tests pass, clippy clean.
+
+- **Done:** `Store` (sync, cheap `Clone`, one connection behind a mutex) with `open` (WAL, foreign keys) and `open_in_memory`. Migration 1 holds every table above; migrations run in order, each in a transaction, and a newer database is refused with `StoreError::TooNew`.
+- **Done:** typed methods for rows, tasks, agents, sessions (with the Claude session id), transcripts, artifacts, decisions, todos, reminders, links, history, pins, notifications (deduped by key), PR and work item snapshots, detail panes, remote hits, seen events, `kv` and the HTTP cache (`HttpCache` trait).
+- **Done:** FTS5 search over rows, tasks, todos, agents, artifacts, decisions, PRs and work items, kept current in the same transaction as each write. Prefix words, quoted phrases and palette prefixes (`#`, `@`, `t:`, `>`) work; punctuation never reaches FTS5. Ranking is bm25 (title 10x body), times 1.25 for open items, times up to 1.5 for things visited in the last 30 days. 10,000 items search in under 20 ms in release.
+- **Done:** `prune(Retention)` for cache, transcript and history upkeep.
+- **Design change:** one mutex-guarded connection instead of a writer thread and read pool. Each call is short, and the engine runs them on a blocking thread.
+- **Design change:** each table stores its query columns plus the whole entity as JSON, so new `#[serde(default)]` fields need no migration.
+- **Left:** `attachments` table (no core type yet). Agents have no `EntityRef` variant, so agent hits point at `pabrica://agent/<id>`. Sessions are not indexed. Palette UI (AC 7) is S10.

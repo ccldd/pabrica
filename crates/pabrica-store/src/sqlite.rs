@@ -1,24 +1,230 @@
-//! The SQLite store: one writer thread, a small read pool. Owned by stream S1.
+//! The SQLite store: one connection behind a mutex. Owned by stream S1.
 
 use std::path::Path;
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use pabrica_core::Timestamp;
+use rusqlite::{Connection, OptionalExtension, Params, Transaction};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
 
 use crate::StoreError;
+use crate::migrations::{MIGRATIONS, migrate};
 
+/// The pabrica database. Cheap to clone; every clone shares one connection.
+///
+/// Calls are synchronous and short. From async code, run them on a blocking thread.
+#[derive(Clone)]
 pub struct Store {
-    _private: (),
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl std::fmt::Debug for Store {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Store").finish_non_exhaustive()
+    }
 }
 
 impl Store {
-    /// Opens the database and runs migrations.
+    /// Opens (or creates) the database file in WAL mode and runs migrations.
     pub fn open(path: &Path) -> Result<Store, StoreError> {
-        Err(StoreError::Other(format!(
-            "store not built yet ({})",
-            path.display()
-        )))
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| StoreError::Other(format!("create {}: {e}", dir.display())))?;
+        }
+        let conn = Connection::open(path)?;
+        conn.pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get::<_, String>(0))?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        Self::init(conn)
     }
 
     /// An in-memory database, for tests.
     pub fn open_in_memory() -> Result<Store, StoreError> {
-        Err(StoreError::Other("store not built yet".into()))
+        Self::init(Connection::open_in_memory()?)
     }
+
+    fn init(mut conn: Connection) -> Result<Store, StoreError> {
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        migrate(&mut conn, MIGRATIONS)?;
+        Ok(Store {
+            conn: Arc::new(Mutex::new(conn)),
+        })
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Connection> {
+        // A panic mid-call leaves SQLite consistent (the transaction rolls back), so carry on.
+        self.conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub(crate) fn read<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        f(&self.lock())
+    }
+
+    /// Runs `f` in one transaction: entity, its links and its search line change together.
+    pub(crate) fn write<T>(
+        &self,
+        f: impl FnOnce(&Transaction<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut conn = self.lock();
+        let tx = conn.transaction()?;
+        let out = f(&tx)?;
+        tx.commit()?;
+        Ok(out)
+    }
+
+    // ---- Small state ----
+
+    /// Reads a value saved with [`Store::kv_set`]: filters, window size, poll cursors.
+    pub fn kv_get<T: DeserializeOwned>(&self, key: &str) -> Result<Option<T>, StoreError> {
+        self.read(|c| query_one(c, "SELECT value FROM kv WHERE key = ?1", [key]))
+    }
+
+    pub fn kv_set<T: Serialize>(&self, key: &str, value: &T) -> Result<(), StoreError> {
+        let json = to_json(value)?;
+        self.write(|tx| {
+            tx.execute(
+                "INSERT INTO kv(key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (key, json),
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn kv_delete(&self, key: &str) -> Result<(), StoreError> {
+        self.write(|tx| {
+            tx.execute("DELETE FROM kv WHERE key = ?1", [key])?;
+            Ok(())
+        })
+    }
+
+    /// Records an integration event key. False if it was already seen.
+    pub fn mark_event_seen(&self, key: &str, now: Timestamp) -> Result<bool, StoreError> {
+        self.write(|tx| {
+            let n = tx.execute(
+                "INSERT INTO events_seen(key, seen_at) VALUES (?1, ?2) ON CONFLICT DO NOTHING",
+                (key, ms(now)),
+            )?;
+            Ok(n == 1)
+        })
+    }
+
+    pub fn event_seen(&self, key: &str) -> Result<bool, StoreError> {
+        self.read(|c| {
+            Ok(c.query_row(
+                "SELECT 1 FROM events_seen WHERE key = ?1",
+                [key],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+        })
+    }
+
+    // ---- Upkeep ----
+
+    /// Deletes old cache entries, transcripts and history. Run once at startup.
+    pub fn prune(&self, r: &Retention, now: Timestamp) -> Result<PruneReport, StoreError> {
+        let days = |d: u32| ms(now) - i64::from(d) * 86_400_000;
+        self.write(|tx| {
+            let http_cache = tx.execute(
+                "DELETE FROM http_cache WHERE used_at < ?1",
+                [days(r.http_cache_days)],
+            )?;
+            let session_events = tx.execute(
+                "DELETE FROM session_events WHERE at < ?1 AND session_id IN (
+                     SELECT s.id FROM sessions s
+                     JOIN tasks t ON t.id = s.task_id
+                     JOIN rows r ON r.id = t.row_id
+                     WHERE r.state = 'closed')",
+                [days(r.session_events_days)],
+            )?;
+            let history = tx.execute(
+                "DELETE FROM history WHERE visited_at < ?1
+                 AND target_key NOT IN (SELECT target_key FROM pins)",
+                [days(r.history_days)],
+            )?;
+            Ok(PruneReport {
+                http_cache,
+                session_events,
+                history,
+            })
+        })
+    }
+}
+
+/// How long old data is kept. The defaults match the specs; config can override them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Retention {
+    /// HTTP cache entries not used for this long are deleted.
+    pub http_cache_days: u32,
+    /// Transcript events of closed rows older than this are deleted.
+    pub session_events_days: u32,
+    /// History entries older than this are deleted, except pinned targets.
+    pub history_days: u32,
+}
+
+impl Default for Retention {
+    fn default() -> Self {
+        Self {
+            http_cache_days: 30,
+            session_events_days: 90,
+            history_days: 180,
+        }
+    }
+}
+
+/// How many lines [`Store::prune`] deleted per table.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    pub http_cache: usize,
+    pub session_events: usize,
+    pub history: usize,
+}
+
+// ---- Helpers shared by the table modules ----
+
+pub(crate) fn ms(t: Timestamp) -> i64 {
+    t.timestamp_millis()
+}
+
+pub(crate) fn to_json<T: Serialize + ?Sized>(v: &T) -> Result<String, StoreError> {
+    Ok(serde_json::to_string(v)?)
+}
+
+/// The serde name of a unit enum variant, e.g. `in_progress`.
+pub(crate) fn tag<T: Serialize>(v: &T) -> Result<String, StoreError> {
+    Ok(match serde_json::to_value(v)? {
+        serde_json::Value::String(s) => s,
+        other => other.to_string(),
+    })
+}
+
+/// Runs a query whose first column is JSON and decodes every line.
+pub(crate) fn query_all<T: DeserializeOwned, P: Params>(
+    c: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Vec<T>, StoreError> {
+    let mut st = c.prepare_cached(sql)?;
+    let rows = st.query_map(params, |r| r.get::<_, String>(0))?;
+    rows.map(|json| Ok(serde_json::from_str(&json?)?)).collect()
+}
+
+pub(crate) fn query_one<T: DeserializeOwned, P: Params>(
+    c: &Connection,
+    sql: &str,
+    params: P,
+) -> Result<Option<T>, StoreError> {
+    let json: Option<String> = c
+        .prepare_cached(sql)?
+        .query_row(params, |r| r.get(0))
+        .optional()?;
+    json.map(|j| serde_json::from_str(&j))
+        .transpose()
+        .map_err(Into::into)
 }
