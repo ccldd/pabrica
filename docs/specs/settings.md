@@ -12,6 +12,8 @@ The page has a section list on the left and a form on the right. `Ctrl+4` opens 
 |---|---|
 | **General** | Launch at login. Start the queue on launch (`auto_start`). Default page. |
 | **Agents** | Max parallel agents. Max active rows. The roster. Context thresholds. Permission mode. Path to the `claude` executable. |
+| **Models** | One model per operation (every task kind a Claude agent runs, plus Ask Claude): role default, fable, opus, or any alias typed in. Each line says which agent runs it and on what model. |
+| **Usage** | Claude tokens and cost of the sessions pabrica ran, for today, 7 days, 30 days or all time: totals, cost per day, and tables by model, operation and row. |
 | **Repositories** | Local repos agents may work in: path, default branch, isolation mode. |
 | **GitHub** | Accounts: host, user, token. Auto-track review requests. Ignore bot comments. Test-check pattern. |
 | **Azure DevOps** | Servers: base URL, project, API version, CA file, token. |
@@ -37,6 +39,18 @@ The page has a section list on the left and a form on the right. `Ctrl+4` opens 
 - **Add, edit, disable, remove.** Removing an agent with a running session asks first.
 - **"Me"** is always present and cannot be removed.
 - **Max parallel agents** can be lower than the roster size. Lowering it does not stop running sessions; it stops new ones from starting until the count drops.
+
+**Models**
+
+- **Role default** removes `agents.models.<kind>`, so the agent keeps its roster model. Picking fable or opus, or typing an alias, writes `agents.models.<kind>` through `config.patch`. Ask Claude writes `agents.chat_model` and always needs a model.
+- **A model set for an operation beats the agent's own model** (`pick_model`, DECISIONS U3). The page never offers sonnet or haiku.
+
+**Usage**
+
+- **Counts only sessions pabrica starts**: agent sessions and Ask Claude chats, one record per model per turn. Cost is the CLI's own number.
+- **Live**: the section refetches `usage.summary` on each `usage` event.
+- **Row lines open the row.**
+- **Until the engine answers** `usage.summary`, the section shows a short note instead of numbers.
 
 **Saving**
 
@@ -65,6 +79,7 @@ pub enum Command {
     IntegrationStatus,                           // -> Vec<IntegrationHealth>
     AutostartGet, AutostartSet { enabled: bool },
     CacheClear,
+    UsageSummary { range: UsageRange },          // today | 7d | 30d | all -> UsageSummary
     // ...
 }
 
@@ -122,11 +137,14 @@ pub trait Autostart: Send + Sync {
 - **Tokens**: masked field, Save/Replace/Remove through `secret.*`, "Set"/"Not set" only. Test sends `integration.test` with the typed token.
 - **Tests**: field parsing, patches, list edits, drafts, the filter, the screen context, and AC1 (every config key has a control).
 
+**U3 (Models and Usage):** `settings/usage.rs` draws both sections. `form::model_patch` builds the picker patch; `usage::resolved_text` uses `pabrica_agents::resolve_model`. The `PABRICA_UI_DEMO` step `settings:<section>` opens a section for screenshots. Tests: picker patches, number formats, the resolved line, the no-engine note.
+
 **Left:**
 - The engine must handle `config.*`, `secret.*`, `integration.*`, `theme.*`, `autostart.*` and `cache.clear` (FakeEngine does not, so the page shows defaults and a banner).
 - When the token field is blank, `integration.test` must fall back to the stored token.
 - **Live tokens (2026-12-17):** a token saved or removed here, or an added, edited or removed account, applies at once: the engine rebuilds only that provider.
 - **Keymap overrides (AC7) done:** the shell applies `keymap` at start and on `ConfigChanged`, and the sidebar, palette, top bar and key-hint overlay show the overridden keys. The engine's YAML writer breaks the file on a `keymap` patch (`keymap: "pabrica::ShowBoard": ctrl-shift-b` on one line), so saving an override from this page fails until S2 fixes it.
-- No `agents.models`, `pipelines` or `notifications` controls yet.
+- No `pipelines` or `notifications` controls yet.
+- Usage needs the engine to record turns and answer `usage.summary` (orchestrator wiring, not done).
 - No confirm-before-remove check for running sessions or tracked PRs; removal always asks.
 - AC2, AC5 and AC6 need the real engine.

@@ -33,6 +33,7 @@
 | `events_seen` | Integration event keys, for dedupe |
 | `http_cache` | URL, ETag, Last-Modified, body, fetched time |
 | `kv` | Small state: filters, window size, poll cursors |
+| `usage` | Claude usage per turn and model: time, row, operation, model, and the whole `UsageRecord` as JSON (migration 2) |
 | `search_index` | FTS5 virtual table |
 
 ## Key types
@@ -103,6 +104,7 @@ The palette calls `Command::Search` for local hits and `Command::SearchRemote` f
 - **Done:** `prune(Retention)` for cache, transcript and history upkeep.
 - **Design change:** one mutex-guarded connection instead of a writer thread and read pool. Each call is short, and the engine runs them on a blocking thread.
 - **Design change:** each table stores its query columns plus the whole entity as JSON, so new `#[serde(default)]` fields need no migration.
+- **Done (U3):** migration 2 adds `usage`. `Store::add_usage` and `Store::usage_since(Option<Timestamp>)` (oldest first). No foreign keys, so totals survive pruned sessions and deleted chats. Tests in `tests/usage.rs`.
 - **Left:** `attachments` table (no core type yet). Agents have no `EntityRef` variant, so agent hits point at `pabrica://agent/<id>`. Sessions are not indexed. Palette UI (AC 7) is S10.
 
 **Palette UI done (S10):** `Ctrl+K` opens it from anywhere. Results are grouped (Recent, Board, Todos, Agents, Pull requests, Work items, Artifacts, Commands), ranked by the pure `palette::rank` with a boost for recent items, and capped at 8 per group. Prefixes `>`, `#`, `@`, `t:` narrow it. Commands are every shortcut action plus one per theme. Enter jumps to the item (detail pane, page or settings section) and records history. Fully keyboard driven. **Left:** `search.remote` results and `Ctrl+Enter` to open in the browser.

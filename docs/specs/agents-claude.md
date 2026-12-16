@@ -99,7 +99,7 @@ pub fn decide(usage: f32, at_turn_boundary: bool, policy: &ContextPolicy) -> Con
 
 ## Model policy
 
-Agents with `ModelPolicy::Fixed` always use their model. Dynamic agents use this table, which config can override:
+A model set for a task kind in config `agents.models` wins for every agent (DECISIONS U3). Without one ("role default"), agents with `ModelPolicy::Fixed` use their own model and dynamic agents use this table:
 
 | Task kinds | Default model |
 |---|---|
@@ -107,6 +107,14 @@ Agents with `ModelPolicy::Fixed` always use their model. Dynamic agents use this
 | Develop, Fix, Test, repair kinds, cleanup, PrSummary | opus |
 
 Default roster: Architect (fable), Developer (opus), Reviewer (fable), Tester (opus), and me (human).
+
+`CLAUDE_KINDS` lists the kinds a local agent runs. `resolve_model(roster, kind, table)` names the agent the scheduler would pick when all are free, and its model. The Settings Models section shows it.
+
+## Usage per turn
+
+- Each `result` message carries `modelUsage` (cumulative for the process) and, on current CLIs, `model_usage_since_last_result` (this turn). Both map a model name to `inputTokens`, `outputTokens`, `cacheReadInputTokens`, `cacheCreationInputTokens` and `costUSD`.
+- `StreamState::turn_usage` returns the per-turn numbers, or the growth since the last result when the CLI sends only cumulative ones. Models with no use are dropped.
+- `ClaudeDriver::with_usage_sink(tx)` sends a `TurnUsage { session, models }` per turn on a side channel, before the turn's `TurnEnded`. `AgentEvent` is unchanged.
 
 ## Surviving restarts
 
@@ -133,4 +141,6 @@ S6 driver done (2026-12-16). In `pabrica-agents`:
 - **Fixtures:** two real opus turns in `crates/pabrica-agents/tests/fixtures/` (trimmed of local paths and account data).
 - **Acceptance criteria:** 1-5 covered by tests. 6: the table is read from config `agents.models`. 7: `real_claude_turn` exists as an `#[ignore]` test and has not been run.
 - **Wired (S8):** the orchestrator picks models with `pick_model` over config `agents.models`, and runs `ContextMonitor` per task session (compact at `compact_at`, handoff and fresh session at `fresh_at`, both only while the task waits for the human between turns).
+- **U3:** per-turn usage parsing (`TurnResult::model_usage`, `turn_model_usage`, `StreamState::turn_usage`), the usage sink, `CLAUDE_KINDS`, `resolve_model`, and config overrides beating fixed agents in `pick_model`. Tests use both recorded fixtures.
 - **Left:** `real_claude_turn` has not been run.
+- **Left (U3):** the orchestrator must create the sink and record each `TurnUsage`.
