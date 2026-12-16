@@ -37,7 +37,8 @@ pub fn plan(input: &SchedInput) -> Vec<Assignment>;
 4. **Row write lock**: skip a task where `writes_worktree(kind)` is true and another writing task in the row is In progress, or Blocked and not assigned to me (it keeps its session and its dirty tree).
    - **In-place repos**: for a repo with `isolation: in_place`, skip a task when another row of that repo is in flight. `ensure` checks out the row's branch (or the PR head for a review) and refuses when the checkout has uncommitted changes.
 5. **Capacity**: stop when running sessions, live sessions waiting on me, and new assignments reach `max_parallel_agents`. A busy agent includes one whose live session waits on me.
-6. **Agent match**: the task's assignee if set and idle; otherwise the first idle enabled agent with `role_for(kind)`; otherwise an idle `Dynamic` agent.
+6. **Agent match**: the task's assignee if set and idle; otherwise the first idle enabled agent with `role_for(kind)`; otherwise an idle `Dynamic` agent (a dynamic agent takes any role).
+   - **Agent pool**: a roster entry with `count: n` makes n agents of that role, named "Developer", "Developer 2" and so on, so two rows can run the same phase at once. `max_parallel_agents` still caps the total. The default roster has one of each, as before.
 7. **Model**: the agent's fixed model, or the dynamic table in `agents-claude.md`.
 8. **Session plan**: `Resume` for repair tasks when the row's develop session is under the context threshold, and for interrupted sessions; otherwise `Fresh`.
 
@@ -139,3 +140,4 @@ One task owns all mutable state and handles `Command`s in order, so there are no
 - **pr.refresh** calls `Provider::refresh_pr` and feeds its events in like a poll, then fetches fresh detail. GitLab issue rows get a short title (`Issue group/project#N`).
 
 - **Allowed tools (2026-12-17):** trusted task sessions get `--allowedTools` for the reporting methods plus `Config::allowed_tools(row.repo)` (`agents.allowed_tools`, then the repo's list). Untrusted sessions get none. Test: `configured_allowed_tools_reach_task_sessions`.
+- **Agent pool (2026-12-17):** `agents.roster[].count` (default 1) expands one entry into that many agents (`roster()` in `state.rs`). Test: `a_roster_count_lets_two_rows_use_one_role_at_once`.

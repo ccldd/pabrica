@@ -115,7 +115,7 @@ A model set for a task kind in config `agents.models` wins for every agent (DECI
 | Research, Plan, Split, Review, CodeReview, Investigate | fable |
 | Develop, Fix, Test, repair kinds, cleanup, PrSummary | opus |
 
-Default roster: Architect (fable), Developer (opus), Reviewer (fable), Tester (opus), and me (human).
+Default roster: Architect (fable), Developer (opus), Reviewer (fable), Tester (opus), and me (human). A roster entry with `count: 2` adds a second agent of that role ("Developer 2"), so two rows can develop at once.
 
 `CLAUDE_KINDS` lists the kinds a local agent runs. `resolve_model(roster, kind, table)` names the agent the scheduler would pick when all are free, and its model. The Settings Models section shows it.
 

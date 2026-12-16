@@ -1987,6 +1987,7 @@ async fn dynamic_agents_take_the_model_from_config() {
         role: AgentRole::Dynamic,
         model: ModelPolicy::Dynamic,
         enabled: true,
+        count: 1,
     }];
     cfg.agents.models.insert(TaskKind::Research, "opus".into());
     let h = H::with(Arc::new(MemoryStore::new()), LiveDriver::default(), cfg);
@@ -2479,4 +2480,29 @@ async fn configured_allowed_tools_reach_task_sessions() {
         .filter(|t| !t.contains("pabrica api"))
         .collect();
     assert_eq!(extra, ["Bash(git commit *)", "Bash(npm test *)"]);
+}
+
+#[tokio::test]
+async fn a_roster_count_lets_two_rows_use_one_role_at_once() {
+    let run = |count: u32| async move {
+        let mut cfg = config();
+        cfg.agents.roster[0].count = count;
+        let h = H::with(Arc::new(MemoryStore::new()), LiveDriver::default(), cfg);
+        h.feature("a").await;
+        h.feature("b").await;
+        h.sessions(1).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let n = h.driver.count();
+        let agents = match h.call(Command::AgentList).await {
+            Reply::Agents(a) => a.into_iter().map(|a| a.name).collect::<Vec<_>>(),
+            r => panic!("{r:?}"),
+        };
+        (n, agents)
+    };
+    let (one, agents) = run(1).await;
+    assert_eq!(one, 1, "one Architect: the second Research waits");
+    assert!(!agents.contains(&"Architect 2".to_owned()));
+    let (two, agents) = run(2).await;
+    assert_eq!(two, 2, "two Architects run both rows' Research");
+    assert!(agents.contains(&"Architect 2".to_owned()));
 }

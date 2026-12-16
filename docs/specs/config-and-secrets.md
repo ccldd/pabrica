@@ -34,7 +34,7 @@ orchestrator:
 agents:
   roster:
     - { name: Architect, role: architect, model: fable }
-    - { name: Developer, role: developer, model: opus }
+    - { name: Developer, role: developer, model: opus, count: 2 }   # Developer and Developer 2
     - { name: Reviewer,  role: reviewer,  model: fable }
     - { name: Tester,    role: tester,    model: opus }
   context: { compact_at: 0.60, fresh_at: 0.85 }

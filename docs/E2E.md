@@ -70,7 +70,7 @@ Each fix has a regression test.
 ## Still rough
 
 - **Permission prompts dominate. Fixed:** `agents.allowed_tools` and `repos[].allowed_tools` now go to trusted task sessions as `--allowedTools` (test: `configured_allowed_tools_reach_task_sessions`). Both lists are empty by default, so add your test and build commands.
-- **One agent per role serialises rows.** Research and Investigate both need the Architect. Fix and Develop both need the Developer. A session blocked on me holds its agent, so the second row waited although a slot was free. Add a Dynamic agent, or allow two of a role.
+- **One agent per role serialises rows. Fixed:** a roster entry takes `count: 2` for a second agent of that role, and a `dynamic` agent takes any role (test: `a_roster_count_lets_two_rows_use_one_role_at_once`).
 - **Nothing pushes without an integration.** The feature row closed with its commit only on a local branch. The safety check kept the folder, which is correct, but nothing asks to push first.
 - **Send-back does not rerun later phases.** Reopening Fix left Review and Test closed.
 - **Duplicate artifacts.** Each `task.complete` stores the agent's named artifact plus a "Summary" artifact holding the same summary. Later prompts carry both.

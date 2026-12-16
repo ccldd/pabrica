@@ -25,7 +25,8 @@ orchestrator:
 
 # Agents. You ("me") are always in the roster and are not listed here.
 #   roster: name, role (architect | developer | reviewer | tester | dynamic),
-#     model (a model name, or `dynamic` to use the `models` table), enabled.
+#     model (a model name, or `dynamic` to use the `models` table), enabled,
+#     count (how many of this agent, default 1: `count: 2` adds "Developer 2").
 #   context: share of the context window at which a session compacts, and starts fresh.
 #   permission_mode: passed to `claude --permission-mode`.
 #   chat_model: the model for Ask Claude.

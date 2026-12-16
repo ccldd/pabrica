@@ -122,6 +122,12 @@ impl Config {
                     "model name is empty; use a model or `dynamic`".into(),
                 );
             }
+            if a.count < 1 {
+                bad(
+                    format!("agents.roster.{i}.count"),
+                    "must be at least 1; set `enabled: false` to turn it off".into(),
+                );
+            }
             if a.role == AgentRole::Human {
                 bad(
                     format!("agents.roster.{i}.role"),
@@ -289,6 +295,7 @@ impl Default for AgentsConfig {
             role,
             model: ModelPolicy::Fixed(model.into()),
             enabled: true,
+            count: 1,
         };
         Self {
             roster: vec![
@@ -324,6 +331,17 @@ pub struct RosterEntry {
     pub model: ModelPolicy,
     #[serde(default = "yes")]
     pub enabled: bool,
+    /// How many agents this entry makes: "Developer", "Developer 2", and so on.
+    #[serde(default = "one", skip_serializing_if = "is_one")]
+    pub count: u32,
+}
+
+fn one() -> u32 {
+    1
+}
+
+fn is_one(n: &u32) -> bool {
+    *n == 1
 }
 
 fn yes() -> bool {
@@ -572,6 +590,22 @@ mod tests {
             ["Bash(git status)", "Bash(npm test *)"]
         );
         assert_eq!(c.allowed_tools(None), ["Bash(git status)"]);
+    }
+
+    #[test]
+    fn roster_count_defaults_to_one_and_zero_is_refused() {
+        let c = Config::default();
+        assert!(c.agents.roster.iter().all(|a| a.count == 1));
+        let e: RosterEntry =
+            serde_json::from_str(r#"{"name":"D","role":"developer","model":"opus"}"#).unwrap();
+        assert_eq!(e.count, 1);
+        let mut c = c;
+        c.agents.roster[1].count = 0;
+        assert!(
+            c.validate()
+                .iter()
+                .any(|p| p.key.as_deref() == Some("agents.roster.1.count"))
+        );
     }
 
     #[test]

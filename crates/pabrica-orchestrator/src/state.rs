@@ -1722,9 +1722,17 @@ pub fn roster(c: &Config) -> Vec<Agent> {
         c.agents
             .roster
             .iter()
-            .map(|e| Agent {
-                enabled: e.enabled,
-                ..a(&e.name, e.role, e.model.clone())
+            .flat_map(|e| {
+                (1..=e.count.max(1)).map(move |n| {
+                    let name = match n {
+                        1 => e.name.clone(),
+                        n => format!("{} {n}", e.name),
+                    };
+                    Agent {
+                        enabled: e.enabled,
+                        ..a(&name, e.role, e.model.clone())
+                    }
+                })
             })
             .collect()
     };
