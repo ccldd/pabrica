@@ -55,6 +55,7 @@ pub struct WorkItemDetail {
     pub snapshot: WorkItemSnapshot,
     pub description_md: String, pub acceptance_md: String,
     pub comments: Vec<Comment>, pub parent: Option<WorkItemRef>, pub children: Vec<WorkItemRef>,
+    pub area: Option<String>, pub links: Vec<WorkItemLink>,   // serde default
 }
 ```
 
@@ -89,9 +90,12 @@ pub struct WorkItemDetail {
 - **Polling**: tracked items plus WIQL discovery every 10 min (assigned to me or `@Follows`, open; `@RecentMentions`). Servers without those macros fall back to "assigned to me". Items are batch-fetched (200 per call, `$expand=relations`).
 - **Changes**: a raised `rev` gives one `WorkItemChanged` naming the changed fields (key `…:rev:N`). The first sighting is a baseline. Last-seen state sits behind the `WorkItemStore` trait (`MemoryWorkItems` for now).
 - **Mentions**: comments are read only when `System.CommentCount` moved, or on first sight of a recently-mentioned item. A mention by id or `@Name`, not by me, gives one `Mention` event.
-- **Detail**: `work_item()` returns `AdoWorkItem` (core detail plus area path and links, GitHub PR hyperlinks resolved to `PrRef`). Description, repro steps, acceptance criteria and comments go through `htmd`. Cached copy first.
-- **Search**: id, `AB#id` or URL fetches the item; other text is a WIQL title search, cached 5 min.
+- **Detail**: the core `WorkItemDetail` carries the area path and every link (`WorkItemLink`: name, URL, and a native target: a work item, or a GitHub PR resolved from a hyperlink). `work_item()` still returns `AdoWorkItem` with the same two fields beside it. Description, repro steps, acceptance criteria and comments go through `htmd`. Cached copy first.
+- **Search**: id, `AB#id` or URL fetches the item. Other text goes to the work item search API (`POST .../{project}/_apis/search/workitemsearchresults`, on `almsearch.dev.azure.com` in the cloud, `-preview.1` below 7.0), best match first. A server without it (any status but 401 or 429) falls back to a WIQL title search for the rest of the run; an index still building (non-zero `infoCode`, no results) falls back for that query only. Cached 5 min.
+- **Comments on 5.0 and older**: api-version `5.0` and below use the `preview.2` comments API, which keys comments by revision with `revisedBy` / `revisedDate`. Both shapes are read.
 - **Helpers**: `parse_work_item_id`, `ab_refs`, `html_to_markdown`, `assigned_to_me()`, `last_snapshot()`, `web_url()`.
 - 17 tests on recorded fixtures through `FakeTransport`.
 
-**Left**: inline images are not downloaded to the attachments folder; the work item search API is not used (WIQL only); the 5.0 comments API shape is not read (comments come back empty there).
+- **2026-12-17**: area and links on the core detail, 5.0 comments, work item search. Tests: `api_5_0_reads_the_revision_keyed_comments`, `comments_preview_follows_the_api_version`, `search_uses_the_work_item_search_api_when_there_is_one`, `search_falls_back_to_wiql_while_the_index_builds`, `search_url_on_the_cloud_and_old_servers`.
+
+**Left**: inline images are not downloaded to the attachments folder. The UI (S10) can show `area` and `links` from `WorkItemDetail`.

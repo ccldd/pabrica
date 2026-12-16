@@ -94,10 +94,12 @@ pub struct Cached<T> { pub value: T, pub from_cache: bool, pub fetched_at: Times
 - **`ReviewThread`** fires per unresolved thread not started by you. The event key is the thread id.
 - **`Mention`** comes from notifications with reason `mention` or `team_mention`.
 - **`ClaudeMention`** fires once per comment that you wrote and that says `@claude` as a whole word, in any case (`@claude-bot`, `@claudette` and `x@claude.ai` do not count; code spans and quotes do). It scans conversation comments, review bodies and review thread comments on tracked open PRs. The key is the comment id.
-- **Issues**: on the discovery interval, the search `is:issue is:open archived:false commenter:@me` (20 most recently updated, conditional GET) finds issues I commented on. An issue's comments (`/issues/{n}/comments`, first 100) are read when its `updated_at` changed since the last search, and every round for issues in `Tracked::issues`. Events target `EntityRef::Url(<issue page>)`. First sight of an issue that is not on the board treats answered mentions as history. `track_claude_issues` turns it off.
+- **Issues**: on the discovery interval, the search `is:issue is:open archived:false commenter:@me` (20 most recently updated, conditional GET) finds issues I commented on. An issue's comments (`/issues/{n}/comments`, 100 a page, up to 10 pages) are read when its `updated_at` changed since the last search, and every round for issues in `Tracked::issues`. Events target `EntityRef::Url(<issue page>)`. First sight of an issue that is not on the board treats answered mentions as history. `track_claude_issues` turns it off.
 - **`ClaudeAnswered`** fires once when a later comment by the account in `claude_bot` (default `claude[bot]`) exists. GraphQL drops the `[bot]` suffix, so a bot author gets it back before the match, and a person called `claude` never counts. The app's "Claude Code is working…" placeholder is not an answer; the same comment counts once it is edited into the reply. The key is the mention's comment id.
 - **First sight of a PR**: a mention that is already answered is history and makes no events.
 - **Event keys are stable**, so a restart or a repeat poll never duplicates a task.
+- **Paging**: the poll and detail queries ask for `pageInfo` on review threads and check contexts (detail: conversation comments too). Only a list that runs past 100 costs a follow-up query, one per extra page, at most 10 pages (1,000 items). REST lists follow the `Link` header's `rel="next"`; when a 304 drops that header, a full page leads to `page=N+1`.
+- **Refresh now** (`pr.refresh`): `Provider::refresh_pr(&pr)` polls that one PR at once, outside the hot/cold schedule. It stores the snapshot and returns the new events, like a poll. Notifications and discovery do not run. Other providers return `Unsupported`.
 
 ## Auth
 
@@ -124,10 +126,11 @@ A personal access token per account, stored in the keyring (see `config-and-secr
 - **`github/`**: one GraphQL batch per 50 PRs, with threads and failed check names. Cold PRs poll every 5 min. Notifications drive @mentions, checked against the latest comment. Discovery finds review requests and untracked PRs of mine (`PrOpened`). `pr_detail` uses one GraphQL query and is cached for instant opens. `act` does mark-ready (GraphQL mutation) and merge (`PUT .../merge` with the approved `sha`; a 409 means the head moved).
 - **`@claude` (U2, 2026-12-17)**: `diff::claude_events` (shared with GitLab) turns the poll's comments into `ClaudeMention` / `ClaudeAnswered`. Config key `integrations.github.*.claude_bot`. Tests: whole-word and case matching, only my mentions, the working placeholder, first sight, and a two-poll fixture run.
 - **`@claude` on issues (2026-12-17)**: see Issues above. History found on first sight is marked sent, so a later poll does not raise it (PRs too). Test: `my_claude_mentions_on_issues_then_the_bot_reply_become_events`.
+- **Paging and refresh (2026-12-17)**: see Paging and Refresh now above. `CachedClient::get_pages` and `http::next_link` are shared with GitLab. Tests: `threads_and_checks_past_the_first_page_are_read`, `a_pr_with_one_page_costs_one_query`, `refresh_pr_polls_only_that_pr_now`, and the `get_pages_*` tests in `http.rs`.
 - **Review fixes (2026-12-17):** a failed GraphQL chunk keeps the earlier chunks' events for the next round; one bot reply answers only one of my mentions (in order); the sent-key set is capped at 20,000.
 
 **Left**
 
 - Persist `SnapshotStore` and `HttpCache` in the store (S1 side).
 - AC 6: the engine (S8) must call `act` only from `PrMarkReady` / `PrMerge` commands.
-- More than 100 threads or check contexts per PR are not paged.
+- The engine (S8) must call `refresh_pr` for `pr.refresh`, send the events as a poll update, then call `pr_detail(pr, true)` for the pane.

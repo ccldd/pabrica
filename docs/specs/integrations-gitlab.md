@@ -51,6 +51,7 @@ pub struct GitlabConfig {
     pub base_url: String,        // https://gitlab.com
     pub tls_ca_file: Option<PathBuf>,
     pub claude_bot: String,      // default "claude"
+    pub track_claude_issues: bool, // default true
 }
 
 pub struct GitlabProvider { /* CachedClient, GitlabConfig, token */ }
@@ -71,6 +72,9 @@ pub struct PrRef {
 - **MarkReady** removes the draft flag by updating the title through `PUT /projects/:id/merge_requests/:iid`. The implementer must check the current API for a dedicated field first.
 - **Merge** calls `PUT .../merge` and only runs from an explicit `Command`.
 - **GitLab issues are not work items** in version 1. A row can still link to an issue URL as a plain `EntityRef::Url`.
+- **`@claude` on issues (U2)**: on the discovery interval, `GET /events?action=commented` (my last 50 comments, conditional GET) finds issues where my comment says `@claude`; `GET /projects/:id/issues/:iid` gives each one's page. Their notes (`/projects/:path/issues/:iid/notes?sort=asc`, paged) are read on discovery rounds, and every round for issues in `Tracked::issues` on this instance. The same rules as MRs apply: only my mentions, the bot's later note answers, first sight of an issue not on the board treats answered mentions as history. Events target `EntityRef::Url(<issue page>)`; note links are `<issue page>#note_<id>`. `track_claude_issues` turns it off.
+- **Paging**: discussions, jobs and issue notes follow the `Link` header's `rel="next"`, 100 a page, at most 10 pages. A list of one page costs one call.
+- **Refresh now** (`pr.refresh`): `Provider::refresh_pr(&pr)` polls one MR at once and returns its events; to-dos and discovery do not run.
 
 ## Build order
 
@@ -101,9 +105,10 @@ This provider comes after GitHub. It reuses `provider.rs`, `http.rs` and `poller
 - **`GitlabProvider::parse_url`** turns an MR URL into a `PrRef`, nested groups and sub-paths included.
 - **`@claude` (U2, 2026-12-17)**: all MR notes from the discussions call go through the shared `diff::claude_events`. Config key `integrations.gitlab.*.claude_bot`. Test: a two-poll fixture run where only my mention fires, then the bot's reply answers it.
 
+- **Paging, issues and refresh (2026-12-17)**: see the bullets above. History found on first sight is now marked sent for MRs too. Tests: `discussions_past_the_first_page_are_read`, `my_claude_mentions_on_issues_then_the_bot_reply_become_events`, `issue_urls_parse_with_sub_paths_and_anchors`, `refresh_pr_polls_only_that_mr_now`.
 - **Review fix (2026-12-17):** one MR that fails (other than sign-in or rate limit) is skipped and logged; the rest of the round goes on.
 
 **Left**
 
-- More than 100 discussions or jobs per MR are not paged.
+- The engine (S8) must call `refresh_pr` for `pr.refresh`, and pass GitLab issue URLs from `ClaudeMention` rows back in `Tracked::issues`, as it does for GitHub.
 - The engine (S8) must build `GitlabProvider` from `GitlabAccount` and call `act` only from explicit commands.
