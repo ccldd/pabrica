@@ -115,7 +115,7 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 **Left**
 
-- **Layout with chat open (not done):** the detail pane now narrows from 520 to 360 px before the board does, but with the detail pane and the chat panel both open the board still gets squeezed. Plan: overlay the chat panel when a detail pane is open, and give the board a minimum width of about 480 px.
+- **Layout with chat open (done):** the board keeps at least 480 px. The detail pane narrows from 520 to 360 px first. A side panel (chat or notifications) docks only while the board and a detail pane still fit at their minimum widths; otherwise it overlays the detail pane from the right. The window cannot shrink below 1100 x 600.
 
 - Filters are not saved between runs (needs a config key from S2).
 - New row form has no repo picker.

@@ -125,7 +125,7 @@ History page built by S12 (`pabrica-ui/src/history.rs`). The sidebar, `NavStack`
 
 **Engine side done (S8):** `history.record` folds revisits within 60 s, `history.pin` survives `history.clear`, and retention trims by `data.history_retention_days` at start. Recent pins first.
 
-**Shell side done (S10):** the sidebar has Board, Todo, History and Settings with `Ctrl+1` to `Ctrl+4`, badges, Recent (pinned first, state dots, `p` pins), the agents summary and queue toggle, and a footer with the bell, search and Ask Claude. `Ctrl+B` collapses it, `Ctrl+0` focuses it, arrows and Enter drive it. `NavStack` gives `Alt+Left` and `Alt+Right`. The shell shows `HistoryPage` and opens its `OpenEntity` events. `Ctrl+Tab` is not bound yet.
+**Shell side done (S10):** the sidebar has Board, Todo, History and Settings with `Ctrl+1` to `Ctrl+4`, badges, Recent (pinned first, state dots, `p` pins), the agents summary and queue toggle, and a footer with the bell, search and Ask Claude. `Ctrl+B` collapses it, `Ctrl+0` focuses it, arrows and Enter drive it. `NavStack` gives `Alt+Left` and `Alt+Right`. The shell shows `HistoryPage` and opens its `OpenEntity` events. `Ctrl+Tab` is not bound yet. The app opens on `app.default_page`, and only the current page is highlighted: hover is fainter, and the keyboard cursor follows the page.
 
 **Left**
 

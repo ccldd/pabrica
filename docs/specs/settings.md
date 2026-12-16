@@ -125,7 +125,7 @@ pub trait Autostart: Send + Sync {
 **Left:**
 - The engine must handle `config.*`, `secret.*`, `integration.*`, `theme.*`, `autostart.*` and `cache.clear` (FakeEngine does not, so the page shows defaults and a banner).
 - When the token field is blank, `integration.test` must fall back to the stored token.
-- The shell must apply `keymap` overrides (AC7).
+- **Keymap overrides (AC7) done:** the shell applies `keymap` at start and on `ConfigChanged`, and the sidebar, palette, top bar and key-hint overlay show the overridden keys. The engine's YAML writer breaks the file on a `keymap` patch (`keymap: "pabrica::ShowBoard": ctrl-shift-b` on one line), so saving an override from this page fails until S2 fixes it.
 - No `agents.models`, `pipelines` or `notifications` controls yet.
 - No confirm-before-remove check for running sessions or tracked PRs; removal always asks.
 - AC2, AC5 and AC6 need the real engine.

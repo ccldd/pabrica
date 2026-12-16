@@ -118,7 +118,7 @@ pub trait ProvidesContext {
 
 - AC3 (real CLI) has not been run.
 - "Turn into row".
-- The `Ctrl+Shift+J` binding (S10).
+- `Ctrl+Shift+J` (`pabrica::NewChat`) opens the panel on a new chat: done.
 
 **Engine (S8 follow-up):** `Chats` in `pabrica-orchestrator/src/chat.rs`.
 
