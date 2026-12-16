@@ -1,0 +1,32 @@
+{
+  "id": 100,
+  "rev": 5,
+  "fields": {
+    "System.Id": 100,
+    "System.AreaPath": "Door Works\\Locks",
+    "System.TeamProject": "Door Works",
+    "System.IterationPath": "Door Works\\Sprint 12",
+    "System.WorkItemType": "Bug",
+    "System.State": "Active",
+    "System.Reason": "Approved",
+    "System.AssignedTo": { "displayName": "Sam Example", "uniqueName": "EXAMPLE\\sam", "id": "6f1d2c3b-0000-4000-8000-000000000001" },
+    "System.CreatedDate": "2026-12-10T09:00:00.000Z",
+    "System.ChangedDate": "2026-12-15T16:00:00.000Z",
+    "System.ChangedBy": { "displayName": "Alex Tester", "uniqueName": "EXAMPLE\\alex", "id": "6f1d2c3b-0000-4000-8000-000000000002" },
+    "System.CommentCount": 1,
+    "System.Title": "Front door lock sticks after firmware update",
+    "System.Description": "",
+    "Microsoft.VSTS.TCM.ReproSteps": "<div><ol><li>Update the lock firmware</li><li>Badge in at the <b>front</b> door</li></ol><table><tr><th>Door</th><th>Result</th></tr><tr><td>Front</td><td>Sticks</td></tr><tr><td>Back</td><td>Opens</td></tr></table><img src=\"https://tfs.example.com/tfs/DefaultCollection/_apis/wit/attachments/abc?fileName=lock.png\" alt=\"lock\"></div>",
+    "Microsoft.VSTS.Common.AcceptanceCriteria": "<ul><li>The front door opens within <i>1 second</i></li></ul>",
+    "Microsoft.VSTS.Common.Priority": 2
+  },
+  "relations": [
+    { "rel": "System.LinkTypes.Hierarchy-Reverse", "url": "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/workItems/90", "attributes": { "isLocked": false, "name": "Parent" } },
+    { "rel": "System.LinkTypes.Hierarchy-Forward", "url": "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/workItems/110", "attributes": { "isLocked": false, "name": "Child" } },
+    { "rel": "System.LinkTypes.Related", "url": "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/workItems/120", "attributes": { "isLocked": false, "name": "Related" } },
+    { "rel": "Hyperlink", "url": "https://github.com/acme/door-firmware/pull/42", "attributes": { "comment": "fix" } },
+    { "rel": "ArtifactLink", "url": "vstfs:///GitHub/PullRequest/0a1b2c3d-0000-4000-8000-000000000009%2F43", "attributes": { "name": "GitHub Pull Request" } }
+  ],
+  "_links": { "self": { "href": "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/workItems/100" } },
+  "url": "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/workItems/100"
+}

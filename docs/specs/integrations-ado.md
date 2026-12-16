@@ -82,4 +82,16 @@ pub struct WorkItemDetail {
 
 ## Status
 
-Not started.
+**Done (S4)** in `crates/pabrica-integrations/src/ado/`:
+
+- **`AdoProvider`** implements `Provider` over `CachedClient`: PAT as Basic auth, `X-TFS-FedAuthRedirect: Suppress` so a bad PAT gives 401 (`ProviderError::Auth`), at most two requests at once, `api_version` (default `7.0`) and `tls_ca_file` from `AdoConfig::from_account`.
+- **Identity** from `_apis/connectionData`.
+- **Polling**: tracked items plus WIQL discovery every 10 min (assigned to me or `@Follows`, open; `@RecentMentions`). Servers without those macros fall back to "assigned to me". Items are batch-fetched (200 per call, `$expand=relations`).
+- **Changes**: a raised `rev` gives one `WorkItemChanged` naming the changed fields (key `…:rev:N`). The first sighting is a baseline. Last-seen state sits behind the `WorkItemStore` trait (`MemoryWorkItems` for now).
+- **Mentions**: comments are read only when `System.CommentCount` moved, or on first sight of a recently-mentioned item. A mention by id or `@Name`, not by me, gives one `Mention` event.
+- **Detail**: `work_item()` returns `AdoWorkItem` (core detail plus area path and links, GitHub PR hyperlinks resolved to `PrRef`). Description, repro steps, acceptance criteria and comments go through `htmd`. Cached copy first.
+- **Search**: id, `AB#id` or URL fetches the item; other text is a WIQL title search, cached 5 min.
+- **Helpers**: `parse_work_item_id`, `ab_refs`, `html_to_markdown`, `assigned_to_me()`, `last_snapshot()`, `web_url()`.
+- 17 tests on recorded fixtures through `FakeTransport`.
+
+**Left**: inline images are not downloaded to the attachments folder; the work item search API is not used (WIQL only); the 5.0 comments API shape is not read (comments come back empty there).

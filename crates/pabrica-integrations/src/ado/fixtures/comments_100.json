@@ -1,0 +1,36 @@
+{
+  "totalCount": 3,
+  "count": 3,
+  "comments": [
+    {
+      "workItemId": 100,
+      "id": 9002,
+      "version": 1,
+      "text": "<div><a href=\"#\" data-vss-mention=\"version:2.0,6f1d2c3b-0000-4000-8000-000000000001\">@Sam Example</a> can you check the hinge torque before Friday?</div>",
+      "createdBy": { "displayName": "Alex Tester", "uniqueName": "EXAMPLE\\alex", "id": "6f1d2c3b-0000-4000-8000-000000000002" },
+      "createdDate": "2026-12-16T10:05:00.000Z",
+      "modifiedDate": "2026-12-16T10:05:00.000Z",
+      "url": "https://tfs.example.com/tfs/DefaultCollection/a1b2c3d4-0000-4000-8000-000000000000/_apis/wit/workItems/100/comments/9002"
+    },
+    {
+      "workItemId": 100,
+      "id": 9001,
+      "version": 1,
+      "text": "<div>Reproduced on the <b>front</b> door only.</div>",
+      "createdBy": { "displayName": "Alex Tester", "uniqueName": "EXAMPLE\\alex", "id": "6f1d2c3b-0000-4000-8000-000000000002" },
+      "createdDate": "2026-12-15T16:00:00.000Z",
+      "modifiedDate": "2026-12-15T16:00:00.000Z",
+      "url": "https://tfs.example.com/tfs/DefaultCollection/a1b2c3d4-0000-4000-8000-000000000000/_apis/wit/workItems/100/comments/9001"
+    },
+    {
+      "workItemId": 100,
+      "id": 9003,
+      "version": 1,
+      "text": "<div>Thanks <a href=\"#\" data-vss-mention=\"version:2.0,6f1d2c3b-0000-4000-8000-000000000001\">@Sam Example</a>, noting it for myself.</div>",
+      "createdBy": { "displayName": "Sam Example", "uniqueName": "EXAMPLE\\sam", "id": "6f1d2c3b-0000-4000-8000-000000000001" },
+      "createdDate": "2026-12-16T10:30:00.000Z",
+      "modifiedDate": "2026-12-16T10:30:00.000Z",
+      "url": "https://tfs.example.com/tfs/DefaultCollection/a1b2c3d4-0000-4000-8000-000000000000/_apis/wit/workItems/100/comments/9003"
+    }
+  ]
+}

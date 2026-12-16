@@ -1,1 +1,722 @@
 //! The Azure DevOps work item provider. Owned by stream S4. See `docs/specs/integrations-ado.md`.
+//!
+//! Works against Azure DevOps Server (on-prem TFS) and dev.azure.com, which share the REST
+//! shape. Read-only: work items only, no pull requests (D21). Tracked items are fetched in
+//! batches of 200 with relations; a raised `rev` becomes `WorkItemChanged`, and comments are
+//! read only when the comment count moved, to find @mentions of you.
+
+#[cfg(test)]
+mod tests;
+mod wire;
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use async_trait::async_trait;
+use chrono::Utc;
+use pabrica_core::{
+    Comment, EntityRef, EventKind, Identity, IntegrationEvent, PrDetail, PrRef, ProviderId,
+    RateState, RemoteHit, RemoteState, WorkItemDetail, WorkItemRef, WorkItemSnapshot,
+};
+use serde::{Deserialize, Serialize};
+use tokio::time::Instant;
+
+use crate::http::{
+    Auth, CachedClient, CachedRequest, HttpCache, HttpError, HttpTransport, Method,
+    ReqwestTransport, TransportOptions,
+};
+use crate::provider::{Provider, ProviderAction, ProviderError, Tracked};
+
+use wire::{AdoComment, CommentList, ConnectionData, ItemList, WiqlResult, WorkItem};
+pub use wire::{WorkItemLink, ab_refs, html_to_markdown, parse_work_item_id};
+
+/// Open items: excludes the closed states of the Agile, Scrum, CMMI and Basic processes.
+const OPEN: &str = "[System.State] NOT IN ('Closed', 'Done', 'Removed')";
+/// ADO caps a batch GET at 200 ids.
+const MAX_BATCH: usize = 200;
+const SEARCH_TTL: Duration = Duration::from_secs(5 * 60);
+
+#[derive(Clone, Debug)]
+pub struct AdoConfig {
+    /// e.g. `ado:work`.
+    pub id: ProviderId,
+    /// The collection URL: `https://tfs.example.com/tfs/DefaultCollection` or
+    /// `https://dev.azure.com/acme`.
+    pub base_url: String,
+    pub project: String,
+    /// `7.0` by default; older servers need `6.0` or `5.1`.
+    pub api_version: String,
+    /// Extra PEM roots for a private certificate authority.
+    pub tls_ca_file: Option<PathBuf>,
+    /// How often the assigned / followed / mentioned queries run.
+    pub discovery_interval: Duration,
+    pub batch_size: usize,
+}
+
+impl AdoConfig {
+    pub fn new(id: impl Into<ProviderId>, base_url: &str, project: &str) -> Self {
+        Self {
+            id: id.into(),
+            base_url: base_url.trim_end_matches('/').to_owned(),
+            project: project.to_owned(),
+            api_version: "7.0".into(),
+            tls_ca_file: None,
+            discovery_interval: Duration::from_secs(10 * 60),
+            batch_size: MAX_BATCH,
+        }
+    }
+
+    pub fn from_account(a: &pabrica_config::AdoAccount) -> Self {
+        Self {
+            api_version: a.api_version.clone(),
+            tls_ca_file: a.tls_ca_file.clone(),
+            ..Self::new(a.id.as_str(), &a.base_url, &a.project)
+        }
+    }
+}
+
+/// What the poller last saw of one work item, kept so the next poll can be diffed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SeenItem {
+    pub snapshot: WorkItemSnapshot,
+    /// Field reference name to flattened value; see `changed_fields`.
+    pub fields: BTreeMap<String, String>,
+}
+
+/// Last seen state per work item. The store (S1) can back it so restarts diff correctly.
+pub trait WorkItemStore: Send + Sync {
+    fn get(&self, wi: &WorkItemRef) -> Option<SeenItem>;
+    fn put(&self, item: &SeenItem);
+}
+
+#[derive(Default)]
+pub struct MemoryWorkItems {
+    map: Mutex<HashMap<WorkItemRef, SeenItem>>,
+}
+
+impl WorkItemStore for MemoryWorkItems {
+    fn get(&self, wi: &WorkItemRef) -> Option<SeenItem> {
+        self.map.lock().ok()?.get(wi).cloned()
+    }
+
+    fn put(&self, item: &SeenItem) {
+        if let Ok(mut m) = self.map.lock() {
+            m.insert(item.snapshot.wi.clone(), item.clone());
+        }
+    }
+}
+
+/// The native detail pane's data: the core detail plus what only ADO has.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AdoWorkItem {
+    pub detail: WorkItemDetail,
+    #[serde(default)]
+    pub area: Option<String>,
+    #[serde(default)]
+    pub links: Vec<WorkItemLink>,
+}
+
+#[derive(Clone)]
+struct Me {
+    identity: Identity,
+    /// The identity GUID, as used in mention anchors and `createdBy.id`.
+    id: String,
+}
+
+impl Me {
+    fn is(&self, p: &wire::Person) -> bool {
+        p.id.as_deref()
+            .is_some_and(|i| i.eq_ignore_ascii_case(&self.id))
+            || p.unique.as_deref().is_some_and(|u| self.identity.is(u))
+            || self.identity.is(&p.display)
+    }
+}
+
+#[derive(Default)]
+struct State {
+    me: Option<Me>,
+    /// Event keys already sent by this process.
+    seen: HashSet<String>,
+    /// Events built in a round that later failed; sent with the next good round.
+    pending: Vec<IntegrationEvent>,
+    /// Assigned to me or followed, open.
+    watch: Vec<u64>,
+    /// Mentioned me in the last 30 days.
+    mentioned: Vec<u64>,
+    last_discovery: Option<Instant>,
+    /// The server rejected `@Follows` / `@RecentMentions` (older than ADO Server 2019).
+    no_macros: bool,
+    search: HashMap<String, (Instant, Vec<RemoteHit>)>,
+}
+
+pub struct AdoProvider {
+    cfg: AdoConfig,
+    client: CachedClient,
+    store: Arc<dyn WorkItemStore>,
+    state: Mutex<State>,
+}
+
+/// Holds the state lock for one short, await-free step.
+macro_rules! state {
+    ($self:ident) => {
+        $self
+            .state
+            .lock()
+            .map_err(|_| ProviderError::Other("state lock poisoned".into()))?
+    };
+}
+
+impl AdoProvider {
+    pub fn new(cfg: AdoConfig, client: CachedClient, store: Arc<dyn WorkItemStore>) -> Self {
+        Self {
+            cfg,
+            client,
+            store,
+            state: Mutex::new(State::default()),
+        }
+    }
+
+    /// The real thing: a reqwest transport honouring `tls_ca_file`, with the PAT `token`.
+    pub fn connect(
+        cfg: AdoConfig,
+        token: &str,
+        cache: Arc<dyn HttpCache>,
+        store: Arc<dyn WorkItemStore>,
+    ) -> Result<Self, ProviderError> {
+        let opts = TransportOptions {
+            ca_file: cfg.tls_ca_file.clone(),
+            ..TransportOptions::default()
+        };
+        let transport = ReqwestTransport::new(&opts)?;
+        let client = Self::client(&cfg, Arc::new(transport), token, cache);
+        Ok(Self::new(cfg, client, store))
+    }
+
+    /// A client with PAT basic auth and at most two requests in flight, over any transport.
+    pub fn client(
+        cfg: &AdoConfig,
+        transport: Arc<dyn HttpTransport>,
+        token: &str,
+        cache: Arc<dyn HttpCache>,
+    ) -> CachedClient {
+        CachedClient::new(
+            transport,
+            cache,
+            Auth::Basic {
+                user: String::new(),
+                password: token.to_owned(),
+            },
+            cfg.id.0.clone(),
+        )
+        .with_header("Accept", "application/json")
+        // A bad PAT then gets 401, not a 203 sign-in page.
+        .with_header("X-TFS-FedAuthRedirect", "Suppress")
+        .with_max_concurrent(2)
+    }
+
+    fn project_url(&self, project: &str) -> String {
+        format!("{}/{}", self.cfg.base_url, path_segment(project))
+    }
+
+    /// The browser URL of a work item.
+    pub fn web_url(&self, wi: &WorkItemRef) -> String {
+        format!(
+            "{}/_workitems/edit/{}",
+            self.project_url(&wi.project),
+            wi.id
+        )
+    }
+
+    fn item_url(&self, id: u64) -> String {
+        format!(
+            "{}/_apis/wit/workitems/{id}?$expand=relations&api-version={}",
+            self.cfg.base_url, self.cfg.api_version
+        )
+    }
+
+    fn comments_url(&self, wi: &WorkItemRef) -> String {
+        format!(
+            "{}/_apis/wit/workItems/{}/comments?api-version={}-preview.3",
+            self.project_url(&wi.project),
+            wi.id,
+            self.cfg.api_version
+        )
+    }
+
+    async fn me(&self) -> Result<Me, ProviderError> {
+        if let Some(me) = state!(self).me.clone() {
+            return Ok(me);
+        }
+        let url = format!("{}/_apis/connectionData", self.cfg.base_url);
+        let data: ConnectionData = self.client.get_json(CachedRequest::new(url)).await?.value;
+        let user = data.authenticated_user;
+        let me = Me {
+            identity: Identity {
+                provider: self.cfg.id.clone(),
+                login: user.account().unwrap_or_else(|| user.id.clone()),
+                display_name: user.provider_display_name.clone(),
+            },
+            id: user.id,
+        };
+        state!(self).me = Some(me.clone());
+        Ok(me)
+    }
+
+    /// Ids matching a WIQL condition in the configured project, newest change first.
+    async fn wiql(&self, condition: &str, top: u32) -> Result<Vec<u64>, HttpError> {
+        let url = format!(
+            "{}/_apis/wit/wiql?$top={top}&api-version={}",
+            self.project_url(&self.cfg.project),
+            self.cfg.api_version
+        );
+        let query = format!(
+            "SELECT [System.Id] FROM WorkItems WHERE [System.TeamProject] = @project \
+             AND {condition} ORDER BY [System.ChangedDate] DESC"
+        );
+        let body = serde_json::json!({ "query": query });
+        let res: WiqlResult = self
+            .client
+            .send_json(Method::Post, &url, Some(&body))
+            .await?;
+        Ok(res.work_items.into_iter().map(|w| w.id).collect())
+    }
+
+    /// Fetches items with relations, in the order asked. Missing or hidden ids are skipped.
+    async fn fetch(&self, ids: &[u64]) -> Result<Vec<WorkItem>, ProviderError> {
+        let mut out = Vec::with_capacity(ids.len());
+        for chunk in ids.chunks(self.cfg.batch_size.clamp(1, MAX_BATCH)) {
+            let list = chunk
+                .iter()
+                .map(u64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            let url = format!(
+                "{}/_apis/wit/workitems?ids={list}&$expand=relations&errorPolicy=omit&api-version={}",
+                self.cfg.base_url, self.cfg.api_version
+            );
+            let got: ItemList = self.client.get_json(CachedRequest::new(url)).await?.value;
+            out.extend(got.value.into_iter().flatten());
+        }
+        Ok(out)
+    }
+
+    fn work_ref(&self, item: &WorkItem) -> WorkItemRef {
+        WorkItemRef {
+            provider: self.cfg.id.clone(),
+            project: item
+                .str("System.TeamProject")
+                .unwrap_or(&self.cfg.project)
+                .to_owned(),
+            id: item.id,
+        }
+    }
+
+    fn snapshot(&self, wi: WorkItemRef, item: &WorkItem) -> WorkItemSnapshot {
+        let text = |f: &str| item.str(f).map(str::to_owned);
+        WorkItemSnapshot {
+            url: self.web_url(&wi),
+            wi,
+            rev: item.rev,
+            title: text("System.Title").unwrap_or_default(),
+            kind: text("System.WorkItemType").unwrap_or_default(),
+            state: text("System.State").unwrap_or_default(),
+            assigned_to: item
+                .fields
+                .get("System.AssignedTo")
+                .and_then(wire::person)
+                .map(|p| p.display),
+            iteration: text("System.IterationPath"),
+            updated_at: item.changed_at().unwrap_or_else(Utc::now),
+        }
+    }
+
+    /// Discussion comments, oldest first. A server without the comments API gives none.
+    async fn comments(&self, wi: &WorkItemRef) -> Result<Vec<AdoComment>, ProviderError> {
+        let req = CachedRequest::new(self.comments_url(wi));
+        match self.client.get_json::<CommentList>(req).await {
+            Ok(c) => {
+                let mut list: Vec<AdoComment> = c
+                    .value
+                    .comments
+                    .into_iter()
+                    .filter(|c| !c.is_deleted)
+                    .collect();
+                list.sort_by_key(|c| c.created_date);
+                Ok(list)
+            }
+            Err(e @ (HttpError::Auth | HttpError::RateLimited { .. })) => Err(e.into()),
+            Err(e) => {
+                tracing::debug!(%wi, error = %e, "work item comments unavailable");
+                Ok(Vec::new())
+            }
+        }
+    }
+
+    async fn mentions(
+        &self,
+        wi: &WorkItemRef,
+        me: &Me,
+    ) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let display = me.identity.display_name.as_deref().unwrap_or_default();
+        let names = [display, me.identity.login.as_str()];
+        let web = self.web_url(wi);
+        Ok(self
+            .comments(wi)
+            .await?
+            .into_iter()
+            .filter_map(|c| {
+                let html = c.text.as_deref()?;
+                let author = wire::person(&c.created_by).unwrap_or_default();
+                if me.is(&author) || !wire::mentions(html, Some(&me.id), &names) {
+                    return None;
+                }
+                let kind = EventKind::Mention {
+                    author: author.display,
+                    excerpt: excerpt(&html_to_markdown(html)),
+                    url: format!("{web}#comment-{}", c.id),
+                };
+                Some(IntegrationEvent::new(
+                    EntityRef::WorkItem(wi.clone()),
+                    kind,
+                    c.created_date,
+                ))
+            })
+            .collect())
+    }
+
+    /// Refreshes the assigned / followed and recently-mentioned id lists.
+    async fn discover(&self) -> Result<(), ProviderError> {
+        let assigned = format!("[System.AssignedTo] = @Me AND {OPEN}");
+        let with_macros = async {
+            if state!(self).no_macros {
+                return Ok(None);
+            }
+            let watch = format!("([System.AssignedTo] = @Me OR [System.Id] IN (@Follows)) AND {OPEN}");
+            let found = async {
+                let watch = self.wiql(&watch, MAX_BATCH as u32).await?;
+                let mentioned = self.wiql("[System.Id] IN (@RecentMentions)", 50).await?;
+                Ok::<_, HttpError>((watch, mentioned))
+            }
+            .await;
+            match found {
+                Ok(lists) => Ok(Some(lists)),
+                Err(HttpError::Status { status: 400, body }) => {
+                    tracing::info!(%body, "server lacks @Follows/@RecentMentions; using assigned only");
+                    state!(self).no_macros = true;
+                    Ok(None)
+                }
+                Err(e) => Err(ProviderError::from(e)),
+            }
+        }
+        .await?;
+        let (watch, mentioned) = match with_macros {
+            Some(lists) => lists,
+            None => (self.wiql(&assigned, MAX_BATCH as u32).await?, Vec::new()),
+        };
+        let mut st = state!(self);
+        st.watch = watch;
+        st.mentioned = mentioned;
+        Ok(())
+    }
+
+    async fn round(&self, tracked: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let me = self.me().await?;
+        let now = Instant::now();
+        let due = state!(self)
+            .last_discovery
+            .is_none_or(|t| now >= t + self.cfg.discovery_interval);
+        if due {
+            self.discover().await?;
+            state!(self).last_discovery = Some(now);
+        }
+        let (watch, mentioned) = {
+            let st = state!(self);
+            (st.watch.clone(), st.mentioned.clone())
+        };
+        let mine: HashMap<u64, &WorkItemRef> = tracked
+            .work_items
+            .iter()
+            .filter(|w| w.provider == self.cfg.id)
+            .map(|w| (w.id, w))
+            .collect();
+        let mut once = HashSet::new();
+        let ids: Vec<u64> = tracked
+            .work_items
+            .iter()
+            .filter(|w| w.provider == self.cfg.id)
+            .map(|w| w.id)
+            .chain(watch.iter().copied())
+            .chain(mentioned.iter().copied())
+            .filter(|id| once.insert(*id))
+            .collect();
+
+        let mut evs = Vec::new();
+        let result = async {
+            for item in self.fetch(&ids).await? {
+                let wi = mine
+                    .get(&item.id)
+                    .map(|w| (*w).clone())
+                    .unwrap_or_else(|| self.work_ref(&item));
+                let fields = item.watched_fields();
+                let snapshot = self.snapshot(wi.clone(), &item);
+                let wants_changes = mine.contains_key(&item.id) || watch.contains(&item.id);
+                let check_comments = match self.store.get(&wi) {
+                    Some(prev) if item.rev > prev.snapshot.rev => {
+                        let changed = wire::changed_fields(&prev.fields, &fields);
+                        let comments_moved = item.comment_count().is_none()
+                            || changed.iter().any(|f| f == "System.CommentCount");
+                        if wants_changes {
+                            let kind = EventKind::WorkItemChanged {
+                                rev: item.rev,
+                                fields: changed,
+                            };
+                            let at = snapshot.updated_at;
+                            evs.extend(self.fresh(vec![IntegrationEvent::new(
+                                EntityRef::WorkItem(wi.clone()),
+                                kind,
+                                at,
+                            )])?);
+                        }
+                        comments_moved
+                    }
+                    Some(_) => false,
+                    None => mentioned.contains(&item.id),
+                };
+                if check_comments {
+                    let found = self.mentions(&wi, &me).await?;
+                    evs.extend(self.fresh(found)?);
+                }
+                // Stored last, so a failed comment read is retried next round.
+                self.store.put(&SeenItem { snapshot, fields });
+            }
+            Ok::<(), ProviderError>(())
+        }
+        .await;
+        if let Err(e) = result {
+            state!(self).pending.append(&mut evs);
+            return Err(e);
+        }
+        Ok(evs)
+    }
+
+    /// Returns events not yet sent by this process, and marks them sent.
+    fn fresh(&self, evs: Vec<IntegrationEvent>) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut st = state!(self);
+        Ok(evs
+            .into_iter()
+            .filter(|e| st.seen.insert(e.key.clone()))
+            .collect())
+    }
+
+    /// The last snapshot the poller saw, for the board chip.
+    pub fn last_snapshot(&self, wi: &WorkItemRef) -> Option<WorkItemSnapshot> {
+        self.store.get(wi).map(|s| s.snapshot)
+    }
+
+    /// Open work items assigned to me, newest change first, for the New row import list.
+    pub async fn assigned_to_me(&self) -> Result<Vec<WorkItemSnapshot>, ProviderError> {
+        let ids = self
+            .wiql(
+                &format!("[System.AssignedTo] = @Me AND {OPEN}"),
+                MAX_BATCH as u32,
+            )
+            .await?;
+        Ok(self
+            .fetch(&ids)
+            .await?
+            .iter()
+            .map(|i| self.snapshot(self.work_ref(i), i))
+            .collect())
+    }
+
+    /// Everything the detail pane shows. Without `fresh`, a cached copy is served first.
+    pub async fn work_item(
+        &self,
+        wi: &WorkItemRef,
+        fresh: bool,
+    ) -> Result<AdoWorkItem, ProviderError> {
+        let key = format!("detail {wi}");
+        if !fresh && let Some(c) = self.client.cached_json::<AdoWorkItem>(&key) {
+            let mut v = c.value;
+            v.detail.from_cache = true;
+            return Ok(v);
+        }
+        let item: WorkItem = self
+            .client
+            .get_json(CachedRequest::new(self.item_url(wi.id)))
+            .await?
+            .value;
+        let comments = self.comments(wi).await?;
+        let web = self.web_url(wi);
+        let md = |f: &str| item.str(f).map(html_to_markdown).unwrap_or_default();
+        let mut description_md = md("System.Description");
+        if description_md.is_empty() {
+            description_md = md("Microsoft.VSTS.TCM.ReproSteps");
+        }
+        let links: Vec<WorkItemLink> = item
+            .relations
+            .iter()
+            .map(|r| wire::link(r, &wi.project, &self.cfg.id))
+            .collect();
+        let related = |rel: &str| -> Vec<WorkItemRef> {
+            item.relations
+                .iter()
+                .filter(|r| r.rel == rel)
+                .filter_map(|r| wire::related_id(&r.url))
+                .map(|id| WorkItemRef {
+                    provider: self.cfg.id.clone(),
+                    project: wi.project.clone(),
+                    id,
+                })
+                .collect()
+        };
+        let detail = WorkItemDetail {
+            snapshot: self.snapshot(wi.clone(), &item),
+            description_md,
+            acceptance_md: md("Microsoft.VSTS.Common.AcceptanceCriteria"),
+            comments: comments
+                .into_iter()
+                .map(|c| Comment {
+                    id: c.id.to_string(),
+                    author: wire::person(&c.created_by)
+                        .map(|p| p.display)
+                        .unwrap_or_default(),
+                    is_bot: false,
+                    body_md: c.text.as_deref().map(html_to_markdown).unwrap_or_default(),
+                    created_at: c.created_date,
+                    url: Some(format!("{web}#comment-{}", c.id)),
+                })
+                .collect(),
+            parent: related("System.LinkTypes.Hierarchy-Reverse")
+                .into_iter()
+                .next(),
+            children: related("System.LinkTypes.Hierarchy-Forward"),
+            from_cache: false,
+        };
+        let out = AdoWorkItem {
+            detail,
+            area: item.str("System.AreaPath").map(str::to_owned),
+            links,
+        };
+        self.client.remember(&key, &out);
+        Ok(out)
+    }
+}
+
+#[async_trait]
+impl Provider for AdoProvider {
+    fn id(&self) -> ProviderId {
+        self.cfg.id.clone()
+    }
+
+    async fn identity(&self) -> Result<Identity, ProviderError> {
+        Ok(self.me().await?.identity)
+    }
+
+    async fn poll(&self, tracked: &Tracked) -> Result<Vec<IntegrationEvent>, ProviderError> {
+        let mut evs = std::mem::take(&mut state!(self).pending);
+        match self.round(tracked).await {
+            Ok(more) => {
+                evs.extend(more);
+                Ok(evs)
+            }
+            Err(e) => {
+                let mut st = state!(self);
+                evs.append(&mut st.pending);
+                st.pending = evs;
+                Err(e)
+            }
+        }
+    }
+
+    /// ADO pull requests are out of scope in v1 (D21).
+    async fn pr_detail(&self, _pr: &PrRef, _fresh: bool) -> Result<PrDetail, ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    async fn work_item_detail(
+        &self,
+        wi: &WorkItemRef,
+        fresh: bool,
+    ) -> Result<WorkItemDetail, ProviderError> {
+        Ok(self.work_item(wi, fresh).await?.detail)
+    }
+
+    /// An id, `AB#id` or work item URL finds that item; other text matches titles.
+    async fn search(&self, query: &str) -> Result<Vec<RemoteHit>, ProviderError> {
+        let q = query.trim();
+        if q.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some((at, hits)) = state!(self).search.get(q)
+            && at.elapsed() < SEARCH_TTL
+        {
+            return Ok(hits.clone());
+        }
+        let ids = match parse_work_item_id(q) {
+            Some(id) => vec![id],
+            None => {
+                let cond = format!("[System.Title] CONTAINS '{}'", wire::wiql_str(q));
+                self.wiql(&cond, 20).await?
+            }
+        };
+        let hits: Vec<RemoteHit> = self
+            .fetch(&ids)
+            .await?
+            .iter()
+            .map(|item| {
+                let s = self.snapshot(self.work_ref(item), item);
+                let state = if wire::is_closed_state(&s.state) {
+                    RemoteState::Closed
+                } else {
+                    RemoteState::Open
+                };
+                RemoteHit {
+                    provider: self.cfg.id.clone(),
+                    title: format!("{} {}", s.wi.id, s.title),
+                    subtitle: Some(format!("{} · {}", s.kind, s.state)),
+                    state: Some(state),
+                    url: s.url,
+                    target: EntityRef::WorkItem(s.wi),
+                }
+            })
+            .collect();
+        state!(self)
+            .search
+            .insert(q.to_owned(), (Instant::now(), hits.clone()));
+        Ok(hits)
+    }
+
+    /// Read-only in v1: nothing is written to ADO.
+    async fn act(&self, _action: ProviderAction) -> Result<(), ProviderError> {
+        Err(ProviderError::Unsupported)
+    }
+
+    fn rate(&self) -> RateState {
+        self.client.rate()
+    }
+}
+
+/// Percent-encodes one URL path segment (project names may hold spaces).
+fn path_segment(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+/// The first 200 characters of a comment, on one line.
+fn excerpt(body: &str) -> String {
+    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(200) {
+        Some((i, _)) => format!("{}...", &flat[..i]),
+        None => flat,
+    }
+}

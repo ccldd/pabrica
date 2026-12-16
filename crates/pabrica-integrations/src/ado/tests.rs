@@ -1,0 +1,443 @@
+//! ADO provider tests against recorded fixtures and a fake transport. No network.
+
+use std::sync::Arc;
+
+use serde_json::{Value, json};
+
+use super::*;
+use crate::http::testing::{FakeTransport, json};
+use crate::http::{HttpResponse, MemoryCache, Method};
+
+const BASE: &str = "https://tfs.example.com/tfs/DefaultCollection";
+const PROJ: &str = "https://tfs.example.com/tfs/DefaultCollection/Door%20Works";
+const CONN: &str = "https://tfs.example.com/tfs/DefaultCollection/_apis/connectionData";
+const WIQL: &str = "https://tfs.example.com/tfs/DefaultCollection/Door%20Works/_apis/wit/wiql?$top=200&api-version=7.0";
+const WIQL_MENTIONS: &str = "https://tfs.example.com/tfs/DefaultCollection/Door%20Works/_apis/wit/wiql?$top=50&api-version=7.0";
+const WIQL_SEARCH: &str = "https://tfs.example.com/tfs/DefaultCollection/Door%20Works/_apis/wit/wiql?$top=20&api-version=7.0";
+
+fn fixture(name: &str) -> &'static str {
+    match name {
+        "connection_data" => include_str!("fixtures/connection_data.json"),
+        "wiql_watch" => include_str!("fixtures/wiql_watch.json"),
+        "wiql_mentions" => include_str!("fixtures/wiql_mentions.json"),
+        "item_100" => include_str!("fixtures/item_100.json"),
+        "items_others" => include_str!("fixtures/items_others.json"),
+        "comments_100" => include_str!("fixtures/comments_100.json"),
+        "comments_103" => include_str!("fixtures/comments_103.json"),
+        other => panic!("no fixture {other}"),
+    }
+}
+
+fn ok(name: &str) -> HttpResponse {
+    json(200, fixture(name))
+}
+
+fn batch_url(ids: &str, version: &str) -> String {
+    format!(
+        "{BASE}/_apis/wit/workitems?ids={ids}&$expand=relations&errorPolicy=omit&api-version={version}"
+    )
+}
+
+fn comments_url(id: u64) -> String {
+    format!("{PROJ}/_apis/wit/workItems/{id}/comments?api-version=7.0-preview.3")
+}
+
+/// Items 100 to 103 as one batch response, each edited by `edit`.
+fn batch(edit: impl Fn(&mut Value)) -> HttpResponse {
+    let mut items = vec![serde_json::from_str::<Value>(fixture("item_100")).unwrap()];
+    items.extend(serde_json::from_str::<Vec<Value>>(fixture("items_others")).unwrap());
+    for item in &mut items {
+        edit(item);
+    }
+    json(
+        200,
+        &json!({ "count": items.len(), "value": items }).to_string(),
+    )
+}
+
+fn set(item: &mut Value, id: u64, rev: u32, field: &str, value: Value) {
+    if item["id"] == id {
+        item["rev"] = json!(rev);
+        item["fields"][field] = value;
+    }
+}
+
+fn wi(id: u64) -> WorkItemRef {
+    WorkItemRef {
+        provider: "ado:work".into(),
+        project: "Door Works".into(),
+        id,
+    }
+}
+
+fn tracked() -> Tracked {
+    Tracked {
+        work_items: vec![wi(100)],
+        ..Tracked::default()
+    }
+}
+
+fn provider_with(fake: &Arc<FakeTransport>, cfg: AdoConfig) -> AdoProvider {
+    let client = AdoProvider::client(&cfg, fake.clone(), "pat", Arc::new(MemoryCache::new()));
+    AdoProvider::new(cfg, client, Arc::new(MemoryWorkItems::default()))
+}
+
+fn provider(fake: &Arc<FakeTransport>) -> AdoProvider {
+    provider_with(fake, AdoConfig::new("ado:work", BASE, "Door Works"))
+}
+
+/// Identity and discovery: 101 and 102 assigned or followed, 103 mentioned me recently.
+fn discovery(fake: &FakeTransport) {
+    fake.on(Method::Get, CONN, ok("connection_data"))
+        .on(Method::Post, WIQL, ok("wiql_watch"))
+        .on(Method::Post, WIQL_MENTIONS, ok("wiql_mentions"))
+        .on(Method::Get, &comments_url(100), ok("comments_100"))
+        .on(Method::Get, &comments_url(103), ok("comments_103"));
+}
+
+fn kinds(evs: &[IntegrationEvent]) -> Vec<(u64, EventKind)> {
+    evs.iter()
+        .map(|e| match &e.target {
+            EntityRef::WorkItem(w) => (w.id, e.kind.clone()),
+            other => panic!("unexpected target {other:?}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn identity_comes_from_connection_data_with_pat_basic_auth() {
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, CONN, ok("connection_data"));
+    let p = provider(&fake);
+    let me = p.identity().await.unwrap();
+    assert_eq!(me.login, "EXAMPLE\\sam");
+    assert_eq!(me.display_name.as_deref(), Some("Sam Example"));
+    let req = &fake.requests()[0];
+    assert_eq!(req.header("authorization"), Some("Basic OnBhdA=="));
+    assert_eq!(req.header("x-tfs-fedauthredirect"), Some("Suppress"));
+    p.identity().await.unwrap();
+    assert_eq!(fake.count(Method::Get, CONN), 1, "identity is cached");
+}
+
+#[tokio::test]
+async fn wrong_pat_is_a_sign_in_failure() {
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, CONN, json(401, ""));
+    let err = provider(&fake).poll(&tracked()).await.unwrap_err();
+    assert!(matches!(err, ProviderError::Auth), "{err:?}");
+}
+
+#[tokio::test]
+async fn first_poll_is_a_baseline_plus_recent_mentions() {
+    let fake = FakeTransport::new();
+    discovery(&fake);
+    fake.on(
+        Method::Get,
+        &batch_url("100,101,102,103", "7.0"),
+        batch(|_| {}),
+    );
+    let p = provider(&fake);
+
+    let evs = p.poll(&tracked()).await.unwrap();
+    let EventKind::Mention {
+        author,
+        excerpt,
+        url,
+    } = &evs[0].kind
+    else {
+        panic!("{evs:?}");
+    };
+    assert_eq!(evs.len(), 1, "{evs:?}");
+    assert_eq!(author, "Robin Planner");
+    assert!(excerpt.contains("night mode"), "{excerpt}");
+    assert_eq!(url, &format!("{PROJ}/_workitems/edit/103#comment-9100"));
+    assert_eq!(fake.count(Method::Get, &comments_url(100)), 0);
+
+    let body: Value = serde_json::from_slice(fake.requests()[1].body.as_ref().unwrap()).unwrap();
+    let q = body["query"].as_str().unwrap();
+    assert!(
+        q.contains("[System.AssignedTo] = @Me") && q.contains("@Follows"),
+        "{q}"
+    );
+
+    let snap = p.last_snapshot(&wi(100)).unwrap();
+    assert_eq!(snap.rev, 5);
+    assert_eq!(snap.kind, "Bug");
+    assert_eq!(snap.assigned_to.as_deref(), Some("Sam Example"));
+    assert_eq!(snap.iteration.as_deref(), Some("Door Works\\Sprint 12"));
+    assert_eq!(snap.url, format!("{PROJ}/_workitems/edit/100"));
+}
+
+#[tokio::test]
+async fn raised_rev_emits_one_change_naming_fields_and_finds_mentions() {
+    let fake = FakeTransport::new();
+    discovery(&fake);
+    let url = batch_url("100,101,102,103", "7.0");
+    fake.on(Method::Get, &url, batch(|_| {}));
+    fake.on(
+        Method::Get,
+        &url,
+        batch(|i| {
+            set(i, 100, 6, "System.State", json!("Resolved"));
+            set(i, 100, 6, "System.CommentCount", json!(3));
+            set(
+                i,
+                102,
+                8,
+                "System.AssignedTo",
+                json!({"displayName": "Alex Tester", "uniqueName": "EXAMPLE\\alex"}),
+            );
+            set(i, 103, 3, "System.Title", json!("Keypad spec review (v2)"));
+        }),
+    );
+    let p = provider(&fake);
+    p.poll(&tracked()).await.unwrap();
+
+    let evs = p.poll(&tracked()).await.unwrap();
+    let got = kinds(&evs);
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert_eq!(
+        got[0],
+        (
+            100,
+            EventKind::WorkItemChanged {
+                rev: 6,
+                fields: vec!["System.CommentCount".into(), "System.State".into()],
+            }
+        )
+    );
+    assert_eq!(evs[0].key, "ado:work/Door Works/100:rev:6");
+    let (id, EventKind::Mention { author, url, .. }) = &got[1] else {
+        panic!("{got:?}");
+    };
+    assert_eq!((*id, author.as_str()), (100, "Alex Tester"));
+    assert!(
+        url.ends_with("#comment-9002"),
+        "my own comment 9003 is not a mention: {url}"
+    );
+    assert_eq!(
+        got[2],
+        (
+            102,
+            EventKind::WorkItemChanged {
+                rev: 8,
+                fields: vec!["System.AssignedTo".into()],
+            }
+        )
+    );
+    assert_eq!(fake.count(Method::Get, &comments_url(100)), 1);
+    assert_eq!(
+        fake.count(Method::Get, &comments_url(103)),
+        1,
+        "only on first sight"
+    );
+
+    assert!(
+        p.poll(&tracked()).await.unwrap().is_empty(),
+        "unchanged rev: no events"
+    );
+}
+
+#[tokio::test]
+async fn older_server_without_macros_falls_back_to_assigned() {
+    let fake = FakeTransport::new();
+    fake.on(Method::Get, CONN, ok("connection_data"))
+        .on(
+            Method::Post,
+            WIQL,
+            json(400, r#"{"message":"TF51005: @Follows"}"#),
+        )
+        .on(Method::Post, WIQL, ok("wiql_watch"))
+        .on(Method::Get, &batch_url("100,101,102", "7.0"), batch(|_| {}));
+    let mut cfg = AdoConfig::new("ado:work", BASE, "Door Works");
+    cfg.discovery_interval = Duration::ZERO;
+    let p = provider_with(&fake, cfg);
+
+    assert!(p.poll(&tracked()).await.unwrap().is_empty());
+    p.poll(&tracked()).await.unwrap();
+    assert_eq!(fake.count(Method::Post, WIQL_MENTIONS), 0);
+    let queries: Vec<String> = fake
+        .requests()
+        .iter()
+        .filter(|r| r.url == WIQL)
+        .map(|r| String::from_utf8(r.body.clone().unwrap()).unwrap())
+        .collect();
+    assert_eq!(queries.len(), 3, "macros tried once, then assigned only");
+    assert!(!queries[1].contains("@Follows") && !queries[2].contains("@Follows"));
+}
+
+#[tokio::test]
+async fn detail_converts_html_and_reads_links() {
+    let fake = FakeTransport::new();
+    let item = format!("{BASE}/_apis/wit/workitems/100?$expand=relations&api-version=7.0");
+    fake.on(Method::Get, &item, ok("item_100")).on(
+        Method::Get,
+        &comments_url(100),
+        ok("comments_100"),
+    );
+    let p = provider(&fake);
+
+    let full = p.work_item(&wi(100), false).await.unwrap();
+    let d = &full.detail;
+    assert!(!d.from_cache);
+    assert_eq!(
+        d.snapshot.title,
+        "Front door lock sticks after firmware update"
+    );
+    assert_eq!(d.snapshot.state, "Active");
+    assert_eq!(full.area.as_deref(), Some("Door Works\\Locks"));
+    let md = &d.description_md;
+    assert!(md.contains("1.  Update the lock firmware"), "{md}");
+    assert!(md.contains("| Front | Sticks |"), "{md}");
+    assert!(md.contains("![lock]("), "{md}");
+    assert!(
+        d.acceptance_md.contains("*1 second*"),
+        "{}",
+        d.acceptance_md
+    );
+    let ids: Vec<&str> = d.comments.iter().map(|c| c.id.as_str()).collect();
+    assert_eq!(ids, ["9001", "9002", "9003"], "oldest first");
+    assert_eq!(
+        d.comments[0].body_md,
+        "Reproduced on the **front** door only."
+    );
+    assert!(d.comments[1].body_md.starts_with("@Sam Example can you"));
+    assert_eq!(d.parent.as_ref().map(|w| w.id), Some(90));
+    assert_eq!(d.children.iter().map(|w| w.id).collect::<Vec<_>>(), [110]);
+
+    let pr = full
+        .links
+        .iter()
+        .find_map(|l| match &l.target {
+            Some(EntityRef::Pr(pr)) => Some(pr.clone()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!((pr.repo.as_str(), pr.number), ("acme/door-firmware", 42));
+    let names: Vec<&str> = full.links.iter().map(|l| l.name.as_str()).collect();
+    assert_eq!(
+        names,
+        [
+            "Parent",
+            "Child",
+            "Related",
+            "Hyperlink",
+            "GitHub Pull Request"
+        ]
+    );
+
+    let again = p.work_item_detail(&wi(100), false).await.unwrap();
+    assert!(again.from_cache);
+    assert_eq!(fake.count(Method::Get, &item), 1, "served from cache");
+    p.work_item_detail(&wi(100), true).await.unwrap();
+    assert_eq!(fake.count(Method::Get, &item), 2);
+}
+
+#[tokio::test]
+async fn missing_comments_api_does_not_break_detail() {
+    let fake = FakeTransport::new();
+    let item = format!("{BASE}/_apis/wit/workitems/100?$expand=relations&api-version=7.0");
+    fake.on(Method::Get, &item, ok("item_100")).on(
+        Method::Get,
+        &comments_url(100),
+        json(404, "{}"),
+    );
+    let d = provider(&fake)
+        .work_item_detail(&wi(100), true)
+        .await
+        .unwrap();
+    assert!(d.comments.is_empty());
+}
+
+#[tokio::test]
+async fn search_by_text_id_or_url() {
+    let fake = FakeTransport::new();
+    let one = |id: u64| {
+        let all: Vec<Value> = serde_json::from_str(fixture("items_others")).unwrap();
+        let item = all.into_iter().find(|i| i["id"] == id).unwrap();
+        json(200, &json!({ "count": 1, "value": [item] }).to_string())
+    };
+    fake.on(
+        Method::Post,
+        WIQL_SEARCH,
+        json(200, r#"{"workItems":[{"id":102}]}"#),
+    )
+    .on(Method::Get, &batch_url("102", "7.0"), one(102))
+    .on(Method::Get, &batch_url("103", "7.0"), one(103));
+    let p = provider(&fake);
+
+    let hits = p.search("keypad's night").await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].title, "102 Keypad night mode");
+    assert_eq!(
+        hits[0].subtitle.as_deref(),
+        Some("Feature Backlog · Active")
+    );
+    assert_eq!(hits[0].state, Some(RemoteState::Open));
+    assert_eq!(hits[0].target, EntityRef::WorkItem(wi(102)));
+    let body = String::from_utf8(fake.requests()[0].body.clone().unwrap()).unwrap();
+    assert!(body.contains("CONTAINS 'keypad''s night'"), "{body}");
+
+    p.search("keypad's night").await.unwrap();
+    assert_eq!(
+        fake.count(Method::Post, WIQL_SEARCH),
+        1,
+        "cached for 5 minutes"
+    );
+
+    let by_url = p
+        .search(&format!("{PROJ}/_workitems/edit/103"))
+        .await
+        .unwrap();
+    assert_eq!(by_url[0].target, EntityRef::WorkItem(wi(103)));
+    assert_eq!(p.search("AB#103").await.unwrap(), by_url);
+}
+
+#[tokio::test]
+async fn api_version_and_project_come_from_config() {
+    let fake = FakeTransport::new();
+    let item = format!("{BASE}/_apis/wit/workitems/100?$expand=relations&api-version=6.0");
+    fake.on(Method::Get, &item, ok("item_100")).on(
+        Method::Get,
+        &format!("{PROJ}/_apis/wit/workItems/100/comments?api-version=6.0-preview.3"),
+        ok("comments_100"),
+    );
+    let mut cfg = AdoConfig::new("ado:work", &format!("{BASE}/"), "Door Works");
+    cfg.api_version = "6.0".into();
+    let d = provider_with(&fake, cfg)
+        .work_item_detail(&wi(100), true)
+        .await
+        .unwrap();
+    assert_eq!(d.comments.len(), 3);
+}
+
+#[test]
+fn config_from_account_keeps_version_and_ca() {
+    let a = pabrica_config::AdoAccount {
+        id: "ado:work".into(),
+        base_url: "https://tfs.example.com/tfs/DefaultCollection/".into(),
+        project: "Door Works".into(),
+        api_version: "5.1".into(),
+        tls_ca_file: Some("C:/certs/example-ca.pem".into()),
+    };
+    let c = AdoConfig::from_account(&a);
+    assert_eq!(c.base_url, BASE);
+    assert_eq!(c.api_version, "5.1");
+    assert_eq!(c.tls_ca_file, a.tls_ca_file);
+}
+
+#[tokio::test]
+async fn pull_requests_and_writes_are_unsupported() {
+    let p = provider(&FakeTransport::new());
+    let pr = PrRef {
+        provider: "ado:work".into(),
+        repo: "doors".into(),
+        number: 1,
+    };
+    assert!(matches!(
+        p.pr_detail(&pr, false).await,
+        Err(ProviderError::Unsupported)
+    ));
+    let act = p.act(ProviderAction::MarkReady(pr)).await;
+    assert!(matches!(act, Err(ProviderError::Unsupported)));
+}

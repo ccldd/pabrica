@@ -1,0 +1,16 @@
+{
+  "totalCount": 1,
+  "count": 1,
+  "comments": [
+    {
+      "workItemId": 103,
+      "id": 9100,
+      "version": 1,
+      "text": "<p>@Sam Example does the keypad spec cover night mode?</p>",
+      "createdBy": { "displayName": "Robin Planner", "uniqueName": "EXAMPLE\\robin", "id": "6f1d2c3b-0000-4000-8000-000000000003" },
+      "createdDate": "2026-12-14T08:00:00.000Z",
+      "modifiedDate": "2026-12-14T08:00:00.000Z",
+      "url": "https://tfs.example.com/tfs/DefaultCollection/a1b2c3d4-0000-4000-8000-000000000000/_apis/wit/workItems/103/comments/9100"
+    }
+  ]
+}

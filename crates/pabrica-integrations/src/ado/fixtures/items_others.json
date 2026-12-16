@@ -1,0 +1,52 @@
+[
+  {
+    "id": 101,
+    "rev": 3,
+    "fields": {
+      "System.Id": 101,
+      "System.AreaPath": "Door Works",
+      "System.TeamProject": "Door Works",
+      "System.IterationPath": "Door Works\\Sprint 12",
+      "System.WorkItemType": "Task",
+      "System.State": "To Do",
+      "System.AssignedTo": { "displayName": "Sam Example", "uniqueName": "EXAMPLE\\sam", "id": "6f1d2c3b-0000-4000-8000-000000000001" },
+      "System.ChangedDate": "2026-12-14T12:00:00.000Z",
+      "System.CommentCount": 0,
+      "System.Title": "Write the hinge torque test"
+    },
+    "url": "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/workItems/101"
+  },
+  {
+    "id": 102,
+    "rev": 7,
+    "fields": {
+      "System.Id": 102,
+      "System.AreaPath": "Door Works",
+      "System.TeamProject": "Door Works",
+      "System.IterationPath": "Door Works\\Sprint 12",
+      "System.WorkItemType": "Feature Backlog",
+      "System.State": "Active",
+      "System.AssignedTo": { "displayName": "Robin Planner", "uniqueName": "EXAMPLE\\robin", "id": "6f1d2c3b-0000-4000-8000-000000000003" },
+      "System.ChangedDate": "2026-12-13T12:00:00.000Z",
+      "System.CommentCount": 4,
+      "System.Title": "Keypad night mode"
+    },
+    "url": "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/workItems/102"
+  },
+  {
+    "id": 103,
+    "rev": 2,
+    "fields": {
+      "System.Id": 103,
+      "System.AreaPath": "Door Works",
+      "System.TeamProject": "Door Works",
+      "System.IterationPath": "Door Works\\Sprint 13",
+      "System.WorkItemType": "Feature Backlog",
+      "System.State": "New",
+      "System.ChangedDate": "2026-12-14T08:00:00.000Z",
+      "System.CommentCount": 1,
+      "System.Title": "Keypad spec review"
+    },
+    "url": "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/workItems/103"
+  }
+]

@@ -1,0 +1,22 @@
+{
+  "authenticatedUser": {
+    "id": "6f1d2c3b-0000-4000-8000-000000000001",
+    "descriptor": "System.Security.Principal.WindowsIdentity;S-1-5-21-0-0-0-1001",
+    "subjectDescriptor": "win.Uy0xLTUtMjEtMC0wLTAtMTAwMQ",
+    "providerDisplayName": "Sam Example",
+    "isActive": true,
+    "properties": {
+      "Account": { "$type": "System.String", "$value": "EXAMPLE\\sam" }
+    },
+    "resourceVersion": 2,
+    "metaTypeId": 0
+  },
+  "authorizedUser": {
+    "id": "6f1d2c3b-0000-4000-8000-000000000001",
+    "providerDisplayName": "Sam Example"
+  },
+  "instanceId": "11111111-2222-4333-8444-555555555555",
+  "deploymentId": "11111111-2222-4333-8444-666666666666",
+  "deploymentType": "onPremises",
+  "locationServiceData": { "serviceOwner": "00025394-6065-48ca-87d9-7f5672854ef7" }
+}
