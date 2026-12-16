@@ -2175,3 +2175,74 @@ async fn merge_sends_the_approved_head_and_refuses_a_moved_one() {
         }
     );
 }
+
+#[tokio::test]
+async fn a_send_back_note_survives_a_restart() {
+    let store = Arc::new(MemoryStore::new());
+    let driver = LiveDriver::default();
+    let h = H::with(store.clone(), driver.clone(), config());
+    h.feature("again").await;
+    h.sessions(1).await;
+    h.finish(0).await;
+    h.sessions(2).await;
+    let research = driver.task_of(0);
+    h.call(Command::TaskReopen {
+        id: research.clone(),
+        note: Some("use the cache".into()),
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let h2 = H::with(store.clone(), driver.clone(), config());
+    // The plan never started, so research may go first; either way it gets my note.
+    h2.sessions(3).await;
+    if driver.task_of(2) != research {
+        h2.finish(2).await;
+    }
+    h2.until(|| async { (2..driver.count()).any(|n| driver.task_of(n) == research) })
+        .await;
+    let n = (2..driver.count())
+        .find(|&n| driver.task_of(n) == research)
+        .unwrap();
+    assert!(driver.spec(n).prompt.contains("use the cache"));
+}
+
+#[tokio::test]
+async fn a_permission_granted_after_a_restart_says_to_run_it_again() {
+    let store = Arc::new(MemoryStore::new());
+    let driver = LiveDriver::default();
+    let h = H::with(store.clone(), driver.clone(), config());
+    h.feature("p").await;
+    h.sessions(1).await;
+    driver.emit(
+        0,
+        AgentEvent::Started {
+            claude_session_id: "claude-p".into(),
+        },
+    );
+    let id = driver.task_of(0);
+    driver.emit(0, bash("r1", "npm install"));
+    h.status_is(&id, TaskStatus::Blocked).await;
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let h2 = H::with(store.clone(), driver.clone(), config());
+    let session = h2.task(&id).await.session.unwrap();
+    h2.call(Command::SessionPermission {
+        id: session,
+        request_id: "r1".into(),
+        allow: true,
+        note: None,
+    })
+    .await;
+    h2.sessions(2).await;
+    let prompt = driver.spec(1).prompt;
+    assert!(
+        prompt.contains("You may now run Bash: npm install"),
+        "{prompt}"
+    );
+    assert!(prompt.contains("run it again"));
+}

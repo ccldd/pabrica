@@ -682,7 +682,12 @@ async fn my_claude_mentions_on_issues_then_the_bot_reply_become_events() {
     ]});
     fake.on(Method::Get, ISSUES, json(200, &search.to_string()));
     let old = [
-        issue_comment(10, "octo-me", "@claude old question", "2026-12-16T08:00:00Z"),
+        issue_comment(
+            10,
+            "octo-me",
+            "@claude old question",
+            "2026-12-16T08:00:00Z",
+        ),
         issue_comment(11, "claude[bot]", "Old answer", "2026-12-16T08:01:00Z"),
     ];
     let mine = issue_comment(

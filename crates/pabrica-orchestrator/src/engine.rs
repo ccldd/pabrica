@@ -157,6 +157,8 @@ struct Core {
     /// Merges waiting for the human to confirm, with when each was asked.
     confirms: HashMap<String, (PrRef, MergeMethod, String, ReplyTx, Timestamp)>,
     last_orch: Option<OrchestratorState>,
+    /// `pending_prompt` as last saved, so a note to an agent survives a restart.
+    saved_prompts: HashMap<TaskId, String>,
     setup_lock: Arc<tokio::sync::Mutex<()>>,
     terminals: HashMap<TerminalId, Term>,
     next_terminal: u64,
@@ -204,6 +206,7 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
         tracked,
         confirms: HashMap::new(),
         last_orch: None,
+        saved_prompts: HashMap::new(),
         setup_lock: Arc::new(tokio::sync::Mutex::new(())),
         terminals: HashMap::new(),
         next_terminal: 0,
@@ -697,6 +700,11 @@ impl Core {
 
     async fn flush(&mut self) {
         self.flush_chats();
+        if self.state.pending_prompt != self.saved_prompts {
+            self.saved_prompts = self.state.pending_prompt.clone();
+            let v = serde_json::to_value(&self.saved_prompts).unwrap_or_default();
+            self.state.kv(crate::state::kv::PENDING_PROMPTS, v);
+        }
         let out = std::mem::take(&mut self.state.out);
         for e in out.effects {
             self.effect(e);

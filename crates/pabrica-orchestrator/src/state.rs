@@ -114,6 +114,7 @@ pub(crate) mod kv {
     pub const PINNED: &str = "history.pinned";
     pub const DND: &str = "notify.dnd_until";
     pub const FOREIGN_PRS: &str = "prs.foreign";
+    pub const PENDING_PROMPTS: &str = "tasks.pending_prompt";
 }
 
 impl State {
@@ -157,7 +158,11 @@ impl State {
             health: HashMap::new(),
             screen: None,
             live: HashSet::new(),
-            pending_prompt: HashMap::new(),
+            pending_prompt: loaded
+                .kv
+                .get(kv::PENDING_PROMPTS)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_default(),
             pending_permissions: HashMap::new(),
             pending_questions: HashMap::new(),
             retries: HashMap::new(),
@@ -1512,8 +1517,20 @@ impl State {
                 self.move_task(&t.id, TaskStatus::InProgress, TransitionCause::Resume, now)?;
             }
         } else if let Some(t) = task.filter(|t| t.status == TaskStatus::Blocked) {
-            let verdict = if allow { "granted" } else { "denied" };
-            let mut text = format!("Your permission request was {verdict}.");
+            // The old process is gone, so the tool never ran: say so, or the agent assumes it did.
+            let asked = match &t.block {
+                Some(BlockReason::PermissionRequest { tool, detail }) => {
+                    format!("{tool}: {detail}")
+                }
+                _ => "the tool you asked for".into(),
+            };
+            let mut text = if allow {
+                format!(
+                    "You may now run {asked}. It did not run before pabrica restarted, so run it again."
+                )
+            } else {
+                format!("Your request to run {asked} was denied.")
+            };
             if let Some(n) = note {
                 text.push_str(&format!(" Note: {n}"));
             }
