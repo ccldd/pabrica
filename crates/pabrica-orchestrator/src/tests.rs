@@ -2817,3 +2817,72 @@ async fn row_get_carries_each_task_status_change_and_who_made_it() {
     h.until(|| async { store.snapshot().task_status.len() >= 2 })
         .await;
 }
+
+#[tokio::test]
+async fn an_agent_session_may_only_touch_its_own_task_and_some_calls_are_window_only() {
+    let h = H::new();
+    h.feature("own").await;
+    h.sessions(1).await;
+    let own = h.driver.task_of(0);
+    let session = h.task(&own).await.session.unwrap();
+    let tasks = h.tasks().await;
+    let other = tasks
+        .iter()
+        .find(|t| t.id != own && t.kind == TaskKind::Plan)
+        .unwrap()
+        .id
+        .clone();
+    let human = tasks
+        .iter()
+        .find(|t| t.kind == TaskKind::HumanReview)
+        .unwrap()
+        .id
+        .clone();
+    let agent = h.engine.for_socket().as_session(Some(session));
+    let forbidden = |r: Result<Reply, EngineError>| {
+        assert_eq!(r.unwrap_err().code, ErrorCode::Forbidden);
+    };
+    forbidden(
+        agent
+            .call(Command::TaskComplete {
+                id: other.clone(),
+                summary: "not mine".into(),
+                artifacts: vec![],
+            })
+            .await,
+    );
+    forbidden(
+        agent
+            .call(Command::TaskSnooze {
+                id: human.clone(),
+                until: t0() + chrono::Duration::days(1000),
+            })
+            .await,
+    );
+    let socket = h.engine.for_socket();
+    forbidden(
+        socket
+            .call(Command::TaskReopen {
+                id: human,
+                note: None,
+            })
+            .await,
+    );
+    forbidden(
+        agent
+            .call(Command::ConfigPatch {
+                patch: serde_json::json!({}),
+            })
+            .await,
+    );
+    assert_eq!(h.task(&other).await.status, TaskStatus::Waiting);
+    agent
+        .call(Command::TaskComplete {
+            id: own.clone(),
+            summary: "mine".into(),
+            artifacts: vec![],
+        })
+        .await
+        .unwrap();
+    h.status_is(&own, TaskStatus::Closed).await;
+}

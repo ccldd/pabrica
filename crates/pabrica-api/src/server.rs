@@ -8,7 +8,7 @@ use interprocess::local_socket::{ListenerNonblockingMode, ListenerOptions};
 use pabrica_core::{Command, EngineHandle, Event, Topics};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
-use crate::{ApiClient, ApiError, Response, parse_request, socket::to_name};
+use crate::{ApiClient, ApiError, Response, parse_request, request_session, socket::to_name};
 
 /// The bound API socket. Only one per socket name: a second bind fails with `AlreadyRunning`.
 pub struct ApiServer {
@@ -104,7 +104,7 @@ async fn handle_conn(conn: Stream, engine: EngineHandle) {
                 stream_events(&mut lines, &mut out, rx).await;
                 return;
             }
-            Ok((id, cmd)) => match engine.call(cmd).await {
+            Ok((id, cmd)) => match engine.as_session(request_session(&line)).call(cmd).await {
                 Ok(reply) => Response::ok(id, reply.to_result_value()),
                 Err(e) => Response::from_engine(id, e),
             },

@@ -123,3 +123,4 @@ Left:
 - **AC5** needs S8 to call `focus_running_app(&socket)` before opening the GUI.
 - **AC7** on Windows is not tested automatically; it needs a second OS user.
 - Linux paths compile only under CI from this machine.
+- **Session-bound calls (2026-12-17, review 2 finding 2):** the CLI adds `"session"` from `PABRICA_SESSION_ID`; the server passes it on with `EngineHandle::as_session`. Test: `a_request_may_name_its_agent_session`.

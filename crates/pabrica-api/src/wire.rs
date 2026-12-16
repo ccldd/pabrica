@@ -70,6 +70,13 @@ pub enum ApiError {
 }
 
 /// Parses one request line. A bad line still yields a response, so the connection stays open.
+/// The `session` a request names: the agent session the CLI runs in (`PABRICA_SESSION_ID`).
+pub fn request_session(line: &str) -> Option<pabrica_core::SessionId> {
+    let v: serde_json::Value = serde_json::from_str(line).ok()?;
+    let s = v.get("session")?.as_str()?;
+    (!s.is_empty()).then(|| s.into())
+}
+
 pub fn parse_request(line: &str) -> Result<(u64, Command), Response> {
     let v: serde_json::Value = serde_json::from_str(line)
         .map_err(|e| Response::err(0, ErrorCode::InvalidParams, format!("Malformed JSON: {e}")))?;
@@ -90,6 +97,14 @@ pub fn parse_request(line: &str) -> Result<(u64, Command), Response> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_request_may_name_its_agent_session() {
+        let line = r#"{"id":1,"method":"version","session":"ses_1"}"#;
+        assert_eq!(request_session(line), Some("ses_1".into()));
+        assert_eq!(request_session(r#"{"id":1,"method":"version"}"#), None);
+        assert!(parse_request(line).is_ok());
+    }
 
     #[test]
     fn parses_and_rejects_with_typed_errors() {

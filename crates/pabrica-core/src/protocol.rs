@@ -1128,6 +1128,8 @@ pub enum Origin {
 pub struct Envelope {
     pub command: Command,
     pub origin: Origin,
+    /// The agent session the caller says it runs in; socket calls from it touch only its own task.
+    pub session: Option<SessionId>,
     pub reply: flume::Sender<Result<Reply, EngineError>>,
 }
 
@@ -1137,6 +1139,8 @@ pub struct EngineHandle {
     tx: flume::Sender<Envelope>,
     bus: EventBus,
     origin: Origin,
+    /// The agent session a socket client says it runs in (`PABRICA_SESSION_ID`).
+    session: Option<SessionId>,
 }
 
 /// The engine's end: requests to answer and the bus to publish on.
@@ -1155,6 +1159,7 @@ impl EngineHandle {
                 tx,
                 bus: bus.clone(),
                 origin: Origin::Ui,
+                session: None,
             },
             EngineInbox { requests: rx, bus },
         )
@@ -1167,6 +1172,7 @@ impl EngineHandle {
             .send_async(Envelope {
                 command,
                 origin: self.origin,
+                session: self.session.clone(),
                 reply,
             })
             .await
@@ -1181,6 +1187,7 @@ impl EngineHandle {
             .send(Envelope {
                 command,
                 origin: self.origin,
+                session: self.session.clone(),
                 reply,
             })
             .map_err(|_| stopped())?;
@@ -1196,6 +1203,14 @@ impl EngineHandle {
     pub fn for_socket(&self) -> EngineHandle {
         EngineHandle {
             origin: Origin::Socket,
+            ..self.clone()
+        }
+    }
+
+    /// The same handle, speaking for the agent session `session` (none for a plain client).
+    pub fn as_session(&self, session: Option<SessionId>) -> EngineHandle {
+        EngineHandle {
+            session,
             ..self.clone()
         }
     }

@@ -965,7 +965,9 @@ impl Core {
         let task = match command {
             Command::TaskClose { id, .. }
             | Command::TaskComplete { id, .. }
-            | Command::TaskUpdate { id, .. } => self.state.task(id).ok()?,
+            | Command::TaskUpdate { id, .. }
+            | Command::TaskReopen { id, .. }
+            | Command::TaskSnooze { id, .. } => self.state.task(id).ok()?,
             _ => return None,
         };
         matches!(task.kind, TaskKind::HumanReview | TaskKind::Merge).then(|| {
@@ -977,16 +979,39 @@ impl Core {
         })
     }
 
+    /// Why an agent session may not send `command`: a write about another task or row (review 2, finding 2).
+    fn foreign(&self, session: Option<&SessionId>, command: &Command) -> Option<String> {
+        let task = session
+            .and_then(|s| self.state.session(s))
+            .and_then(|s| s.task_id.as_ref())
+            .and_then(|t| self.state.task(t).ok())?;
+        let params = serde_json::to_value(command).ok()?.get("params").cloned();
+        let own = params.is_none_or(|p| crate::events::own_target(&p, task));
+        let method = command.method();
+        if method == "config.patch" || method.starts_with("terminal.") {
+            return Some(format!("{method} does not work from an agent session"));
+        }
+        (command.writes() && !own).then(|| {
+            format!(
+                "{} from an agent session may only touch its own task {}",
+                command.method(),
+                task.id
+            )
+        })
+    }
+
     async fn command(&mut self, env: Envelope) {
         let Envelope {
             command,
             origin,
+            session,
             reply,
         } = env;
-        if origin == Origin::Socket
-            && !socket_acts_as_window()
-            && let Some(why) = self.ui_only(&command)
-        {
+        let refused = (origin == Origin::Socket && !socket_acts_as_window())
+            .then(|| self.ui_only(&command))
+            .flatten()
+            .or_else(|| self.foreign(session.as_ref(), &command));
+        if let Some(why) = refused {
             let _ = reply.send(Err(EngineError::new(ErrorCode::Forbidden, why)));
             return;
         }

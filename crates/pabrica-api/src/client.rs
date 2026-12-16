@@ -36,9 +36,14 @@ impl ApiClient {
     ) -> Result<Response, ApiError> {
         let id = self.next_id;
         self.next_id += 1;
-        let mut line = serde_json::to_vec(&serde_json::json!({
-            "id": id, "method": method, "params": params,
-        }))?;
+        let mut req = serde_json::json!({ "id": id, "method": method, "params": params });
+        // Agent sessions say who they are, so the engine keeps them to their own task.
+        if let Ok(s) = std::env::var("PABRICA_SESSION_ID")
+            && !s.is_empty()
+        {
+            req["session"] = s.into();
+        }
+        let mut line = serde_json::to_vec(&req)?;
         line.push(b'\n');
         self.send_raw(&line)?;
         self.read_response()
