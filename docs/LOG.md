@@ -173,3 +173,10 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - `docs/api.md` is stale (new commands since S9). Fix: `PABRICA_BLESS=1 cargo test -p pabrica-api --test docs`. Its regeneration was stopped mid-run, so check `git diff docs/api.md` first.
 - Not built yet: `chat.*`, `integration.test`, `cache.clear` (engine returns Unsupported); ContextMonitor/ModelTable not wired; keymap overrides; board min width.
 - Stopped all my background work and deleted scratch builds. No processes left running.
+
+## 2026-12-17 — Resumed ("continue, only up to 70% usage")
+- **Usage limit:** I cannot read the weekly usage figure. The status-line hook only reads the 5-hour figure, and nothing on disk stores the 7-day one. So I work in small batches (at most 2–3 opus agents at once) and stop at a checkpoint to report, rather than running open-ended.
+- `docs/api.md` docs test passes (the earlier failure was a stale build). No change needed.
+- Spawned **engine follow-up (opus)**: `integration.test/status`, `cache.clear`, `chat.*` backend (opus Claude session with screen context, persisted chats), wire ContextMonitor + ModelTable, mark-ready retry.
+- Spawned **UI follow-up (opus)**: start-page and double-highlight bugs, keymap overrides + Ctrl+Shift+J, board min width with chat overlay, screenshots of every page with the real engine in throwaway folders.
+- Next: verify both, then one Opus code-review pass, then stop and report.
