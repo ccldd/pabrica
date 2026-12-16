@@ -332,6 +332,13 @@ pub fn examples() -> Vec<Command> {
         AppScreenSet {
             context: ScreenContext::page_only(Page::Todo),
         },
+        AppBoardFilter,
+        AppBoardFilterSet {
+            filter: BoardFilter {
+                text: Some("login".into()),
+                ..Default::default()
+            },
+        },
         AppConfirm {
             id: "confirm_1".into(),
             allow: true,

@@ -81,6 +81,8 @@ pub struct State {
     pub identities: Vec<Identity>,
     pub health: HashMap<ProviderId, IntegrationHealth>,
     pub screen: Option<ScreenContext>,
+    /// The board filter the window restores at start (review 2, finding 10).
+    pub board_filter: BoardFilter,
     /// Sessions with a live process the engine can talk to.
     pub live: HashSet<SessionId>,
     /// Ended sessions whose process is finishing its last turn; each holds a slot until it exits.
@@ -126,6 +128,7 @@ pub(crate) mod kv {
     pub const FOREIGN_PRS: &str = "prs.foreign";
     pub const PENDING_PROMPTS: &str = "tasks.pending_prompt";
     pub const SNOOZED_TASKS: &str = "tasks.snoozed";
+    pub const BOARD_FILTER: &str = "ui.board_filter";
 }
 
 impl State {
@@ -169,6 +172,12 @@ impl State {
             identities: Vec::new(),
             health: HashMap::new(),
             screen: None,
+            // The old `ui.board.filters` config key is read until the first save.
+            board_filter: loaded
+                .kv
+                .get(kv::BOARD_FILTER)
+                .and_then(|v| serde_json::from_value(v.clone()).ok())
+                .unwrap_or_else(|| config.ui.board.filters.clone()),
             live: HashSet::new(),
             finishing: HashSet::new(),
             pending_prompt: loaded
@@ -1472,6 +1481,15 @@ impl State {
             )),
             AppScreenSet { context } => {
                 self.screen = Some(context);
+                Reply::Ok
+            }
+            AppBoardFilter => Reply::BoardFilter(self.board_filter.clone()),
+            AppBoardFilterSet { filter } => {
+                self.kv(
+                    kv::BOARD_FILTER,
+                    serde_json::to_value(&filter).unwrap_or_default(),
+                );
+                self.board_filter = filter;
                 Reply::Ok
             }
             Version => Reply::Version(VersionInfo {

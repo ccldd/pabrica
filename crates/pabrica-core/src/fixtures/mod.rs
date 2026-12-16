@@ -43,6 +43,7 @@ pub struct FakeState {
     pub templates: PipelineTemplates,
     pub paused: bool,
     pub screen: Option<ScreenContext>,
+    pub board_filter: BoardFilter,
     pub started_at: Timestamp,
 }
 
@@ -65,6 +66,7 @@ impl FakeState {
             templates: PipelineTemplates::default(),
             paused: false,
             screen: None,
+            board_filter: BoardFilter::default(),
             started_at: now,
         }
     }
@@ -720,6 +722,11 @@ impl FakeState {
             ),
             AppScreenSet { context } => {
                 self.screen = Some(context);
+                (Reply::Ok, vec![])
+            }
+            AppBoardFilter => (Reply::BoardFilter(self.board_filter.clone()), vec![]),
+            AppBoardFilterSet { filter } => {
+                self.board_filter = filter;
                 (Reply::Ok, vec![])
             }
             Version => (

@@ -3024,3 +3024,35 @@ async fn a_task_that_starts_before_the_pr_detail_still_uses_the_pr_branch() {
     h.until(|| async { h.board().await.rows[0].row.branch.as_deref() == Some("feat-x") })
         .await;
 }
+
+#[tokio::test]
+async fn the_board_filter_lives_in_the_store_and_the_old_config_key_seeds_it() {
+    let filter = |text: &str| BoardFilter {
+        text: Some(text.into()),
+        ..Default::default()
+    };
+    let saved = |h: &H| {
+        let e = h.engine.clone();
+        async move {
+            match e.call(Command::AppBoardFilter).await.unwrap() {
+                Reply::BoardFilter(f) => f,
+                r => panic!("{r:?}"),
+            }
+        }
+    };
+    let store = Arc::new(MemoryStore::new());
+    let mut old = config();
+    old.ui.board.filters = filter("from config");
+    let h = H::with(store.clone(), LiveDriver::default(), old.clone());
+    assert_eq!(saved(&h).await, filter("from config"));
+    h.call(Command::AppBoardFilterSet {
+        filter: filter("typed"),
+    })
+    .await;
+    assert_eq!(saved(&h).await, filter("typed"));
+    drop(h);
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    // After a restart the store wins over the old config key.
+    let h2 = H::with(store, LiveDriver::default(), old);
+    assert_eq!(saved(&h2).await, filter("typed"));
+}

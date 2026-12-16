@@ -359,6 +359,12 @@ pub enum Command {
     /// The GUI reports what is on screen, so `app.screen` can answer.
     #[serde(rename = "app.screen_set")]
     AppScreenSet { context: ScreenContext },
+    /// The board filter saved for the next start.
+    #[serde(rename = "app.board_filter")]
+    AppBoardFilter,
+    /// The GUI saves the board filter in the store, not in `config.yaml`.
+    #[serde(rename = "app.board_filter_set")]
+    AppBoardFilterSet { filter: BoardFilter },
     /// Answer to an `Event::ConfirmRequest`.
     #[serde(rename = "app.confirm")]
     AppConfirm { id: String, allow: bool },
@@ -627,6 +633,16 @@ impl Command {
             false,
         ),
         m(
+            "app.board_filter",
+            "The board filter saved for the next start",
+            false,
+        ),
+        m(
+            "app.board_filter_set",
+            "GUI only: save the board filter for the next start",
+            true,
+        ),
+        m(
             "app.confirm",
             "App window only: answer a confirmation request",
             true,
@@ -732,6 +748,8 @@ impl Command {
             AppNavigate { .. } => "app.navigate",
             AppScreen => "app.screen",
             AppScreenSet { .. } => "app.screen_set",
+            AppBoardFilter => "app.board_filter",
+            AppBoardFilterSet { .. } => "app.board_filter_set",
             AppConfirm { .. } => "app.confirm",
             EventsSubscribe { .. } => "events.subscribe",
             Version => "version",
@@ -802,6 +820,7 @@ pub enum Reply {
         id: String,
     },
     Board(BoardSnapshot),
+    BoardFilter(BoardFilter),
     Row(Box<RowDetail>),
     Task(Box<TaskDetail>),
     Agents(Vec<Agent>),

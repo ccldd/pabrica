@@ -880,6 +880,22 @@ GUI only: report what is on screen. Read-only.
 pabrica api app.screen_set '{"context":{"page":"todo","summary":"Todo"}}'
 ```
 
+#### `app.board_filter`
+
+The board filter saved for the next start. Read-only.
+
+```sh
+pabrica api app.board_filter
+```
+
+#### `app.board_filter_set`
+
+GUI only: save the board filter for the next start. Changes state.
+
+```sh
+pabrica api app.board_filter_set '{"filter":{"text":"login"}}'
+```
+
 #### `app.confirm`
 
 App window only: answer a confirmation request. Changes state.

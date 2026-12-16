@@ -120,7 +120,7 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **Virtualised lanes (acceptance 9, 2026-12-17):** the lanes are a gpui `list` over `ListState`, so only rows in view are laid out. The header stays put while lanes scroll; the grid still scrolls sideways below 870 px. Moving the selection scrolls the selected header or card into view (card heights are estimated for lanes not yet measured). Checked on the real engine with 200 rows and 2,000 tasks (screenshot), plus the test `a_big_board_builds_and_moves_quickly`.
 
-- **Saved filters (2026-12-17):** the chips and filter text are saved to `ui.board.filters` in config 500 ms after a change, and restored at start (`nav::saved_filter`, `nav::filter_patch`). `pabrica-config` gained `Config::ui` (`UiConfig`, `BoardUiConfig`) and a `ui` section in the file.
+- **Saved filters (2026-12-17, review 2 finding 10):** the chips and filter text are saved in the store key `ui.board_filter` (`app.board_filter_set`) 500 ms after a change, and restored at start (`app.board_filter`), so typing never rewrites `config.yaml`. The old `ui.board.filters` config key is still read when the store has no filter yet, so a saved filter carries over once. Test: `the_board_filter_lives_in_the_store_and_the_old_config_key_seeds_it`.
 
 - **Repo picker (2026-12-17):** the new-row form lists "No repo" and every `config.repos` id. The first repo is picked by default; the choice fills `NewRow::repo` (`nav::config_repos`).
 

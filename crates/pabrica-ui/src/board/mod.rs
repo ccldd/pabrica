@@ -18,7 +18,7 @@ use pabrica_core::{
 };
 
 use crate::detail::{DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_WI};
-use nav::{Chip, Dir, Grid, Sel, filter_patch, saved_filter};
+use nav::{Chip, Dir, Grid, Sel};
 
 /// What the quick-add bar is creating.
 #[derive(Clone, Debug, PartialEq)]
@@ -171,7 +171,7 @@ impl BoardView {
             .position(|r| &r.row.id == id)
     }
 
-    /// Reads config: the repos for the new-row form, and `ui.board.filters` unless you filtered already.
+    /// Reads the repos for the new-row form from config, and the saved filter unless you filtered already.
     fn load_saved_filter(&mut self, cx: &mut Context<Self>) {
         let engine = self.engine.clone();
         cx.spawn(async move |this, cx| {
@@ -179,7 +179,10 @@ impl BoardView {
                 return;
             };
             let repos = nav::config_repos(&config);
-            let saved = saved_filter(&config).unwrap_or_default();
+            let saved = match engine.call(Command::AppBoardFilter).await {
+                Ok(Reply::BoardFilter(f)) => f,
+                _ => BoardFilter::default(),
+            };
             let _ = this.update(cx, |this, cx| {
                 this.new_row_repo = repos.first().cloned();
                 this.repos = repos;
@@ -194,16 +197,16 @@ impl BoardView {
         .detach();
     }
 
-    /// Refetches, then saves the filter to config once typing pauses.
+    /// Refetches, then saves the filter in the store once typing pauses (not in `config.yaml`).
     fn filter_changed(&mut self, cx: &mut Context<Self>) {
         self.refresh(cx);
         let engine = self.engine.clone();
-        let patch = filter_patch(&self.filter);
+        let filter = self.filter.clone();
         self.save_filter = Some(cx.spawn(async move |_, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(500))
                 .await;
-            let _ = engine.call(Command::ConfigPatch { patch }).await;
+            let _ = engine.call(Command::AppBoardFilterSet { filter }).await;
         }));
     }
 
