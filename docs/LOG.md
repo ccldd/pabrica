@@ -244,3 +244,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Real app in throwaway folders: API works through the locked-down pipe; `usage.summary` answers; `pr.merge` and `app.confirm` from the API are refused with `forbidden`; a second launch exits and leaves one process.
   - Full workspace: **506 tests pass, 0 fail**; clippy 0 warnings; tree clean.
 - **Checkpoint.** Next if resumed: CI (needs the workflow scope), board virtualisation for 200 rows, chat session compaction, more than 100 comments per issue, `refresh_now` wired to `pr.refresh`.
+
+## 2026-12-17 11:40 — Batch 4 until 14:00
+- User: keep going until 2pm; tokens are fine. Set a one-shot reminder for 13:45 to wrap up.
+- Spawned (all opus), hard stop 13:40:
+  - **E2E validation**: real feature + bug rows through the pipeline with real opus sessions on a throwaway local repo; fix what breaks; write `docs/E2E.md`. Owns orchestrator, agents, main.rs.
+  - **UI polish**: board virtualisation, saved filters, repo picker, pipeline/notification settings, timeline tab, merge snooze, Ctrl+T shell, diagram lightbox. Owns ui.
+  - **Integrations**: paging past 100, ADO area/links/search, GitLab issue @claude, provider refresh-now. Owns integrations.
+- Wrote `README.md` (me, Opus): what it is, build, setup, config paths, keys, the `pabrica api` LLM surface, project docs.
