@@ -739,7 +739,7 @@ impl State {
             parent: new.parent,
             depends_on: new.depends_on,
             repo: new.repo,
-            branch: None,
+            branch: pr_branch(new.kind, pr.as_ref().and_then(|p| self.pr_snapshot(p))),
             pr,
             work_item,
             created_at: now,
@@ -2112,4 +2112,11 @@ fn merge_sha(t: &Task) -> Option<String> {
             .filter(|s| !s.is_empty()),
         _ => None,
     }
+}
+
+/// A row that works on a PR uses the PR's head branch; a review row needs none.
+pub(crate) fn pr_branch(kind: RowKind, pr: Option<&PrSnapshot>) -> Option<String> {
+    pr.filter(|_| kind != RowKind::PrReview)
+        .map(|s| s.head_branch.clone())
+        .filter(|b| !b.is_empty())
 }

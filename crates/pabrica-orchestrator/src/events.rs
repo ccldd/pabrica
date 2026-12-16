@@ -259,6 +259,15 @@ impl State {
             self.link_or_track(&d, &waiting, now);
         }
         self.link_work_item(&pr, &d.body_md);
+        for i in 0..self.rows.len() {
+            let r = &self.rows[i];
+            if r.is_open() && r.branch.is_none() && r.pr.as_ref() == Some(&pr) {
+                self.rows[i].branch = crate::state::pr_branch(r.kind, Some(&d.snapshot));
+                if self.rows[i].branch.is_some() {
+                    self.save_row(i);
+                }
+            }
+        }
         let linked: Vec<RowId> = self
             .rows
             .iter()

@@ -272,7 +272,12 @@ impl Workspaces for GitWorkspaces {
                 if exists {
                     git(&repo.path, &["worktree", "add", &p, b]).await?;
                 } else {
-                    git(&repo.path, &["worktree", "add", "-b", b, &p, &base]).await?;
+                    // A PR's branch lives on origin: start from its head, not the default branch.
+                    let start = match git(&repo.path, &["fetch", "origin", b]).await {
+                        Ok(_) => "FETCH_HEAD",
+                        Err(_) => base.as_str(),
+                    };
+                    git(&repo.path, &["worktree", "add", "-b", b, &p, start]).await?;
                 }
             }
         }
@@ -618,6 +623,52 @@ mod tests {
         assert_eq!(p, PushOutcome::Skipped("it is the default branch".into()));
     }
 
+    #[tokio::test]
+    async fn a_row_on_a_remote_branch_starts_from_its_head() {
+        if !have_git() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (repo_path, origin) = (dir.path().join("repo"), dir.path().join("origin.git"));
+        std::fs::create_dir_all(&repo_path).unwrap();
+        let o = origin.to_string_lossy().to_string();
+        let commit = ["-c", "user.email=a@b", "-c", "user.name=t", "commit", "-q"];
+        let with = |m: &'static str| {
+            let mut a = commit.to_vec();
+            a.extend(["--allow-empty", "-m", m]);
+            a
+        };
+        git(dir.path(), &["init", "-q", "--bare", &o])
+            .await
+            .unwrap();
+        for args in [
+            vec!["init", "-q", "-b", "main"],
+            with("init"),
+            vec!["remote", "add", "origin", &o],
+            vec!["checkout", "-q", "-b", "feat-x"],
+            with("pr work"),
+            vec!["push", "-q", "origin", "feat-x"],
+            vec!["checkout", "-q", "main"],
+            vec!["branch", "-q", "-D", "feat-x"],
+        ] {
+            git(&repo_path, &args).await.unwrap();
+        }
+        let head = git(&origin, &["rev-parse", "refs/heads/feat-x"])
+            .await
+            .unwrap();
+        let repo = RepoConfig {
+            id: "app".into(),
+            path: repo_path.clone(),
+            default_branch: Some("main".into()),
+            isolation: Isolation::Worktree,
+            allowed_tools: Vec::new(),
+        };
+        let ws = GitWorkspaces::new(&dir.path().join("data"));
+        let mut r = row("My PR");
+        r.branch = Some("feat-x".into());
+        let w = ws.ensure(&r, Some(&repo)).await.unwrap();
+        assert_eq!(git(&w.path, &["rev-parse", "HEAD"]).await.unwrap(), head);
+    }
     #[tokio::test]
     async fn push_refuses_a_diverged_remote_branch() {
         if !have_git() {

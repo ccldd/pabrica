@@ -2917,3 +2917,20 @@ async fn a_refused_task_complete_pushes_nothing_and_adds_no_artifacts() {
     assert!(h.ws.pushed.lock().unwrap().is_empty());
     assert!(h.artifacts(&row).await.is_empty());
 }
+
+#[tokio::test]
+async fn a_row_made_for_a_pr_works_on_the_pr_branch() {
+    let h = H::new();
+    h.provider
+        .details
+        .lock()
+        .unwrap()
+        .insert(pr_ref(), detail(PrState::Open, "feat-x", ""));
+    let mut n = NewRow::new(RowKind::Feature, "Fix my PR");
+    n.repo = Some("app".into());
+    n.pr = Some(pr_ref());
+    n.hold = true;
+    h.call(Command::RowCreate(n)).await;
+    h.until(|| async { h.board().await.rows[0].row.branch.as_deref() == Some("feat-x") })
+        .await;
+}
