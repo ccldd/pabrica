@@ -100,6 +100,8 @@ pub struct SessionHandle {
     pub events: flume::Receiver<AgentEvent>,
     /// Send a user turn, answer a permission request, interrupt, or stop.
     pub control: flume::Sender<AgentControl>,
+    /// The `claude` process id, so the API server can tell its descendants apart. `None` in fakes.
+    pub pid: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -203,6 +205,10 @@ pub struct ProcessIo {
 pub trait ChildProcess: Send {
     async fn wait(&mut self) -> std::io::Result<Option<i32>>;
     fn start_kill(&mut self) -> std::io::Result<()>;
+    /// The OS process id, when there is a real process.
+    fn id(&self) -> Option<u32> {
+        None
+    }
 }
 
 /// Starts processes. Tests swap in a fake that never runs `claude`.
@@ -261,6 +267,10 @@ impl ChildProcess for TokioChild {
 
     fn start_kill(&mut self) -> std::io::Result<()> {
         self.0.start_kill()
+    }
+
+    fn id(&self) -> Option<u32> {
+        self.0.id()
     }
 }
 
@@ -328,12 +338,17 @@ impl ClaudeDriver {
 impl AgentDriver for ClaudeDriver {
     async fn start(&self, spec: SessionSpec) -> Result<SessionHandle, AgentError> {
         let io = self.launcher.launch(&self.launch_spec(&spec))?;
+        let pid = io.child.id();
         let (ev_tx, events) = flume::unbounded();
         let (control, ctl_rx) = flume::unbounded();
         let usage = self.usage.clone().map(|s| (spec.session.clone(), s));
         let state = crate::stream::StreamState::with_baselines(self.baselines.clone());
         tokio::spawn(run_session(io, spec.prompt, ev_tx, ctl_rx, usage, state));
-        Ok(SessionHandle { events, control })
+        Ok(SessionHandle {
+            events,
+            control,
+            pid,
+        })
     }
 }
 
@@ -442,7 +457,11 @@ impl AgentDriver for FakeDriver {
         st.controls.push(ctl_rx);
         // Dropping the sender closes the stream once the script is read.
         drop(ev_tx);
-        Ok(SessionHandle { events, control })
+        Ok(SessionHandle {
+            events,
+            control,
+            pid: None,
+        })
     }
 }
 

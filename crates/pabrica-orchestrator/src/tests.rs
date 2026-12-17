@@ -67,7 +67,11 @@ struct Live {
     spec: SessionSpec,
     events: flume::Sender<AgentEvent>,
     controls: flume::Receiver<AgentControl>,
+    pid: u32,
 }
+
+/// Made-up process ids, unique across the tests sharing `AgentProcesses::shared()`.
+static NEXT_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1_000_000);
 
 /// A driver whose sessions stay open until the test says otherwise.
 #[derive(Clone, Default)]
@@ -95,6 +99,9 @@ impl LiveDriver {
             .map(|(_, v)| v.clone());
         v.unwrap()
     }
+    fn pid_of(&self, n: usize) -> u32 {
+        self.0.lock().unwrap()[n].pid
+    }
     fn task_of(&self, n: usize) -> TaskId {
         let spec = self.spec(n);
         let id = spec
@@ -112,14 +119,17 @@ impl AgentDriver for LiveDriver {
     async fn start(&self, spec: SessionSpec) -> Result<SessionHandle, AgentError> {
         let (etx, erx) = flume::unbounded();
         let (ctx, crx) = flume::unbounded();
+        let pid = NEXT_PID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         self.0.lock().unwrap().push(Live {
             spec,
             events: etx,
             controls: crx,
+            pid,
         });
         Ok(SessionHandle {
             events: erx,
             control: ctx,
+            pid: Some(pid),
         })
     }
 }
@@ -243,6 +253,18 @@ impl Provider for FakeProvider {
     }
     async fn search(&self, _q: &str) -> Result<Vec<RemoteHit>, ProviderError> {
         Ok(vec![])
+    }
+    async fn fetch_image(
+        &self,
+        url: &str,
+    ) -> Result<pabrica_integrations::FetchedImage, ProviderError> {
+        match url.strip_prefix("https://github.com/") {
+            Some(_) => Ok(pabrica_integrations::FetchedImage {
+                content_type: "image/png",
+                bytes: vec![0x89, b'P', b'N', b'G'],
+            }),
+            None => Err(ProviderError::NotFound(url.into())),
+        }
     }
     async fn act(&self, action: ProviderAction) -> Result<(), ProviderError> {
         self.actions.lock().unwrap().push(action);
@@ -3101,4 +3123,83 @@ async fn the_board_filter_lives_in_the_store_and_the_old_config_key_seeds_it() {
     // After a restart the store wins over the old config key.
     let h2 = H::with(store, LiveDriver::default(), old);
     assert_eq!(saved(&h2).await, filter("typed"));
+}
+
+#[tokio::test]
+async fn an_agent_process_is_registered_while_it_runs() {
+    let h = H::new();
+    h.feature("pids").await;
+    h.sessions(1).await;
+    let pid = h.driver.pid_of(0);
+    let session = h.task(&h.driver.task_of(0)).await.session.unwrap();
+    let procs = pabrica_core::AgentProcesses::shared();
+    h.until(|| async { procs.session_of(pid).as_ref() == Some(&session) })
+        .await;
+    // Still there while the process finishes its last turn: it may call `pabrica api` until it exits.
+    h.complete(0).await;
+    assert_eq!(procs.session_of(pid), Some(session));
+    h.driver.emit(0, AgentEvent::Exited { code: Some(0) });
+    h.until(|| async { procs.session_of(pid).is_none() }).await;
+}
+
+#[tokio::test]
+async fn image_get_fetches_through_the_provider() {
+    let h = H::new();
+    let get = |provider: &str, url: &str| Command::ImageGet {
+        provider: provider.into(),
+        url: url.into(),
+    };
+    match h
+        .call(get("github:github.com", "https://github.com/u/a.png"))
+        .await
+    {
+        Reply::Image {
+            content_type,
+            bytes,
+        } => {
+            assert_eq!(content_type.as_deref(), Some("image/png"));
+            assert_eq!(bytes[1..], *b"PNG");
+        }
+        r => panic!("{r:?}"),
+    }
+    let err = h
+        .engine
+        .call(get("github:github.com", "https://elsewhere.test/a.png"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Remote);
+    let err = h
+        .engine
+        .call(get("ado:nowhere", "https://github.com/u/a.png"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn sending_back_test_takes_human_review_off_me_until_it_reruns() {
+    let h = H::new();
+    h.feature("Export").await;
+    for n in 0..5 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    let human = h
+        .tasks()
+        .await
+        .into_iter()
+        .find(|t| t.kind == TaskKind::HumanReview)
+        .unwrap()
+        .id;
+    h.status_is(&human, TaskStatus::Blocked).await;
+    // E2E run 2: reopening Test left Human review red while Test ran again.
+    h.call(Command::TaskReopen {
+        id: h.driver.task_of(4),
+        note: Some("cover one more case".into()),
+    })
+    .await;
+    assert_eq!(h.task(&human).await.status, TaskStatus::Waiting);
+    h.sessions(6).await;
+    h.finish(5).await;
+    h.status_is(&human, TaskStatus::Blocked).await;
 }

@@ -555,21 +555,25 @@ impl Core {
                 if self.state.finishing.remove(&session) =>
             {
                 self.controls.remove(&session);
+                pabrica_core::AgentProcesses::shared().remove(&session);
             }
             // The stopped headless process of a session the human took over.
             Internal::Agent { session, .. } | Internal::Gone { session }
                 if self.state.is_interactive(&session) =>
             {
                 self.controls.remove(&session);
+                pabrica_core::AgentProcesses::shared().remove(&session);
             }
             Internal::Agent { session, event } => {
                 if matches!(event, AgentEvent::Exited { .. }) {
                     self.controls.remove(&session);
+                    pabrica_core::AgentProcesses::shared().remove(&session);
                 }
                 self.state.on_agent_event(&session, event, now);
             }
             Internal::Gone { session } => {
                 self.controls.remove(&session);
+                pabrica_core::AgentProcesses::shared().remove(&session);
                 self.state.session_gone(&session, None, now);
             }
             Internal::Integration(evs) => self.integration(evs),
@@ -679,6 +683,10 @@ impl Core {
             return;
         }
         self.state.live.insert(session.clone());
+        // The API server holds this process's descendants to the session's token.
+        if let Some(pid) = handle.pid {
+            pabrica_core::AgentProcesses::shared().insert(session.clone(), pid);
+        }
         self.controls.insert(session.clone(), handle.control);
         let task = self.state.session_mut(&session).and_then(|s| {
             s.cwd = workspace.path.clone();
@@ -1162,6 +1170,20 @@ impl Core {
                         let _ = tx.send(Internal::WorkItemDetail(Box::new(d.clone())));
                     }
                     let _ = reply.send(r.map(|d| Reply::WorkItem(Box::new(d))));
+                });
+                return;
+            }
+            ImageGet { provider, url } => {
+                let Some(p) = self.provider(&provider) else {
+                    let _ = reply.send(Err(EngineError::not_found(format!("provider {provider}"))));
+                    return;
+                };
+                tokio::spawn(async move {
+                    let r = p.fetch_image(&url).await.map_err(remote);
+                    let _ = reply.send(r.map(|img| Reply::Image {
+                        content_type: Some(img.content_type.into()),
+                        bytes: img.bytes,
+                    }));
                 });
                 return;
             }

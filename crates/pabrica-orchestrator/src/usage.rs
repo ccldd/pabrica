@@ -121,8 +121,12 @@ mod baseline_tests {
         let open = || -> Arc<dyn UsageBaselines> {
             Arc::new(StoreBaselines(pabrica_store::Store::open(&db).unwrap()))
         };
-        let first = StreamState::with_baselines(Some(open())).turn_usage(&result("s-1", 80, 1.0));
-        assert_eq!(first[0].tokens.output, 80);
+        let mut first = StreamState::with_baselines(Some(open()));
+        assert_eq!(
+            first.turn_usage(&result("s-1", 80, 1.0))[0].tokens.output,
+            80
+        );
+        first.exited_cleanly();
         // A new store on the same file stands for a restarted app; the resumed process reports its totals.
         let turn = StreamState::with_baselines(Some(open())).turn_usage(&result("s-1", 95, 1.25));
         assert_eq!(turn[0].tokens.output, 15);

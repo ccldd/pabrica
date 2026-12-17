@@ -1131,7 +1131,11 @@ impl State {
             }
             TaskReopen { id, note } => {
                 self.move_task(&id, TaskStatus::Waiting, TransitionCause::Reopen, now)?;
-                if matches!(self.task(&id)?.kind, TaskKind::Develop | TaskKind::Fix) {
+                // Phases after a sent-back one run again, and Human review waits for them.
+                if matches!(
+                    self.task(&id)?.kind,
+                    TaskKind::Develop | TaskKind::Fix | TaskKind::Review | TaskKind::Test
+                ) {
                     self.requeue_after(&id, now);
                 }
                 // "Send back": the agent picks the work up again with my note.

@@ -198,6 +198,7 @@ pub(crate) async fn run_session(
     let mut seq = 0u64;
     let mut control_open = true;
     let mut kill_at: Option<tokio::time::Instant> = None;
+    let mut killed = false;
 
     write_line(&mut stdin, &outgoing::initialize("pabrica_init")).await;
     if !prompt.is_empty() {
@@ -265,6 +266,7 @@ pub(crate) async fn run_session(
             },
             _ = async { tokio::time::sleep_until(kill_at.unwrap_or_else(tokio::time::Instant::now)).await }, if kill_at.is_some() => {
                 kill_at = None;
+                killed = true;
                 if let Err(e) = child.start_kill() {
                     tracing::warn!(error = %e, "could not kill claude");
                 }
@@ -275,6 +277,9 @@ pub(crate) async fn run_session(
         tracing::warn!(error = %e, "could not wait for claude");
         None
     });
+    if !killed && code == Some(0) {
+        state.exited_cleanly();
+    }
     let _ = events.send(AgentEvent::Exited { code });
 }
 

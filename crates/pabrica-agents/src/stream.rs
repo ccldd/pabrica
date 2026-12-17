@@ -281,6 +281,8 @@ pub struct StreamState {
     seen_usage: HashMap<String, ModelUsage>,
     /// Where totals live between processes; `None` uses [`MemoryBaselines`].
     baselines: Option<std::sync::Arc<dyn UsageBaselines>>,
+    /// The Claude session the totals in `seen_usage` belong to.
+    usage_session: Option<String>,
 }
 
 impl StreamState {
@@ -378,13 +380,12 @@ impl StreamState {
     /// What each model used in the turn `r` ends: the CLI's per-turn numbers, else the
     /// growth of its cumulative ones since the last result. Models with no use are left out.
     pub fn turn_usage(&mut self, r: &TurnResult) -> Vec<ModelUsage> {
-        // A `--resume`d process starts from the last process's totals for that Claude session (review 2, finding 9).
-        let baselines: &dyn UsageBaselines = match &self.baselines {
-            Some(b) => b.as_ref(),
-            None => &*MEMORY_BASELINES,
-        };
+        // A `--resume`d process starts from the totals the CLI last saved for that Claude session (review 2, finding 9).
         if self.seen_usage.is_empty()
-            && let Some(prev) = r.session_id.as_deref().and_then(|id| baselines.get(id))
+            && let Some(prev) = r
+                .session_id
+                .as_deref()
+                .and_then(|id| self.baselines().get(id))
         {
             self.seen_usage = prev.into_iter().map(|u| (u.model.clone(), u)).collect();
         }
@@ -411,14 +412,30 @@ impl StreamState {
         for u in &r.model_usage {
             self.seen_usage.insert(u.model.clone(), u.clone());
         }
-        if let Some(id) = &r.session_id {
-            let mut totals: Vec<ModelUsage> = self.seen_usage.values().cloned().collect();
-            totals.sort_by(|a, b| a.model.cmp(&b.model));
-            baselines.put(id, &totals);
+        if r.session_id.is_some() {
+            self.usage_session.clone_from(&r.session_id);
         }
         turn.into_iter()
             .filter(|u| u.tokens.total() > 0 || u.cost_usd > 0.0)
             .collect()
+    }
+
+    /// Call when the process exited on its own. Only then does the CLI save its totals, so only
+    /// then does a `--resume` start from them; a killed process's resume starts from the last save.
+    pub fn exited_cleanly(&self) {
+        let Some(id) = &self.usage_session else {
+            return;
+        };
+        let mut totals: Vec<ModelUsage> = self.seen_usage.values().cloned().collect();
+        totals.sort_by(|a, b| a.model.cmp(&b.model));
+        self.baselines().put(id, &totals);
+    }
+
+    fn baselines(&self) -> &dyn UsageBaselines {
+        match &self.baselines {
+            Some(b) => b.as_ref(),
+            None => &*MEMORY_BASELINES,
+        }
     }
 
     /// Takes the input of an open request so the reply can echo it.
@@ -664,22 +681,25 @@ mod tests {
         let mut second = first.clone();
         second.model_usage[0].tokens.output += 7;
         second.model_usage[0].cost_usd += 0.5;
-        assert_eq!(
-            StreamState::default().turn_usage(&first)[0].tokens.output,
-            81
-        );
+        let saved: std::sync::Arc<dyn UsageBaselines> =
+            std::sync::Arc::new(MemoryBaselines::default());
+        let process = || StreamState::with_baselines(Some(saved.clone()));
+        let mut killed = process();
+        assert_eq!(killed.turn_usage(&first)[0].tokens.output, 81);
+        // A killed process saved nothing, so its resume counts from what the CLI last saved: here, nothing.
+        assert_eq!(process().turn_usage(&first)[0].tokens.output, 81);
+        let mut clean = process();
+        clean.turn_usage(&first);
+        clean.exited_cleanly();
         // A new process for the same Claude session, as after `--resume`.
-        let turn = StreamState::default().turn_usage(&second);
+        let turn = process().turn_usage(&second);
         assert_eq!(turn[0].tokens.output, 7);
         assert!((turn[0].cost_usd - 0.5).abs() < 1e-9);
         // If the CLI starts its totals again, the whole total is the turn.
         let mut reset = first.clone();
         reset.model_usage[0].tokens.output = 5;
         reset.model_usage[0].cost_usd = 0.01;
-        assert_eq!(
-            StreamState::default().turn_usage(&reset)[0].tokens.output,
-            5
-        );
+        assert_eq!(process().turn_usage(&reset)[0].tokens.output, 5);
     }
 
     #[test]
