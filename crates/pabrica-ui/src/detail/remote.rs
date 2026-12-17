@@ -8,8 +8,9 @@ use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 use pabrica_core::{CheckRollup, Comment, EntityRef, PrRef, PrSnapshot, RemoteState, WorkItemLink};
 
-use super::views::{chip, markdown, muted, section};
+use super::views::{chip, markdown_with, muted, section};
 use super::{DetailPane, DetailTarget};
+use crate::markdown::RemoteImages;
 
 /// A browser URL for a PR when no snapshot carries one. Only github.com has a fixed shape.
 pub fn pr_web_url(pr: &PrRef) -> Option<String> {
@@ -121,6 +122,7 @@ pub(super) fn pr_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl I
     let Some(d) = &pane.pr else {
         return body;
     };
+    let images = RemoteImages::new(pane.engine.clone(), d.snapshot.pr.provider.clone());
     let mut labels = h_flex().gap_1().flex_wrap().child(
         div()
             .text_xs()
@@ -133,7 +135,7 @@ pub(super) fn pr_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl I
     body = body
         .child(labels)
         .child(section("Description", cx))
-        .child(markdown("pr-body", &d.body_md, cx))
+        .child(markdown_with("pr-body", &d.body_md, Some(&images), cx))
         .child(section("Checks", cx));
     if d.checks.is_empty() {
         body = body.child(muted("No checks.", cx));
@@ -183,7 +185,7 @@ pub(super) fn pr_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl I
                     )),
             );
         for (j, c) in t.comments.iter().enumerate() {
-            thread = thread.child(comment(c, format!("pr-th-{i}-{j}"), cx));
+            thread = thread.child(comment(c, format!("pr-th-{i}-{j}"), &images, cx));
         }
         body = body.child(thread);
     }
@@ -192,12 +194,17 @@ pub(super) fn pr_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl I
         body = body.child(muted("No comments.", cx));
     }
     for (i, c) in d.comments.iter().enumerate() {
-        body = body.child(comment(c, format!("pr-c-{i}"), cx));
+        body = body.child(comment(c, format!("pr-c-{i}"), &images, cx));
     }
     body
 }
 
-fn comment(c: &Comment, id: String, cx: &Context<DetailPane>) -> impl IntoElement {
+fn comment(
+    c: &Comment,
+    id: String,
+    images: &RemoteImages,
+    cx: &Context<DetailPane>,
+) -> impl IntoElement {
     let theme = cx.theme();
     v_flex()
         .gap_1()
@@ -212,7 +219,7 @@ fn comment(c: &Comment, id: String, cx: &Context<DetailPane>) -> impl IntoElemen
                     c.created_at.format("%Y-%m-%d %H:%M")
                 )),
         )
-        .child(markdown(id, &c.body_md, cx))
+        .child(markdown_with(id, &c.body_md, Some(images), cx))
 }
 
 pub(super) fn wi_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl IntoElement {
@@ -240,6 +247,7 @@ pub(super) fn wi_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl I
     let Some(d) = &pane.wi else {
         return body;
     };
+    let images = RemoteImages::new(pane.engine.clone(), d.snapshot.wi.provider.clone());
     if let Some(area) = &d.area {
         body = body.child(
             div()
@@ -256,15 +264,20 @@ pub(super) fn wi_view(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl I
     }
     body = body
         .child(section("Description", cx))
-        .child(markdown("wi-desc", &d.description_md, cx))
+        .child(markdown_with(
+            "wi-desc",
+            &d.description_md,
+            Some(&images),
+            cx,
+        ))
         .child(section("Acceptance criteria", cx))
-        .child(markdown("wi-ac", &d.acceptance_md, cx))
+        .child(markdown_with("wi-ac", &d.acceptance_md, Some(&images), cx))
         .child(section("Comments", cx));
     if d.comments.is_empty() {
         body = body.child(muted("No comments.", cx));
     }
     for (i, c) in d.comments.iter().enumerate() {
-        body = body.child(comment(c, format!("wi-c-{i}"), cx));
+        body = body.child(comment(c, format!("wi-c-{i}"), &images, cx));
     }
     body
 }

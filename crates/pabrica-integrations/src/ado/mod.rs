@@ -758,6 +758,12 @@ impl Provider for AdoProvider {
     fn rate(&self) -> RateState {
         self.client.rate()
     }
+
+    /// Attachments (`_apis/wit/attachments/...`) need the PAT; only the collection's host gets it.
+    async fn fetch_image(&self, url: &str) -> Result<crate::http::FetchedImage, ProviderError> {
+        let hosts = crate::http::ImageHosts::roots(&[&self.cfg.base_url]);
+        Ok(self.client.get_image(url, &hosts).await?)
+    }
 }
 
 /// The comments API went from `preview.2` (revision-keyed, up to 5.0) to `preview.3` in 5.1.

@@ -201,6 +201,10 @@ pub fn examples() -> Vec<Command> {
             wi: sample::work_item(1234),
             fresh: true,
         },
+        ImageGet {
+            provider: sample::ado(),
+            url: format!("{}0d5e7a10-1234?fileName=schedule.png", sample::IMAGE_BASE),
+        },
         IntegrationStatus,
         IntegrationTest {
             draft: IntegrationDraft::Github {

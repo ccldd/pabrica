@@ -663,7 +663,7 @@ impl Provider for GitlabProvider {
                 .as_ref()
                 .map(|a| a.username.clone())
                 .unwrap_or_default(),
-            body_md: o.mr.description.clone().unwrap_or_default(),
+            body_md: rest::absolute_uploads(o.mr.description.as_deref().unwrap_or_default(), url),
             checks: self
                 .jobs(&o.mr, pr, false)
                 .await?
@@ -778,6 +778,16 @@ impl Provider for GitlabProvider {
 
     fn rate(&self) -> RateState {
         self.client.rate()
+    }
+
+    /// Project uploads are read through the API route, which accepts the token.
+    async fn fetch_image(&self, url: &str) -> Result<crate::http::FetchedImage, ProviderError> {
+        let hosts = crate::http::ImageHosts::roots(&[&self.cfg.base_url]);
+        let target = rest::upload_api_url(&self.cfg.base_url, url);
+        Ok(self
+            .client
+            .get_image(target.as_deref().unwrap_or(url), &hosts)
+            .await?)
     }
 
     async fn refresh_pr(&self, pr: &PrRef) -> Result<Vec<IntegrationEvent>, ProviderError> {

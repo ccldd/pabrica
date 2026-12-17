@@ -171,6 +171,63 @@ fn session(s: SessionSpec<'_>, now: Timestamp) -> Session {
     }
 }
 
+/// Where the sample work items' inline images live; the fake engine serves [`IMAGE_SVG`] for them.
+pub const IMAGE_BASE: &str = "https://tfs.example.com/tfs/DefaultCollection/_apis/wit/attachments/";
+
+/// A made-up door schedule sketch, small enough to keep in source.
+pub const IMAGE_SVG: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" width="360" height="140" viewBox="0 0 360 140"><rect width="360" height="140" rx="8" fill="#eef2f7"/><text x="16" y="28" font-family="sans-serif" font-size="15" fill="#1f2937">Front door schedule</text><rect x="16" y="44" width="80" height="28" rx="4" fill="#60a5fa"/><rect x="104" y="44" width="120" height="28" rx="4" fill="#60a5fa"/><rect x="232" y="44" width="112" height="28" rx="4" fill="none" stroke="#ef4444" stroke-width="2" stroke-dasharray="6 4"/><text x="240" y="100" font-family="sans-serif" font-size="13" fill="#ef4444">last slot missing</text></svg>"##;
+
+/// The detail pane's view of a sample work item: area path, links and an inline image.
+pub fn work_item_detail(snapshot: WorkItemSnapshot, now: Timestamp) -> WorkItemDetail {
+    let id = snapshot.wi.id;
+    let web = "https://tfs.example.com/tfs/DefaultCollection/Doors/_workitems/edit";
+    let parent = work_item(1200);
+    let related = work_item(5678);
+    WorkItemDetail {
+        description_md: format!(
+            "The schedule editor drops the last time slot after a save.\n\n\
+             ![Schedule after save]({IMAGE_BASE}0d5e7a10-{id}?fileName=schedule.png)\n\n\
+             Seen on the **Front door** schedule."
+        ),
+        acceptance_md: "- Every slot survives a save\n- The editor warns when slots overlap".into(),
+        comments: vec![Comment {
+            id: format!("{id}-c1"),
+            author: "Sam Example".into(),
+            is_bot: false,
+            body_md: "Reproduced on build 9.40.1. Screenshot is in the description.".into(),
+            created_at: now - Duration::hours(5),
+            url: None,
+        }],
+        parent: Some(parent.clone()),
+        children: vec![],
+        from_cache: false,
+        area: Some("Doors\\Schedules".into()),
+        links: vec![
+            WorkItemLink {
+                name: "Parent".into(),
+                url: format!("{web}/{}", parent.id),
+                target: Some(EntityRef::WorkItem(parent)),
+            },
+            WorkItemLink {
+                name: "Related".into(),
+                url: format!("{web}/{}", related.id),
+                target: Some(EntityRef::WorkItem(related)),
+            },
+            WorkItemLink {
+                name: "GitHub Pull Request".into(),
+                url: "https://github.com/example/doors/pull/42".into(),
+                target: Some(EntityRef::Pr(pr(42))),
+            },
+            WorkItemLink {
+                name: "Hyperlink".into(),
+                url: "https://wiki.example.com/doors/schedules".into(),
+                target: None,
+            },
+        ],
+        snapshot,
+    }
+}
+
 /// The sample board, timed relative to `now`.
 pub fn state(now: Timestamp) -> FakeState {
     use TaskKind::*;

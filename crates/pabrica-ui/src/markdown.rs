@@ -15,13 +15,126 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{
-    App, ElementId, Image, ImageFormat, ImageSource, InteractiveElement, IntoElement,
-    ParentElement, RenderOnce, SharedString, SharedUri, StatefulInteractiveElement, Styled, Window,
-    div, img,
+    App, Asset, ElementId, Image, ImageCacheError, ImageFormat, ImageSource, InteractiveElement,
+    IntoElement, ParentElement, RenderImage, RenderOnce, SharedString, SharedUri,
+    StatefulInteractiveElement, Styled, Window, div, img,
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::text::TextView;
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
+use pabrica_core::{Command, EngineHandle, ProviderId, Reply};
+
+/// Images in a PR, issue or work item body. Web URLs go through `image.get`, so the engine
+/// fetches them with that account's sign-in and refuses hosts that are not the provider's.
+#[derive(Clone)]
+pub struct RemoteImages {
+    engine: EngineHandle,
+    provider: ProviderId,
+}
+
+impl RemoteImages {
+    pub fn new(engine: EngineHandle, provider: ProviderId) -> Self {
+        Self { engine, provider }
+    }
+
+    /// The `image_source` resolver for a markdown view.
+    pub fn resolver(&self) -> impl Fn(&SharedUri) -> ImageSource + Send + Sync + 'static {
+        let this = self.clone();
+        move |uri: &SharedUri| this.source(uri.as_ref())
+    }
+
+    pub fn source(&self, url: &str) -> ImageSource {
+        if !is_web_url(url) {
+            return ImageSource::from(url.to_string());
+        }
+        let key = RemoteImage {
+            provider: self.provider.clone(),
+            url: url.to_owned(),
+            engine: self.engine.clone(),
+        };
+        ImageSource::Custom(Arc::new(move |window, cx| {
+            window.use_asset::<RemoteImage>(&key, cx)
+        }))
+    }
+}
+
+fn is_web_url(url: &str) -> bool {
+    let lower = url.to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://")
+}
+
+/// One image to load; the engine rides along but is not part of its identity.
+#[derive(Clone)]
+struct RemoteImage {
+    provider: ProviderId,
+    url: String,
+    engine: EngineHandle,
+}
+
+impl PartialEq for RemoteImage {
+    fn eq(&self, other: &Self) -> bool {
+        (&self.provider, &self.url) == (&other.provider, &other.url)
+    }
+}
+
+impl Hash for RemoteImage {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (&self.provider, &self.url).hash(state);
+    }
+}
+
+impl Asset for RemoteImage {
+    type Source = RemoteImage;
+    type Output = Result<Arc<RenderImage>, ImageCacheError>;
+
+    fn load(
+        source: Self::Source,
+        cx: &mut App,
+    ) -> impl std::future::Future<Output = Self::Output> + Send + 'static {
+        let svg = cx.svg_renderer();
+        async move {
+            let fail = |e: String| ImageCacheError::Asset(e.into());
+            let cmd = Command::ImageGet {
+                provider: source.provider.clone(),
+                url: source.url.clone(),
+            };
+            let (content_type, bytes) = match source.engine.call(cmd).await {
+                Ok(Reply::Image {
+                    content_type,
+                    bytes,
+                }) => (content_type, bytes),
+                Ok(other) => return Err(fail(format!("unexpected reply {other:?}"))),
+                Err(e) => return Err(fail(e.to_string())),
+            };
+            let format = image_format(content_type.as_deref(), &bytes)
+                .ok_or_else(|| fail(format!("{} is not an image", source.url)))?;
+            Image::from_bytes(format, bytes)
+                .to_image_data(svg)
+                .map_err(|e| ImageCacheError::Other(Arc::new(e)))
+        }
+    }
+}
+
+/// The format from the content type, else from the first bytes.
+pub fn image_format(content_type: Option<&str>, bytes: &[u8]) -> Option<ImageFormat> {
+    if let Some(f) = content_type.and_then(ImageFormat::from_mime_type) {
+        return Some(f);
+    }
+    let head = String::from_utf8_lossy(&bytes[..bytes.len().min(256)]).to_ascii_lowercase();
+    Some(if bytes.starts_with(b"\x89PNG") {
+        ImageFormat::Png
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        ImageFormat::Jpeg
+    } else if bytes.starts_with(b"GIF8") {
+        ImageFormat::Gif
+    } else if bytes.len() >= 12 && &bytes[8..12] == b"WEBP" {
+        ImageFormat::Webp
+    } else if head.contains("<svg") {
+        ImageFormat::Svg
+    } else {
+        return None;
+    })
+}
 
 /// Turns mermaid source into SVG. Swap the implementation without touching the views.
 pub trait MermaidRenderer: Send + Sync {
@@ -428,5 +541,35 @@ mod tests {
     fn file_urls() {
         assert_eq!(file_url(Path::new("C:\\t\\a.svg")), "file:///C:/t/a.svg");
         assert_eq!(file_url(Path::new("/tmp/a.svg")), "file:///tmp/a.svg");
+    }
+
+    #[test]
+    fn image_formats_from_type_or_bytes() {
+        assert_eq!(image_format(Some("image/png"), b""), Some(ImageFormat::Png));
+        assert_eq!(
+            image_format(None, b"\xFF\xD8\xFF\xE0"),
+            Some(ImageFormat::Jpeg)
+        );
+        assert_eq!(
+            image_format(None, b"<svg xmlns='x'/>"),
+            Some(ImageFormat::Svg)
+        );
+        assert_eq!(image_format(Some("text/html"), b"<html>"), None);
+    }
+
+    #[test]
+    fn only_web_images_go_through_the_engine() {
+        let images = RemoteImages::new(
+            pabrica_core::fixtures::FakeEngine::start(),
+            "ado:work".into(),
+        );
+        assert!(matches!(
+            images.source("https://tfs.example.com/_apis/wit/attachments/1"),
+            ImageSource::Custom(_)
+        ));
+        assert!(matches!(
+            images.source("data/plan.png"),
+            ImageSource::Resource(_)
+        ));
     }
 }

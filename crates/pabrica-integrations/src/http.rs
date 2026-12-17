@@ -88,6 +88,23 @@ pub enum HttpError {
 #[async_trait]
 pub trait HttpTransport: Send + Sync {
     async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError>;
+
+    /// Sends without following redirects and fails once the body passes `max_bytes`.
+    async fn send_raw(
+        &self,
+        req: HttpRequest,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, HttpError> {
+        let resp = self.send(req).await?;
+        if resp.body.len() > max_bytes {
+            return Err(too_large(max_bytes));
+        }
+        Ok(resp)
+    }
+}
+
+fn too_large(max_bytes: usize) -> HttpError {
+    HttpError::Decode(format!("the body is over {max_bytes} bytes"))
 }
 
 #[derive(Clone, Debug)]
@@ -110,30 +127,37 @@ impl Default for TransportOptions {
 
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    /// Follows no redirects, so the caller decides which host sees the token.
+    raw: reqwest::Client,
 }
 
 impl ReqwestTransport {
     pub fn new(opts: &TransportOptions) -> Result<Self, HttpError> {
-        let mut builder = reqwest::Client::builder()
-            .user_agent(opts.user_agent.clone())
-            .timeout(opts.timeout);
-        if let Some(path) = &opts.ca_file {
-            let pem = std::fs::read(path)
-                .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?;
-            let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?;
-            builder = builder.tls_certs_merge(certs);
-        }
-        let client = builder
-            .build()
-            .map_err(|e| HttpError::Setup(e.to_string()))?;
-        Ok(Self { client })
+        let build = |redirects: reqwest::redirect::Policy| {
+            let mut builder = reqwest::Client::builder()
+                .user_agent(opts.user_agent.clone())
+                .timeout(opts.timeout)
+                .redirect(redirects);
+            if let Some(path) = &opts.ca_file {
+                let pem = std::fs::read(path)
+                    .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?;
+                let certs = reqwest::Certificate::from_pem_bundle(&pem)
+                    .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?;
+                builder = builder.tls_certs_merge(certs);
+            }
+            builder.build().map_err(|e| HttpError::Setup(e.to_string()))
+        };
+        Ok(Self {
+            client: build(reqwest::redirect::Policy::default())?,
+            raw: build(reqwest::redirect::Policy::none())?,
+        })
     }
-}
 
-#[async_trait]
-impl HttpTransport for ReqwestTransport {
-    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+    async fn exchange(
+        client: &reqwest::Client,
+        req: HttpRequest,
+        max_bytes: Option<usize>,
+    ) -> Result<HttpResponse, HttpError> {
         let method = match req.method {
             Method::Get => reqwest::Method::GET,
             Method::Post => reqwest::Method::POST,
@@ -141,14 +165,14 @@ impl HttpTransport for ReqwestTransport {
             Method::Patch => reqwest::Method::PATCH,
             Method::Delete => reqwest::Method::DELETE,
         };
-        let mut rb = self.client.request(method, &req.url);
+        let mut rb = client.request(method, &req.url);
         for (k, v) in &req.headers {
             rb = rb.header(k.as_str(), v.as_str());
         }
         if let Some(body) = req.body {
             rb = rb.body(body);
         }
-        let resp = rb
+        let mut resp = rb
             .send()
             .await
             .map_err(|e| HttpError::Transport(e.to_string()))?;
@@ -158,16 +182,43 @@ impl HttpTransport for ReqwestTransport {
             .iter()
             .filter_map(|(k, v)| Some((k.as_str().to_owned(), v.to_str().ok()?.to_owned())))
             .collect();
-        let body = resp
-            .bytes()
-            .await
-            .map_err(|e| HttpError::Transport(e.to_string()))?
-            .to_vec();
+        let transport = |e: reqwest::Error| HttpError::Transport(e.to_string());
+        let body = match max_bytes {
+            None => resp.bytes().await.map_err(transport)?.to_vec(),
+            Some(max) => {
+                if resp.content_length().is_some_and(|n| n > max as u64) {
+                    return Err(too_large(max));
+                }
+                let mut body = Vec::new();
+                while let Some(chunk) = resp.chunk().await.map_err(transport)? {
+                    body.extend_from_slice(&chunk);
+                    if body.len() > max {
+                        return Err(too_large(max));
+                    }
+                }
+                body
+            }
+        };
         Ok(HttpResponse {
             status,
             headers,
             body,
         })
+    }
+}
+
+#[async_trait]
+impl HttpTransport for ReqwestTransport {
+    async fn send(&self, req: HttpRequest) -> Result<HttpResponse, HttpError> {
+        Self::exchange(&self.client, req, None).await
+    }
+
+    async fn send_raw(
+        &self,
+        req: HttpRequest,
+        max_bytes: usize,
+    ) -> Result<HttpResponse, HttpError> {
+        Self::exchange(&self.raw, req, Some(max_bytes)).await
     }
 }
 
@@ -504,6 +555,83 @@ impl CachedClient {
         self.observe(&resp)
     }
 
+    /// GETs an image from `url`, following up to five redirects by hand. The token goes only
+    /// to `hosts.signed_in`; any other hop is sent without it. Bodies are capped at
+    /// [`MAX_IMAGE_BYTES`] and cached by URL, since attachment URLs never change content.
+    pub async fn get_image(
+        &self,
+        url: &str,
+        hosts: &ImageHosts,
+    ) -> Result<FetchedImage, HttpError> {
+        let mut next = url::Url::parse(url).map_err(|e| HttpError::Setup(format!("{url}: {e}")))?;
+        if !hosts.allows(&next) {
+            return Err(HttpError::Setup(format!(
+                "{} is not this account's host",
+                next.host_str().unwrap_or("?")
+            )));
+        }
+        let key = self.cache_key(&format!("image {url}"));
+        if let Some(entry) = self.cache.get(&key)
+            && let Some(img) = FetchedImage::sniffed(entry.body)
+        {
+            return Ok(img);
+        }
+        for _ in 0..=5 {
+            if !matches!(next.scheme(), "https" | "http") {
+                return Err(HttpError::Setup(format!("{next}: not a web address")));
+            }
+            let resp = self.image_hop(next.as_str(), hosts.signs(&next)).await?;
+            if (300..400).contains(&resp.status)
+                && let Some(loc) = resp.header("location")
+            {
+                next = next
+                    .join(loc)
+                    .map_err(|e| HttpError::Decode(format!("redirect {loc}: {e}")))?;
+                continue;
+            }
+            let resp = check(resp)?;
+            let img = FetchedImage::sniffed(resp.body)
+                .ok_or_else(|| HttpError::Decode(format!("{url} is not an image")))?;
+            self.cache.put(
+                &key,
+                CacheEntry {
+                    etag: None,
+                    last_modified: None,
+                    body: img.bytes.clone(),
+                    fetched_at: Utc::now(),
+                },
+            );
+            return Ok(img);
+        }
+        Err(HttpError::Transport(format!("{url}: too many redirects")))
+    }
+
+    async fn image_hop(&self, url: &str, sign: bool) -> Result<HttpResponse, HttpError> {
+        if let Some(until) = self.paused() {
+            return Err(HttpError::RateLimited { until: Some(until) });
+        }
+        let _permit = match &self.limit {
+            Some(s) => Some(
+                s.acquire()
+                    .await
+                    .map_err(|e| HttpError::Transport(e.to_string()))?,
+            ),
+            None => None,
+        };
+        let mut headers = vec![("Accept".to_owned(), "image/*,*/*;q=0.5".to_owned())];
+        if sign {
+            headers.extend(self.auth.header());
+        }
+        let req = HttpRequest {
+            method: Method::Get,
+            url: url.to_owned(),
+            headers,
+            body: None,
+        };
+        let resp = self.transport.send_raw(req, MAX_IMAGE_BYTES).await?;
+        if sign { self.observe(&resp) } else { Ok(resp) }
+    }
+
     fn paused(&self) -> Option<Timestamp> {
         let mut book = self.rate.lock().ok()?;
         match book.paused_until {
@@ -547,6 +675,94 @@ impl CachedClient {
             return Err(HttpError::RateLimited { until });
         }
         Ok(resp.clone())
+    }
+}
+
+/// Images larger than this are refused (10 MB).
+pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
+
+/// Which hosts a provider's images may come from.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImageHosts {
+    /// `host` or `host:port` of the provider's own roots. Only these get the token.
+    pub signed_in: Vec<String>,
+    /// Host suffixes fetched without the token, e.g. `.githubusercontent.com`.
+    pub anonymous: Vec<String>,
+}
+
+impl ImageHosts {
+    /// The hosts of these root URLs, e.g. the API and web roots.
+    pub fn roots(roots: &[&str]) -> Self {
+        Self {
+            signed_in: roots
+                .iter()
+                .filter_map(|r| url::Url::parse(r).ok().as_ref().and_then(authority))
+                .collect(),
+            anonymous: Vec::new(),
+        }
+    }
+
+    pub fn anonymous(mut self, suffix: &str) -> Self {
+        self.anonymous.push(suffix.to_owned());
+        self
+    }
+
+    pub fn signs(&self, url: &url::Url) -> bool {
+        authority(url).is_some_and(|a| self.signed_in.contains(&a))
+    }
+
+    pub fn allows(&self, url: &url::Url) -> bool {
+        let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
+        self.signs(url)
+            || self
+                .anonymous
+                .iter()
+                .any(|s| host.ends_with(s.as_str()) || Some(host.as_str()) == s.strip_prefix('.'))
+    }
+}
+
+/// `host` or `host:port`, lower case, with the scheme's default port left out.
+fn authority(url: &url::Url) -> Option<String> {
+    let host = url.host_str()?.to_ascii_lowercase();
+    Some(match url.port() {
+        Some(p) => format!("{host}:{p}"),
+        None => host,
+    })
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FetchedImage {
+    /// Read from the bytes, not the response header.
+    pub content_type: &'static str,
+    pub bytes: Vec<u8>,
+}
+
+impl FetchedImage {
+    /// `None` unless the bytes are an image (a sign-in page comes back as HTML).
+    pub fn sniffed(bytes: Vec<u8>) -> Option<Self> {
+        let b = bytes.as_slice();
+        let head = String::from_utf8_lossy(&b[..b.len().min(512)]).to_ascii_lowercase();
+        let content_type = if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+            "image/png"
+        } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+            "image/jpeg"
+        } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+            "image/gif"
+        } else if b.len() >= 12 && &b[..4] == b"RIFF" && &b[8..12] == b"WEBP" {
+            "image/webp"
+        } else if b.starts_with(b"BM") {
+            "image/bmp"
+        } else if head.trim_start().starts_with("<svg")
+            || (head.trim_start().starts_with("<?xml") && head.contains("<svg"))
+        {
+            "image/svg+xml"
+        } else {
+            return None;
+        };
+        Some(Self {
+            content_type,
+            bytes,
+        })
     }
 }
 
@@ -997,5 +1213,101 @@ mod tests {
         };
         let s = parse_rate(&r).unwrap();
         assert_eq!((s.remaining, s.limit), (Some(5), Some(600)));
+    }
+
+    fn raw(status: u16, body: &[u8]) -> HttpResponse {
+        HttpResponse {
+            status,
+            headers: Vec::new(),
+            body: body.to_vec(),
+        }
+    }
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\nrest";
+
+    #[tokio::test]
+    async fn images_send_the_token_only_to_the_providers_host() {
+        let fake = FakeTransport::new();
+        let start = "https://git.example.com/user-attachments/assets/a1";
+        let cdn = "https://cdn.example.net/a1.png?sig=x";
+        fake.on(Method::Get, start, with(raw(302, b""), "Location", cdn))
+            .on(Method::Get, cdn, raw(200, PNG));
+        let c = client(fake.clone());
+        let hosts = ImageHosts::roots(&["https://git.example.com"]);
+        let img = c.get_image(start, &hosts).await.unwrap();
+        assert_eq!((img.content_type, img.bytes.as_slice()), ("image/png", PNG));
+        let reqs = fake.requests();
+        assert_eq!(reqs[0].header("authorization"), Some("Bearer t0k"));
+        assert_eq!(
+            reqs[1].header("authorization"),
+            None,
+            "the CDN hop is unsigned"
+        );
+        c.get_image(start, &hosts).await.unwrap();
+        assert_eq!(
+            fake.requests().len(),
+            2,
+            "the second read comes from the cache"
+        );
+    }
+
+    #[tokio::test]
+    async fn images_on_other_hosts_are_refused_without_a_request() {
+        let fake = FakeTransport::new();
+        let c = client(fake.clone());
+        let hosts = ImageHosts::roots(&["https://git.example.com"]).anonymous(".cdn.example.net");
+        for url in [
+            "https://evil.example.org/a.png",
+            "https://git.example.com.evil.example.org/a.png",
+            "https://git.example.com:8443/a.png",
+            "file:///C:/secret.png",
+        ] {
+            assert!(c.get_image(url, &hosts).await.is_err(), "{url}");
+        }
+        assert!(fake.requests().is_empty());
+        let open = "https://img.cdn.example.net/a.png";
+        fake.on(Method::Get, open, raw(200, PNG));
+        c.get_image(open, &hosts).await.unwrap();
+        assert_eq!(fake.requests()[0].header("authorization"), None);
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_page_is_not_an_image_and_is_not_cached() {
+        let fake = FakeTransport::new();
+        let url = "https://git.example.com/_apis/wit/attachments/1";
+        fake.on(
+            Method::Get,
+            url,
+            raw(203, b"<!DOCTYPE html><html>Sign in</html>"),
+        )
+        .on(Method::Get, url, raw(200, PNG));
+        let c = client(fake.clone());
+        let hosts = ImageHosts::roots(&["https://git.example.com/tfs/Coll"]);
+        assert!(c.get_image(url, &hosts).await.is_err());
+        assert!(
+            c.get_image(url, &hosts).await.is_ok(),
+            "the failure was not cached"
+        );
+    }
+
+    #[tokio::test]
+    async fn oversized_images_are_refused() {
+        let fake = FakeTransport::new();
+        let url = "https://git.example.com/big.png";
+        let mut big = PNG.to_vec();
+        big.resize(MAX_IMAGE_BYTES + 1, 0);
+        fake.on(Method::Get, url, raw(200, &big));
+        let c = client(fake);
+        let hosts = ImageHosts::roots(&["https://git.example.com"]);
+        assert!(c.get_image(url, &hosts).await.is_err());
+    }
+
+    #[test]
+    fn sniffs_image_types() {
+        let t = |b: &[u8]| FetchedImage::sniffed(b.to_vec()).map(|i| i.content_type);
+        assert_eq!(t(b"GIF89a.."), Some("image/gif"));
+        assert_eq!(t(b"\xFF\xD8\xFF\xE0"), Some("image/jpeg"));
+        assert_eq!(t(b"<?xml version=\"1.0\"?><svg/>"), Some("image/svg+xml"));
+        assert_eq!(t(b"<html>"), None);
     }
 }

@@ -218,6 +218,9 @@ pub enum Command {
         #[serde(default)]
         fresh: bool,
     },
+    /// An image a PR, issue or work item body shows, fetched with that account's sign-in.
+    #[serde(rename = "image.get")]
+    ImageGet { provider: ProviderId, url: String },
     #[serde(rename = "integration.status")]
     IntegrationStatus,
     #[serde(rename = "integration.test")]
@@ -540,6 +543,11 @@ impl Command {
             false,
         ),
         m(
+            "image.get",
+            "An image in a pull request or work item, from that account's host",
+            false,
+        ),
+        m(
             "integration.status",
             "Health of each connected account",
             false,
@@ -707,6 +715,7 @@ impl Command {
             PrMarkReady { .. } => "pr.mark_ready",
             PrMerge { .. } => "pr.merge",
             WorkItemGet { .. } => "workitem.get",
+            ImageGet { .. } => "image.get",
             IntegrationStatus => "integration.status",
             IntegrationTest { .. } => "integration.test",
             ConfigGet => "config.get",
@@ -843,6 +852,12 @@ pub enum Reply {
     Recent(Vec<RecentItem>),
     Pr(Box<PrDetail>),
     WorkItem(Box<WorkItemDetail>),
+    /// For `image.get`: the raw bytes and the host's content type.
+    Image {
+        #[serde(default)]
+        content_type: Option<String>,
+        bytes: Vec<u8>,
+    },
     Integrations(Vec<IntegrationHealth>),
     Identity(Identity),
     /// The config as JSON; pabrica-config owns its schema.

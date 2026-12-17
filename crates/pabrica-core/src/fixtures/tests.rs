@@ -425,3 +425,34 @@ fn the_fake_engine_summarises_sample_usage_with_row_titles() {
     assert!(s.by_row.iter().any(|g| g.label == "Door schedule editor"));
     assert!(s.by_operation.iter().any(|g| g.label == "Ask Claude"));
 }
+
+#[test]
+fn fake_engine_serves_a_work_item_detail_and_its_inline_image() {
+    let h = FakeEngine::start();
+    let wi = sample::work_item(1234);
+    let d = match h.call_blocking(Command::WorkItemGet { wi, fresh: false }) {
+        Ok(Reply::WorkItem(d)) => d,
+        other => panic!("unexpected {other:?}"),
+    };
+    assert_eq!(d.area.as_deref(), Some("Doors\\Schedules"));
+    assert!(d.links.len() >= 3);
+    let url = d
+        .description_md
+        .split("](")
+        .nth(1)
+        .and_then(|s| s.split(')').next())
+        .unwrap()
+        .to_owned();
+    match h.call_blocking(Command::ImageGet {
+        provider: sample::ado(),
+        url,
+    }) {
+        Ok(Reply::Image { bytes, .. }) => assert!(bytes.starts_with(b"<svg")),
+        other => panic!("unexpected {other:?}"),
+    }
+    let missing = h.call_blocking(Command::WorkItemGet {
+        wi: sample::work_item(9),
+        fresh: false,
+    });
+    assert!(missing.is_err());
+}

@@ -156,7 +156,7 @@ impl Note {
             id: self.id.to_string(),
             author: self.author.username.clone(),
             is_bot: self.author.is_bot(),
-            body_md: self.body.clone(),
+            body_md: absolute_uploads(&self.body, mr_url),
             created_at: self.created_at,
             url: Some(self.url(mr_url)),
         }
@@ -406,9 +406,65 @@ pub fn pr_from_url(provider: &ProviderId, base_url: &str, url: &str) -> Option<P
     })
 }
 
+/// GitLab writes uploads as `/uploads/<secret>/<file>`, relative to the project.
+pub fn absolute_uploads(md: &str, mr_url: &str) -> String {
+    match mr_url.split_once("/-/merge_requests/") {
+        Some((project, _)) => md.replace("](/uploads/", &format!("]({project}/uploads/")),
+        None => md.to_owned(),
+    }
+}
+
+/// A project upload's web URL as its API URL, which takes the token:
+/// `{base}/group/p/uploads/s/f.png` is `{base}/api/v4/projects/group%2Fp/uploads/s/f.png`.
+pub fn upload_api_url(base_url: &str, url: &str) -> Option<String> {
+    let base = base_url.trim_end_matches('/');
+    let tail = url.strip_prefix(base)?.strip_prefix('/')?;
+    let (project, file) = tail.split_once("/uploads/")?;
+    let id = match project.strip_prefix("-/project/") {
+        Some(id) => id.to_owned(),
+        None => encode_path(project.trim_end_matches("/-")),
+    };
+    (!id.is_empty() && file.split('/').count() == 2)
+        .then(|| format!("{base}/api/v4/projects/{id}/uploads/{file}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uploads_become_absolute_then_api_urls() {
+        let mr = "https://gitlab.example.com/doors/web/-/merge_requests/7";
+        assert_eq!(
+            absolute_uploads("see ![a](/uploads/ab12/a.png)", mr),
+            "see ![a](https://gitlab.example.com/doors/web/uploads/ab12/a.png)"
+        );
+        let base = "https://gitlab.example.com";
+        assert_eq!(
+            upload_api_url(
+                base,
+                "https://gitlab.example.com/doors/web/uploads/ab12/a.png"
+            )
+            .as_deref(),
+            Some("https://gitlab.example.com/api/v4/projects/doors%2Fweb/uploads/ab12/a.png")
+        );
+        assert_eq!(
+            upload_api_url(
+                base,
+                "https://gitlab.example.com/-/project/42/uploads/ab12/a.png"
+            )
+            .as_deref(),
+            Some("https://gitlab.example.com/api/v4/projects/42/uploads/ab12/a.png")
+        );
+        assert_eq!(
+            upload_api_url(base, "https://gitlab.example.com/doors/web/a.png"),
+            None
+        );
+        assert_eq!(
+            upload_api_url(base, "https://other.example.com/x/uploads/s/a.png"),
+            None
+        );
+    }
 
     #[test]
     fn nested_group_paths_parse_and_encode() {

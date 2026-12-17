@@ -567,3 +567,31 @@ fn search_url_on_the_cloud_and_old_servers() {
             .ends_with("api-version=5.0-preview.1")
     );
 }
+
+#[tokio::test]
+async fn attachment_images_are_fetched_with_the_pat_from_the_collection_host_only() {
+    let fake = FakeTransport::new();
+    let url = format!("{BASE}/_apis/wit/attachments/0d5e7a10?fileName=plan.png");
+    fake.on(
+        Method::Get,
+        &url,
+        HttpResponse {
+            status: 200,
+            headers: vec![],
+            body: b"\x89PNG\r\n\x1a\nbody".to_vec(),
+        },
+    );
+    let p = provider(&fake);
+    let img = p.fetch_image(&url).await.unwrap();
+    assert_eq!(img.content_type, "image/png");
+    let auth = fake.requests()[0]
+        .header("authorization")
+        .map(str::to_owned);
+    assert!(auth.is_some_and(|a| a.starts_with("Basic ")));
+    assert!(
+        p.fetch_image("https://elsewhere.example.org/a.png")
+            .await
+            .is_err()
+    );
+    assert_eq!(fake.requests().len(), 1);
+}

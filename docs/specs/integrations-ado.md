@@ -60,7 +60,7 @@ pub struct WorkItemDetail {
 ```
 
 - **Auth**: a personal access token (PAT) sent as HTTP Basic with an empty user name. It lives in the keyring. It needs work item read scope.
-- **HTML to markdown**: ADO stores rich text as HTML. The provider converts it once and caches the markdown. Inline images are downloaded to the attachments folder with the PAT, because the UI cannot fetch them.
+- **HTML to markdown**: ADO stores rich text as HTML. The provider converts it once and caches the markdown. Inline images keep their attachment URLs; the detail pane loads them through `image.get`, which fetches them with the PAT (see Status).
 - **Identity**: `identity()` reads the connection data endpoint so "assigned to me" and mention detection know who you are.
 - **Read-only**: the provider writes nothing to ADO in version 1. Agents that need to update a work item use their own tools.
 
@@ -98,4 +98,7 @@ pub struct WorkItemDetail {
 
 - **2026-12-17**: area and links on the core detail, 5.0 comments, work item search. Tests: `api_5_0_reads_the_revision_keyed_comments`, `comments_preview_follows_the_api_version`, `search_uses_the_work_item_search_api_when_there_is_one`, `search_falls_back_to_wiql_while_the_index_builds`, `search_url_on_the_cloud_and_old_servers`.
 
-**Left**: inline images are not downloaded to the attachments folder. The UI (S10) can show `area` and `links` from `WorkItemDetail`.
+- **Inline images (2026-12-17)**: `Provider::fetch_image(url)` reads `_apis/wit/attachments/...` with the PAT through `CachedClient::get_image`. Only the collection's host gets the PAT; other hosts are refused before any request. The UI loads them through the `image.get` command (see `integrations-github.md`). Test: `attachment_images_are_fetched_with_the_pat_from_the_collection_host_only`.
+- **Fake engine**: `workitem.get` answers from `fixtures::sample::work_item_detail` (area path, four links, an inline image served by `image.get`). `PABRICA_UI_DEMO=workitem:1234` opens it in the detail pane.
+
+**Left**: the engine (S8) must answer `image.get` (see `integrations-github.md`).

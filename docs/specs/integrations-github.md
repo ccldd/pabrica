@@ -135,3 +135,11 @@ A personal access token per account, stored in the keyring (see `config-and-secr
 - AC 6: the engine (S8) must call `act` only from `PrMarkReady` / `PrMerge` commands.
 - The engine (S8) must call `refresh_pr` for `pr.refresh`, send the events as a poll update, then call `pr_detail(pr, true)` for the pane.
 - **Unreadable issues (review 2 finding 7):** an issue is marked seen only after its comments are read; one that fails to read is logged and skipped, never failing the round. Test: `an_unreadable_issue_is_skipped_and_not_marked_seen`.
+- **Inline images (2026-12-17):** bodies and comments show their images instead of broken links. Tests: the `images_*`, `a_sign_in_page_*`, `oversized_images_are_refused` and `sniffs_image_types` tests in `http.rs`.
+  - **`Provider::fetch_image(url) -> FetchedImage`** (`content_type`, `bytes`). The default is `Unsupported`.
+  - **`CachedClient::get_image(url, &ImageHosts)`** follows up to five redirects by hand. The token goes only to `ImageHosts::signed_in` (the provider's own `host[:port]`); every other hop is sent without it. A URL whose first host is not the provider's is refused before any request.
+  - **Limits**: bodies over `MAX_IMAGE_BYTES` (10 MB) are refused, by `Content-Length` and while streaming. The type is read from the bytes, so a sign-in page (HTML) is never taken for an image.
+  - **Cache**: a good image is kept in the HTTP cache under `image <url>` and served without a request after that. Upload URLs never change content.
+  - **GitHub**: API and web hosts are signed in. On github.com, `*.githubusercontent.com` (the image CDN) is fetched without the token.
+  - **UI**: `markdown::RemoteImages` is the PR and work item panes' `image_source`. Web URLs load through the `image.get` command as a gpui `Asset`; other sources are untouched.
+- **Left (engine, S8):** answer `Command::ImageGet { provider, url }` by calling that provider's `fetch_image(&url)` in a spawned task, like `workitem.get`, and reply `Reply::Image { content_type: Some(img.content_type.into()), bytes: img.bytes }`. An unknown provider is `not_found`.

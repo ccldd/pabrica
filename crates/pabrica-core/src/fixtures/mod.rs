@@ -729,6 +729,23 @@ impl FakeState {
                 self.board_filter = filter;
                 (Reply::Ok, vec![])
             }
+            WorkItemGet { wi, .. } => {
+                let snap = self
+                    .work_items
+                    .iter()
+                    .find(|w| w.wi == wi)
+                    .ok_or_else(|| EngineError::not_found(format!("work item {}", wi.id)))?;
+                let detail = sample::work_item_detail(snap.clone(), now);
+                (Reply::WorkItem(Box::new(detail)), vec![])
+            }
+            ImageGet { url, .. } if url.starts_with(sample::IMAGE_BASE) => (
+                Reply::Image {
+                    content_type: Some("image/svg+xml".into()),
+                    bytes: sample::IMAGE_SVG.as_bytes().to_vec(),
+                },
+                vec![],
+            ),
+            ImageGet { url, .. } => return Err(EngineError::not_found(url)),
             Version => (
                 Reply::Version(VersionInfo {
                     version: env!("CARGO_PKG_VERSION").into(),

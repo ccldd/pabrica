@@ -43,16 +43,27 @@ pub(super) fn markdown(
     text: &str,
     cx: &Context<DetailPane>,
 ) -> AnyElement {
+    markdown_with(id, text, None, cx)
+}
+
+/// Markdown whose web images load through `images` (a PR, issue or work item body).
+pub(super) fn markdown_with(
+    id: impl Into<SharedString>,
+    text: &str,
+    images: Option<&crate::markdown::RemoteImages>,
+    cx: &Context<DetailPane>,
+) -> AnyElement {
     if text.trim().is_empty() {
-        div()
+        return div()
             .text_sm()
             .text_color(cx.theme().muted_foreground)
             .child("Nothing written yet.")
-            .into_any_element()
-    } else {
-        TextView::markdown(id.into(), text.to_owned())
-            .selectable(true)
-            .into_any_element()
+            .into_any_element();
+    }
+    let view = TextView::markdown(id.into(), text.to_owned()).selectable(true);
+    match images {
+        Some(i) => view.image_source(i.resolver()).into_any_element(),
+        None => view.into_any_element(),
     }
 }
 
