@@ -524,6 +524,16 @@ A work item's detail, from cache unless fresh. Read-only.
 pabrica api workitem.get '{"fresh":true,"wi":{"id":1234,"project":"Doors","provider":"ado:work"}}'
 ```
 
+### image
+
+#### `image.get`
+
+An image in a pull request or work item, from that account's host. Read-only.
+
+```sh
+pabrica api image.get '{"provider":"ado:work","url":"https://tfs.example.com/tfs/DefaultCollection/_apis/wit/attachments/0d5e7a10-1234?fileName=schedule.png"}'
+```
+
 ### integration
 
 #### `integration.status`
