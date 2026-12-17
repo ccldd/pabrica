@@ -287,3 +287,14 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Decisions (agent): `config.patch`/`terminal.*` refused for agent sessions only (scripts and allowed chat changes still work); chat summary built locally, no extra Claude turn; roster `count` capped at 10.
 - **Verified by me:** fmt clean, **576 tests pass, 0 fail**, clippy 0 warnings, tree clean.
 - Spawned **final follow-up (opus)**: check an agent can't dodge session binding by clearing/overriding `PABRICA_SESSION_ID`; REVIEW-2 9, 10 and the finding-4 race; chat notice on compaction.
+
+## 2026-12-17 13:05 — HANDOVER (batch 4–5 done)
+- **Final follow-up (opus) done**, commits 1fdf1fe…c3724e4: per-session `PABRICA_SESSION_TOKEN` (random, memory only); the engine refuses a session id with no or a wrong token; every way of dropping or swapping the identity (`VAR= …`, `env -u/-i`, `unset`, `export`, heredoc, `sh -c`, writing to the pipe) is never auto-approved. REVIEW-2 4 (race), 9 (usage after resume), 10 (board filter moved to the store) fixed; chat shows a notice when it moves to a fresh session.
+- **Verified by me:** fmt clean, **580 tests pass, 0 fail**, clippy 0 warnings, tree clean. Live on the real app: a fake session with no token → `forbidden`; wrong token → `forbidden`; plain client → ok.
+- **All findings closed** in REVIEW.md (26/26) and REVIEW-2.md except: none open as bugs; known limits below.
+- **Known limits (not bugs, documented in specs):**
+  - A trusted agent with a pre-allowed command (e.g. `npm test`) can run its own code, so a call from it arrives with no session id, as a plain client. That is no more than the allowed command already gives; merge/approve stay window-only and untrusted sessions never get allowed tools. Closing it needs a parent-process check on the server.
+  - Usage baseline is in memory: a restart mid-session may count a resumed session's earlier usage once.
+  - If the PR detail fetch fails at launch, a PR row falls back to a new `pabrica/<slug>` branch.
+- **Still blocked on the user:** CI needs `gh auth refresh -h github.com -s workflow --user ccldd`, then `git mv .github/ci.yml.pending .github/workflows/ci.yml` and push.
+- **Next if resumed:** parent-process check for socket callers; persist the usage baseline; a second live E2E run covering branch push, allowed tools, agent pool and snooze; ADO inline images.
