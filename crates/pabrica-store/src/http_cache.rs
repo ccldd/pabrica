@@ -16,6 +16,12 @@ pub struct CacheEntry {
     pub fetched_at: Timestamp,
 }
 
+/// Cache keys of fetched images start with this, so they can be capped apart from API bodies.
+pub const IMAGE_KEY_PREFIX: &str = "image ";
+
+/// The most bytes of images the cache keeps (200 MB).
+pub const IMAGE_CACHE_BYTES: i64 = 200 * 1024 * 1024;
+
 /// Errors are logged, not returned: a cache miss is always a safe answer.
 pub trait HttpCache: Send + Sync {
     fn get(&self, key: &str) -> Option<CacheEntry>;
@@ -47,7 +53,14 @@ impl Store {
         })
     }
 
+    /// Stores an entry. Images (keys starting [`IMAGE_KEY_PREFIX`]) are capped at
+    /// [`IMAGE_CACHE_BYTES`] in all, least recently used out first.
     pub fn cache_put(&self, key: &str, e: &CacheEntry) -> Result<(), StoreError> {
+        self.cache_put_capped(key, e, IMAGE_CACHE_BYTES)
+    }
+
+    /// [`cache_put`](Self::cache_put) with the image cap given.
+    pub fn cache_put_capped(&self, key: &str, e: &CacheEntry, cap: i64) -> Result<(), StoreError> {
         self.write(|tx| {
             tx.prepare_cached(
                 "INSERT INTO http_cache(key, etag, last_modified, body, fetched_at, used_at)
@@ -64,6 +77,23 @@ impl Store {
                 e.fetched_at,
                 ms(Utc::now()),
             ))?;
+            if key.starts_with(IMAGE_KEY_PREFIX) {
+                // Keeps the newest images that fit in `cap`; the one just stored goes last.
+                tx.prepare_cached(
+                    "DELETE FROM http_cache WHERE key IN (
+                       SELECT key FROM (
+                         SELECT key, SUM(length(body)) OVER (
+                           ORDER BY key = ?1 DESC, used_at DESC, key) AS running
+                         FROM http_cache WHERE substr(key, 1, ?2) = ?3)
+                       WHERE running > ?4)",
+                )?
+                .execute((
+                    key,
+                    IMAGE_KEY_PREFIX.len() as i64,
+                    IMAGE_KEY_PREFIX,
+                    cap,
+                ))?;
+            }
             Ok(())
         })
     }

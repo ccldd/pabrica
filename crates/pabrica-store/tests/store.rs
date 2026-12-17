@@ -853,6 +853,34 @@ fn clear_history_before_a_date() {
 // ---- HTTP cache and upkeep ----
 
 #[test]
+fn images_in_the_cache_are_capped_least_recently_used_first() {
+    let s = store();
+    let img = |n: usize| CacheEntry {
+        etag: None,
+        last_modified: None,
+        body: vec![0; n],
+        fetched_at: Utc::now(),
+    };
+    let key = |k: &str| format!("{}{k}", pabrica_store::IMAGE_KEY_PREFIX);
+    s.cache_put("api body", &img(500)).unwrap();
+    s.cache_put_capped(&key("a"), &img(40), 100).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    s.cache_put_capped(&key("b"), &img(40), 100).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    // Reading `a` makes `b` the least recently used.
+    assert!(s.cache_get(&key("a")).unwrap().is_some());
+    std::thread::sleep(std::time::Duration::from_millis(5));
+    s.cache_put_capped(&key("c"), &img(40), 100).unwrap();
+    assert!(s.cache_get(&key("b")).unwrap().is_none(), "b went first");
+    assert!(s.cache_get(&key("a")).unwrap().is_some());
+    assert!(s.cache_get(&key("c")).unwrap().is_some());
+    assert!(
+        s.cache_get("api body").unwrap().is_some(),
+        "API bodies are not counted"
+    );
+}
+
+#[test]
 fn http_cache_hit_and_miss() {
     let s = store();
     let cache: &dyn HttpCache = &s;

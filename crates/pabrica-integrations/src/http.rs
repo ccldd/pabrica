@@ -564,21 +564,29 @@ impl CachedClient {
         hosts: &ImageHosts,
     ) -> Result<FetchedImage, HttpError> {
         let mut next = url::Url::parse(url).map_err(|e| HttpError::Setup(format!("{url}: {e}")))?;
+        let refuse = |u: &url::Url| {
+            HttpError::Setup(format!("{u} is not an image route on this account's hosts"))
+        };
         if !hosts.allows(&next) {
-            return Err(HttpError::Setup(format!(
-                "{} is not this account's host",
-                next.host_str().unwrap_or("?")
-            )));
+            return Err(refuse(&next));
         }
-        let key = self.cache_key(&format!("image {url}"));
-        if let Some(entry) = self.cache.get(&key)
-            && let Some(img) = FetchedImage::sniffed(entry.body)
-        {
+        let key = format!("{}{}", pabrica_store::IMAGE_KEY_PREFIX, self.cache_key(url));
+        let cache = self.cache.clone();
+        let k = key.clone();
+        let hit = tokio::task::spawn_blocking(move || cache.get(&k))
+            .await
+            .ok()
+            .flatten();
+        if let Some(img) = hit.and_then(|e| FetchedImage::sniffed(e.body)) {
             return Ok(img);
         }
         for _ in 0..=5 {
             if !matches!(next.scheme(), "https" | "http") {
                 return Err(HttpError::Setup(format!("{next}: not a web address")));
+            }
+            // Every redirect hop too, so an open redirect cannot reach other hosts.
+            if !hosts.allows(&next) {
+                return Err(refuse(&next));
             }
             let resp = self.image_hop(next.as_str(), hosts.signs(&next)).await?;
             if (300..400).contains(&resp.status)
@@ -592,8 +600,8 @@ impl CachedClient {
             let resp = check(resp)?;
             let img = FetchedImage::sniffed(resp.body)
                 .ok_or_else(|| HttpError::Decode(format!("{url} is not an image")))?;
-            self.cache.put(
-                &key,
+            let (cache, entry) = (
+                self.cache.clone(),
                 CacheEntry {
                     etag: None,
                     last_modified: None,
@@ -601,6 +609,7 @@ impl CachedClient {
                     fetched_at: Utc::now(),
                 },
             );
+            let _ = tokio::task::spawn_blocking(move || cache.put(&key, entry)).await;
             return Ok(img);
         }
         Err(HttpError::Transport(format!("{url}: too many redirects")))
@@ -684,21 +693,89 @@ pub const MAX_IMAGE_BYTES: usize = 10 * 1024 * 1024;
 /// Which hosts a provider's images may come from.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImageHosts {
-    /// `host` or `host:port` of the provider's own roots. Only these get the token.
-    pub signed_in: Vec<String>,
+    /// The provider's own roots. Only these get the token, and only over their own scheme.
+    pub signed_in: Vec<Root>,
     /// Host suffixes fetched without the token, e.g. `.githubusercontent.com`.
     pub anonymous: Vec<String>,
+    /// The paths on a signed-in host that may be fetched.
+    pub routes: ImageRoutes,
+}
+
+/// A provider root: its origin (`https://host[:port]`), `host[:port]` and path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+    origin: String,
+    authority: String,
+    path: String,
+}
+
+/// The upload and attachment routes a provider serves images from (review 3, finding 4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ImageRoutes {
+    /// Any path. Only for tests.
+    #[default]
+    Any,
+    /// `/user-attachments/assets/<id>`, `/user-attachments/files/<id>/<name>` and
+    /// `/<owner>/<repo>/assets/<user>/<id>`.
+    GitHub,
+    /// `<project>/uploads/<hex>/<file>`, `-/project/<id>/uploads/...` or the API's
+    /// `api/v4/projects/<id>/uploads/...`.
+    GitLab,
+    /// `.../_apis/wit/attachments/<id>[/<name>]`.
+    Ado,
+}
+
+impl ImageRoutes {
+    /// True when `path`, relative to the provider root, is one of these routes.
+    pub fn allows(self, path: &str) -> bool {
+        let s: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        match self {
+            ImageRoutes::Any => true,
+            ImageRoutes::GitHub => matches!(
+                s.as_slice(),
+                ["user-attachments", "assets", _]
+                    | ["user-attachments", "files", _, _]
+                    | [_, _, "assets", _, _]
+            ),
+            ImageRoutes::GitLab => {
+                let n = s.len();
+                if n < 4
+                    || s[n - 3] != "uploads"
+                    || !s[n - 2].bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return false;
+                }
+                match &s[..n - 3] {
+                    ["api", "v4", "projects", _] | ["-", "project", _] => true,
+                    // A project path: no `-` routes (blob, raw) and not the API.
+                    p => p.first() != Some(&"api") && !p.contains(&"-"),
+                }
+            }
+            ImageRoutes::Ado => s
+                .windows(3)
+                .position(|w| w == ["_apis", "wit", "attachments"])
+                .is_some_and(|i| matches!(s.len() - i, 4 | 5)),
+        }
+    }
 }
 
 impl ImageHosts {
-    /// The hosts of these root URLs, e.g. the API and web roots.
+    /// These root URLs, e.g. the API and web roots.
     pub fn roots(roots: &[&str]) -> Self {
         Self {
             signed_in: roots
                 .iter()
-                .filter_map(|r| url::Url::parse(r).ok().as_ref().and_then(authority))
+                .filter_map(|r| url::Url::parse(r).ok())
+                .filter_map(|u| {
+                    Some(Root {
+                        origin: u.origin().ascii_serialization(),
+                        authority: authority(&u)?,
+                        path: u.path().trim_end_matches('/').to_owned(),
+                    })
+                })
                 .collect(),
             anonymous: Vec::new(),
+            routes: ImageRoutes::Any,
         }
     }
 
@@ -707,13 +784,33 @@ impl ImageHosts {
         self
     }
 
+    pub fn routes(mut self, routes: ImageRoutes) -> Self {
+        self.routes = routes;
+        self
+    }
+
+    /// The root on `url`'s host and port, if `url`'s path is one of the image routes.
+    fn root_of(&self, url: &url::Url) -> Option<&Root> {
+        let a = authority(url)?;
+        self.signed_in.iter().find(|r| {
+            r.authority == a
+                && self.routes.allows(
+                    url.path()
+                        .strip_prefix(r.path.as_str())
+                        .unwrap_or(url.path()),
+                )
+        })
+    }
+
+    /// The token goes only to a root's own scheme too: never over `http` to an `https` root.
     pub fn signs(&self, url: &url::Url) -> bool {
-        authority(url).is_some_and(|a| self.signed_in.contains(&a))
+        self.root_of(url)
+            .is_some_and(|r| r.origin == url.origin().ascii_serialization())
     }
 
     pub fn allows(&self, url: &url::Url) -> bool {
         let host = url.host_str().unwrap_or_default().to_ascii_lowercase();
-        self.signs(url)
+        self.root_of(url).is_some()
             || self
                 .anonymous
                 .iter()
@@ -1233,7 +1330,7 @@ mod tests {
         fake.on(Method::Get, start, with(raw(302, b""), "Location", cdn))
             .on(Method::Get, cdn, raw(200, PNG));
         let c = client(fake.clone());
-        let hosts = ImageHosts::roots(&["https://git.example.com"]);
+        let hosts = ImageHosts::roots(&["https://git.example.com"]).anonymous(".cdn.example.net");
         let img = c.get_image(start, &hosts).await.unwrap();
         assert_eq!((img.content_type, img.bytes.as_slice()), ("image/png", PNG));
         let reqs = fake.requests();
@@ -1269,6 +1366,105 @@ mod tests {
         fake.on(Method::Get, open, raw(200, PNG));
         c.get_image(open, &hosts).await.unwrap();
         assert_eq!(fake.requests()[0].header("authorization"), None);
+    }
+
+    #[tokio::test]
+    async fn the_token_never_goes_over_plain_http() {
+        let fake = FakeTransport::new();
+        let plain = "http://git.example.com/user-attachments/assets/a1";
+        let start = "https://git.example.com/user-attachments/assets/a2";
+        let down = "http://git.example.com/user-attachments/assets/a3";
+        fake.on(Method::Get, plain, raw(200, PNG))
+            .on(Method::Get, start, with(raw(302, b""), "Location", down))
+            .on(Method::Get, down, raw(200, PNG));
+        let c = client(fake.clone());
+        let hosts = ImageHosts::roots(&["https://git.example.com"]);
+        c.get_image(plain, &hosts).await.unwrap();
+        c.get_image(start, &hosts).await.unwrap();
+        let reqs = fake.requests();
+        let auth: Vec<_> = reqs.iter().map(|r| r.header("authorization")).collect();
+        assert_eq!(auth, [None, Some("Bearer t0k"), None]);
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_another_host_is_refused() {
+        let fake = FakeTransport::new();
+        let start = "https://git.example.com/user-attachments/assets/a1";
+        fake.on(
+            Method::Get,
+            start,
+            with(raw(302, b""), "Location", "http://127.0.0.1:8080/admin"),
+        );
+        let c = client(fake.clone());
+        let hosts = ImageHosts::roots(&["https://git.example.com"]);
+        assert!(c.get_image(start, &hosts).await.is_err());
+        assert_eq!(fake.requests().len(), 1, "the redirect was not followed");
+    }
+
+    #[test]
+    fn only_upload_and_attachment_routes_are_fetched() {
+        let gh = ImageHosts::roots(&["https://github.com"]).routes(ImageRoutes::GitHub);
+        let gl = ImageHosts::roots(&["https://gitlab.example.com/gl"]).routes(ImageRoutes::GitLab);
+        let ado = ImageHosts::roots(&["https://ado.example.com/tfs/Coll"]).routes(ImageRoutes::Ado);
+        let ok = |h: &ImageHosts, u: &str| h.allows(&url::Url::parse(u).unwrap());
+        for (h, u, want) in [
+            (&gh, "https://github.com/user-attachments/assets/0f1e", true),
+            (
+                &gh,
+                "https://github.com/user-attachments/files/12/a.png",
+                true,
+            ),
+            (&gh, "https://github.com/me/app/assets/1/0f1e", true),
+            (&gh, "https://github.com/me/secret/raw/main/x.svg", false),
+            (&gh, "https://github.com/u/a.png", false),
+            (
+                &gl,
+                "https://gitlab.example.com/gl/doors/web/uploads/ab12/a.png",
+                true,
+            ),
+            (
+                &gl,
+                "https://gitlab.example.com/gl/-/project/4/uploads/ab12/a.png",
+                true,
+            ),
+            (
+                &gl,
+                "https://gitlab.example.com/gl/api/v4/projects/4/uploads/ab12/a.png",
+                true,
+            ),
+            (
+                &gl,
+                "https://gitlab.example.com/gl/api/v4/projects/secret%2Fapp/repository/files/x.svg/raw",
+                false,
+            ),
+            (
+                &gl,
+                "https://gitlab.example.com/gl/a/b/-/raw/main/uploads/ab12/x.svg",
+                false,
+            ),
+            (
+                &gl,
+                "https://gitlab.example.com/gl/api/v4/projects/4/repository/uploads/ab/x",
+                false,
+            ),
+            (
+                &ado,
+                "https://ado.example.com/tfs/Coll/_apis/wit/attachments/9f",
+                true,
+            ),
+            (
+                &ado,
+                "https://ado.example.com/tfs/Coll/P/_apis/wit/attachments/9f/a.png",
+                true,
+            ),
+            (
+                &ado,
+                "https://ado.example.com/tfs/Coll/_apis/git/repositories/r/items",
+                false,
+            ),
+        ] {
+            assert_eq!(ok(h, u), want, "{u}");
+        }
     }
 
     #[tokio::test]

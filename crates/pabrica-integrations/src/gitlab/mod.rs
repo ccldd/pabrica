@@ -782,7 +782,8 @@ impl Provider for GitlabProvider {
 
     /// Project uploads are read through the API route, which accepts the token.
     async fn fetch_image(&self, url: &str) -> Result<crate::http::FetchedImage, ProviderError> {
-        let hosts = crate::http::ImageHosts::roots(&[&self.cfg.base_url]);
+        let hosts = crate::http::ImageHosts::roots(&[&self.cfg.base_url])
+            .routes(crate::http::ImageRoutes::GitLab);
         let target = rest::upload_api_url(&self.cfg.base_url, url);
         Ok(self
             .client

@@ -15,6 +15,6 @@ mod usage;
 
 pub use api::{StoreApi, StoreError};
 pub use board::{BoardData, agent_target};
-pub use http_cache::{CacheEntry, HttpCache};
+pub use http_cache::{CacheEntry, HttpCache, IMAGE_CACHE_BYTES, IMAGE_KEY_PREFIX};
 pub use migrations::SCHEMA_VERSION;
 pub use sqlite::{PruneReport, Retention, Store};

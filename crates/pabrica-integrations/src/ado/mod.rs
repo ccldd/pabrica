@@ -761,7 +761,8 @@ impl Provider for AdoProvider {
 
     /// Attachments (`_apis/wit/attachments/...`) need the PAT; only the collection's host gets it.
     async fn fetch_image(&self, url: &str) -> Result<crate::http::FetchedImage, ProviderError> {
-        let hosts = crate::http::ImageHosts::roots(&[&self.cfg.base_url]);
+        let hosts = crate::http::ImageHosts::roots(&[&self.cfg.base_url])
+            .routes(crate::http::ImageRoutes::Ado);
         Ok(self.client.get_image(url, &hosts).await?)
     }
 }

@@ -786,7 +786,8 @@ impl Provider for GithubProvider {
     /// Uploads live on the web host (`/user-attachments/...`) and redirect to GitHub's image
     /// CDN; the CDN hop and `*.githubusercontent.com` are fetched without the token.
     async fn fetch_image(&self, url: &str) -> Result<crate::http::FetchedImage, ProviderError> {
-        let mut hosts = crate::http::ImageHosts::roots(&[&self.cfg.api_base, &self.cfg.web_base]);
+        let mut hosts = crate::http::ImageHosts::roots(&[&self.cfg.api_base, &self.cfg.web_base])
+            .routes(crate::http::ImageRoutes::GitHub);
         if self.cfg.web_base == "https://github.com" {
             hosts = hosts.anonymous(".githubusercontent.com");
         }
