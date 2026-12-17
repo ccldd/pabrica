@@ -7,18 +7,16 @@ use gpui::{
 };
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Input, InputState};
+use gpui_component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_component::spinner::Spinner;
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 use pabrica_core::{AgentId, Phase, RowView, SessionState, TaskId, TaskStatus, TaskView};
 
 use super::keys::{self, *};
-use super::nav::{Chip, Column, Dir, Sel, initials};
+use super::nav::{COL_MINS, COL_WEIGHTS, Chip, Column, Dir, Sel, initials};
 use super::{BoardView, FormKind};
 use crate::detail::remote_chip_text;
 use crate::theme::status_color;
-
-const ROW_HEADER_W: f32 = 300.0;
-const COL_MIN_W: f32 = 190.0;
 
 /// Pipeline phases shown on the stepper; Proposed and Complete are its ends.
 const STEPS: [Phase; 6] = [
@@ -231,19 +229,13 @@ fn form_bar(
 
 fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
     let theme = cx.theme().clone();
-    let mut header = h_flex().border_b_1().border_color(theme.border).child(
-        div()
-            .w(px(ROW_HEADER_W))
-            .flex_none()
-            .p_2()
-            .text_sm()
-            .child("Work"),
-    );
-    for col in Column::ALL {
+    let mut header = h_flex()
+        .border_b_1()
+        .border_color(theme.border)
+        .child(column(0, div()).p_2().text_sm().child("Work"));
+    for (i, col) in Column::ALL.into_iter().enumerate() {
         header = header.child(
-            div()
-                .flex_1()
-                .min_w(px(COL_MIN_W))
+            column(i + 1, div())
                 .p_2()
                 .text_sm()
                 .text_color(theme.muted_foreground)
@@ -303,109 +295,155 @@ fn grid(this: &BoardView, cx: &mut Context<BoardView>) -> impl IntoElement {
         .flex_1()
         .min_h_0()
         .child(
-            div()
-                .id("board-grid")
-                .key_context(keys::CONTEXT)
-                .track_focus(&this.focus)
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
-                )
-                .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.step(Dir::Up, cx)))
-                .on_action(cx.listener(|this, _: &SelectDown, _, cx| this.step(Dir::Down, cx)))
-                .on_action(cx.listener(|this, _: &SelectLeft, _, cx| this.step(Dir::Left, cx)))
-                .on_action(cx.listener(|this, _: &SelectRight, _, cx| this.step(Dir::Right, cx)))
-                .on_action(cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)))
-                .on_action(cx.listener(|this, _: &CloseDetail, _, cx| this.close_detail(cx)))
-                .on_action(cx.listener(|this, _: &NewRow, window, cx| {
-                    this.open_form(FormKind::Row, window, cx)
-                }))
-                .on_action(cx.listener(|this, _: &NewTask, window, cx| {
-                    if let Some(row) = this.selected_row() {
-                        this.open_form(FormKind::Task(row), window, cx)
-                    }
-                }))
-                .on_action(cx.listener(|this, _: &CloseTask, _, cx| this.close_task(cx)))
-                .on_action(cx.listener(|this, _: &ReopenTask, _, cx| this.reopen(cx)))
-                .on_action(cx.listener(|this, _: &StartTask, _, cx| this.start_task(cx)))
-                .on_action(cx.listener(|this, _: &Reassign, _, cx| this.reassign(cx)))
-                .on_action(cx.listener(|this, _: &ToggleHold, _, cx| this.toggle_hold(None, cx)))
-                .on_action(cx.listener(|this, _: &SplitRow, _, cx| this.split(cx)))
-                .on_action(cx.listener(|this, _: &MoveRowUp, _, cx| this.move_row(None, true, cx)))
-                .on_action(
-                    cx.listener(|this, _: &MoveRowDown, _, cx| this.move_row(None, false, cx)),
-                )
-                .on_action(cx.listener(|this, _: &MoveTaskUp, _, cx| this.move_task(true, cx)))
-                .on_action(cx.listener(|this, _: &MoveTaskDown, _, cx| this.move_task(false, cx)))
-                .on_action(
-                    cx.listener(|this, _: &ToggleClosed, _, cx| this.toggle_closed(None, cx)),
-                )
-                .on_action(cx.listener(|this, _: &OpenInBrowser, _, cx| this.open_in_browser(cx)))
-                .on_action(cx.listener(|this, _: &RefreshPr, _, cx| this.refresh_pr(cx)))
-                .on_action(cx.listener(|this, _: &OpenShell, window, cx| {
-                    if this.detail.is_none() {
-                        this.open_selected(cx);
-                    }
-                    this.with_detail(cx, |d, cx| d.open_shell(window, cx))
-                }))
-                .on_action(cx.listener(|this, _: &NextTab, _, cx| {
-                    this.with_detail(cx, |d, cx| d.step_tab(true, cx))
-                }))
-                .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
-                    this.with_detail(cx, |d, cx| d.step_tab(false, cx))
-                }))
-                .on_action(cx.listener(|this, _: &FocusReply, window, cx| {
-                    if this.detail.is_none() && matches!(this.sel, Some(Sel::Task(_))) {
-                        this.open_selected(cx);
-                    }
-                    this.with_detail(cx, |d, cx| d.focus_reply(window, cx))
-                }))
-                .on_action(cx.listener(|this, _: &Allow, _, cx| {
-                    this.with_detail(cx, |d, cx| d.answer_permission(true, cx))
-                }))
-                .on_action(cx.listener(|this, _: &Deny, _, cx| {
-                    this.with_detail(cx, |d, cx| d.answer_permission(false, cx))
-                }))
-                .on_action(cx.listener(|this, _: &FilterAssignedToMe, _, cx| {
-                    this.toggle_chip(Chip::AssignedToMe, cx)
-                }))
-                .on_action(cx.listener(|this, _: &FilterBlocked, _, cx| {
-                    this.toggle_chip(Chip::BlockedOnMe, cx)
-                }))
-                .on_action(
-                    cx.listener(|this, _: &FilterHasPr, _, cx| this.toggle_chip(Chip::HasPr, cx)),
-                )
-                .on_action(
-                    cx.listener(|this, _: &FilterDraftPr, _, cx| {
-                        this.toggle_chip(Chip::DraftPr, cx)
-                    }),
-                )
-                .on_action(cx.listener(|this, _: &FilterHasSession, _, cx| {
-                    this.toggle_chip(Chip::HasSession, cx)
-                }))
-                .on_action(cx.listener(|this, _: &FilterReviewing, _, cx| {
-                    this.toggle_chip(Chip::Reviewing, cx)
-                }))
-                .on_action(cx.listener(|this, _: &FilterClaudeAnswered, _, cx| {
-                    this.toggle_chip(Chip::ClaudeAnswered, cx)
-                }))
-                .on_action(
-                    cx.listener(|this, _: &ClearFilters, window, cx| {
-                        this.clear_filters(window, cx)
-                    }),
-                )
+            v_flex()
+                .relative()
                 .flex_1()
                 .min_h_0()
-                .overflow_x_scroll()
                 .child(
-                    v_flex()
-                        .size_full()
-                        .min_w(px(ROW_HEADER_W + COL_MIN_W * 3.0))
-                        .child(header)
-                        .child(body),
+                    div()
+                        .id("board-grid")
+                        .key_context(keys::CONTEXT)
+                        .track_focus(&this.focus)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
+                        )
+                        .on_action(cx.listener(|this, _: &SelectUp, _, cx| this.step(Dir::Up, cx)))
+                        .on_action(
+                            cx.listener(|this, _: &SelectDown, _, cx| this.step(Dir::Down, cx)),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &SelectLeft, _, cx| this.step(Dir::Left, cx)),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &SelectRight, _, cx| this.step(Dir::Right, cx)),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &OpenSelected, _, cx| this.open_selected(cx)),
+                        )
+                        .on_action(cx.listener(|this, _: &CloseDetail, _, cx| {
+                            // With no pane open, Esc goes on to the workspace (e.g. to hide a floating sidebar).
+                            if this.detail.is_some() {
+                                this.close_detail(cx)
+                            } else {
+                                cx.propagate()
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &NewRow, window, cx| {
+                            this.open_form(FormKind::Row, window, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &NewTask, window, cx| {
+                            if let Some(row) = this.selected_row() {
+                                this.open_form(FormKind::Task(row), window, cx)
+                            }
+                        }))
+                        .on_action(cx.listener(|this, _: &CloseTask, _, cx| this.close_task(cx)))
+                        .on_action(cx.listener(|this, _: &ReopenTask, _, cx| this.reopen(cx)))
+                        .on_action(cx.listener(|this, _: &StartTask, _, cx| this.start_task(cx)))
+                        .on_action(cx.listener(|this, _: &Reassign, _, cx| this.reassign(cx)))
+                        .on_action(
+                            cx.listener(|this, _: &ToggleHold, _, cx| this.toggle_hold(None, cx)),
+                        )
+                        .on_action(cx.listener(|this, _: &SplitRow, _, cx| this.split(cx)))
+                        .on_action(
+                            cx.listener(|this, _: &MoveRowUp, _, cx| this.move_row(None, true, cx)),
+                        )
+                        .on_action(cx.listener(|this, _: &MoveRowDown, _, cx| {
+                            this.move_row(None, false, cx)
+                        }))
+                        .on_action(
+                            cx.listener(|this, _: &MoveTaskUp, _, cx| this.move_task(true, cx)),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &MoveTaskDown, _, cx| this.move_task(false, cx)),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &ToggleClosed, _, cx| {
+                                this.toggle_closed(None, cx)
+                            }),
+                        )
+                        .on_action(
+                            cx.listener(|this, _: &OpenInBrowser, _, cx| this.open_in_browser(cx)),
+                        )
+                        .on_action(cx.listener(|this, _: &RefreshPr, _, cx| this.refresh_pr(cx)))
+                        .on_action(cx.listener(|this, _: &OpenShell, window, cx| {
+                            if this.detail.is_none() {
+                                this.open_selected(cx);
+                            }
+                            this.with_detail(cx, |d, cx| d.open_shell(window, cx))
+                        }))
+                        .on_action(cx.listener(|this, _: &NextTab, _, cx| {
+                            this.with_detail(cx, |d, cx| d.step_tab(true, cx))
+                        }))
+                        .on_action(cx.listener(|this, _: &PrevTab, _, cx| {
+                            this.with_detail(cx, |d, cx| d.step_tab(false, cx))
+                        }))
+                        .on_action(cx.listener(|this, _: &FocusReply, window, cx| {
+                            if this.detail.is_none() && matches!(this.sel, Some(Sel::Task(_))) {
+                                this.open_selected(cx);
+                            }
+                            this.with_detail(cx, |d, cx| d.focus_reply(window, cx))
+                        }))
+                        .on_action(cx.listener(|this, _: &Allow, _, cx| {
+                            this.with_detail(cx, |d, cx| d.answer_permission(true, cx))
+                        }))
+                        .on_action(cx.listener(|this, _: &Deny, _, cx| {
+                            this.with_detail(cx, |d, cx| d.answer_permission(false, cx))
+                        }))
+                        .on_action(cx.listener(|this, _: &FilterAssignedToMe, _, cx| {
+                            this.toggle_chip(Chip::AssignedToMe, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &FilterBlocked, _, cx| {
+                            this.toggle_chip(Chip::BlockedOnMe, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &FilterHasPr, _, cx| {
+                            this.toggle_chip(Chip::HasPr, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &FilterDraftPr, _, cx| {
+                            this.toggle_chip(Chip::DraftPr, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &FilterHasSession, _, cx| {
+                            this.toggle_chip(Chip::HasSession, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &FilterReviewing, _, cx| {
+                            this.toggle_chip(Chip::Reviewing, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &FilterClaudeAnswered, _, cx| {
+                            this.toggle_chip(Chip::ClaudeAnswered, cx)
+                        }))
+                        .on_action(cx.listener(|this, _: &ClearFilters, window, cx| {
+                            this.clear_filters(window, cx)
+                        }))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_x_scroll()
+                        .track_scroll(&this.hscroll)
+                        .child(
+                            v_flex()
+                                .size_full()
+                                .min_w(px(COL_MINS.iter().sum()))
+                                .child(header)
+                                .child(body),
+                        ),
+                )
+                // Shown only while the columns are wider than the board.
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::horizontal(&this.hscroll)
+                            .id("board-hscroll")
+                            .mode(ScrollbarMode::Always),
+                    ),
                 ),
         )
         .child(footer.border_t_1().border_color(theme.border))
+}
+
+/// Sizes grid column `i` alike in the header and every lane, as `nav::column_widths` computes.
+fn column<E: Styled>(i: usize, mut el: E) -> E {
+    el.style().flex_grow = Some(COL_WEIGHTS[i]);
+    el.flex_basis(px(0.0))
+        .min_w(px(COL_MINS[i]))
+        .overflow_hidden()
 }
 
 fn is_selected(this: &BoardView, sel: &Sel) -> bool {
@@ -427,8 +465,8 @@ fn lane(this: &BoardView, index: usize, view: &RowView, cx: &mut Context<BoardVi
             move |this, d: &DragRow, _, cx| this.move_row_before(d.0.clone(), id.clone(), cx)
         }))
         .child(row_header(this, index, view, cx));
-    for col in Column::ALL {
-        let mut cell = v_flex().flex_1().min_w(px(COL_MIN_W)).p_1().gap_1();
+    for (i, col) in Column::ALL.into_iter().enumerate() {
+        let mut cell = column(i + 1, v_flex()).p_1().gap_1();
         let tasks = col.tasks(view);
         if col == Column::Closed && !this.expanded.contains(&id) {
             let n = tasks.len();
@@ -490,6 +528,7 @@ fn badge(name: &str, is_me: bool, cx: &Context<BoardView>) -> Div {
         .flex()
         .items_center()
         .justify_center()
+        .flex_none()
         .size(px(20.0))
         .rounded_full()
         .bg(bg)
@@ -513,6 +552,8 @@ fn chip(text: impl Into<SharedString>, color: Hsla) -> Div {
         .border_color(color)
         .text_xs()
         .text_color(color)
+        .max_w_full()
+        .truncate()
         .child(text.into())
 }
 
@@ -590,10 +631,8 @@ fn row_header(
 
     let click_id = id.clone();
     let title: SharedString = view.row.title.clone().into();
-    v_flex()
+    column(0, v_flex())
         .id(("row-header", index))
-        .w(px(ROW_HEADER_W))
-        .flex_none()
         .p_2()
         .gap_1()
         .border_l_4()
@@ -638,12 +677,17 @@ fn stepper(phase: Phase, cx: &Context<BoardView>) -> impl IntoElement {
         };
         steps = steps.child(div().w(px(18.0)).h(px(4.0)).rounded_sm().bg(color));
     }
-    h_flex().gap_2().items_center().child(steps).child(
-        div()
-            .text_xs()
-            .text_color(theme.muted_foreground)
-            .child(phase.label()),
-    )
+    h_flex()
+        .flex_wrap()
+        .gap_x_2()
+        .items_center()
+        .child(steps)
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(phase.label()),
+        )
 }
 
 fn card(
@@ -662,6 +706,8 @@ fn card(
     let mut meta = h_flex().gap_1().items_center().child(
         div()
             .flex_1()
+            .min_w_0()
+            .truncate()
             .text_xs()
             .text_color(theme.muted_foreground)
             .when(t.task.kind.label() != t.task.title, |d| {
@@ -680,16 +726,21 @@ fn card(
             let me = t.task.is_assigned_to_me();
             meta = meta
                 .child(badge(name, me, cx))
-                .child(div().text_xs().child(name.clone()));
+                .child(div().min_w_0().truncate().text_xs().child(name.clone()));
         }
         None => {
-            meta = meta.child(div().text_xs().text_color(theme.muted_foreground).child(
-                if t.task.kind.runs_remotely() {
-                    "Claude app"
-                } else {
-                    "Unassigned"
-                },
-            ))
+            meta = meta.child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(theme.muted_foreground)
+                    .child(if t.task.kind.runs_remotely() {
+                        "Claude app"
+                    } else {
+                        "Unassigned"
+                    }),
+            )
         }
     }
     let title: SharedString = t.task.title.clone().into();

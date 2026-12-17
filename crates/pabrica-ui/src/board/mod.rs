@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use gpui::{
     AppContext, Context, Entity, FocusHandle, Focusable, IntoElement, ListAlignment, ListState,
-    Render, Subscription, Task, Window, px,
+    Render, ScrollHandle, Subscription, Task, Window, px,
 };
 use gpui_component::input::{InputEvent, InputState};
 use pabrica_core::{
@@ -18,7 +18,7 @@ use pabrica_core::{
 };
 
 use crate::detail::{DetailEvent, DetailPane, DetailTarget, ROW_TAB_PR, ROW_TAB_WI};
-use nav::{Chip, Dir, Grid, Sel};
+use nav::{Chip, Dir, Grid, Sel, column_widths, scroll_to_show};
 
 /// What the quick-add bar is creating.
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +42,8 @@ pub struct BoardView {
     expanded: HashSet<RowId>,
     /// Virtualised lanes: only rows in view are laid out (acceptance 9).
     lanes: ListState,
+    /// Sideways scroll of the grid when its columns do not fit.
+    hscroll: ScrollHandle,
     agents: Vec<Agent>,
     detail: Option<Entity<DetailPane>>,
     form: Option<Form>,
@@ -92,6 +94,7 @@ impl BoardView {
             sel: None,
             expanded: HashSet::new(),
             lanes: ListState::new(0, ListAlignment::Top, px(400.0)),
+            hscroll: ScrollHandle::new(),
             agents: Vec::new(),
             detail: None,
             form: None,
@@ -161,6 +164,16 @@ impl BoardView {
             item_ix: ix,
             offset_in_item: px(offset),
         });
+    }
+
+    /// Scrolls the grid sideways so grid column `col` is in view.
+    fn reveal_column(&self, col: usize) {
+        let view_w = f32::from(self.hscroll.bounds().size.width);
+        let widths = column_widths(view_w);
+        let start: f32 = widths[..col].iter().sum();
+        let offset = self.hscroll.offset();
+        let x = scroll_to_show(f32::from(offset.x), view_w, start, start + widths[col]);
+        self.hscroll.set_offset(gpui::point(px(x), offset.y));
     }
 
     fn row_index(&self, id: &RowId) -> Option<usize> {
@@ -280,8 +293,13 @@ impl BoardView {
     }
 
     pub(crate) fn select(&mut self, sel: Sel, cx: &mut Context<Self>) {
-        if let Some((ix, card)) = self.grid().and_then(|g| g.place(&sel)) {
-            self.reveal(ix, card);
+        if let Some(grid) = self.grid() {
+            if let Some((ix, card)) = grid.place(&sel) {
+                self.reveal(ix, card);
+            }
+            if let Some(col) = grid.column(&sel) {
+                self.reveal_column(col);
+            }
         }
         self.sel = Some(sel);
         // An open pane follows the selection.

@@ -383,11 +383,18 @@ impl Workspace {
         } else if is(&ToggleQueue) {
             self.sidebar.update(cx, |s, cx| s.toggle_queue(cx));
         } else if is(&Dismiss) {
+            // Hiding only a floating sidebar leaves focus where it is, e.g. on the board.
+            let had_panel = self.feed_open
+                || self.chat_open
+                || self.detail.is_some()
+                || self.sidebar.focus_handle(cx).contains_focused(window, cx);
             self.sidebar_peek = false;
             self.feed_open = false;
             self.chat_open = false;
             self.detail = None;
-            window.focus(&self.focus, cx);
+            if had_panel {
+                window.focus(&self.focus, cx);
+            }
             cx.notify();
         } else if is(&Quit) {
             cx.quit();

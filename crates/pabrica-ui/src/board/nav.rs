@@ -91,7 +91,57 @@ impl Column {
     }
 }
 
+/// Flex weight of the Work column, then of each status column.
+pub const COL_WEIGHTS: [f32; 4] = [1.2, 1.0, 1.0, 1.0];
+/// Narrowest each column gets; below their sum the board scrolls sideways.
+pub const COL_MINS: [f32; 4] = [180.0, 140.0, 140.0, 140.0];
+
+/// Each column's width in a board `avail` wide, as flex lays them out: shared by weight, never
+/// below its minimum.
+pub fn column_widths(avail: f32) -> [f32; 4] {
+    let mut out = [0.0; 4];
+    let mut frozen = [false; 4];
+    loop {
+        let used: f32 = (0..4).filter(|&i| frozen[i]).map(|i| out[i]).sum();
+        let weight: f32 = (0..4).filter(|&i| !frozen[i]).map(|i| COL_WEIGHTS[i]).sum();
+        let free = (avail - used).max(0.0);
+        let mut changed = false;
+        let open: Vec<usize> = (0..4).filter(|&i| !frozen[i]).collect();
+        for i in open {
+            out[i] = free * COL_WEIGHTS[i] / weight;
+            if out[i] < COL_MINS[i] {
+                out[i] = COL_MINS[i];
+                frozen[i] = true;
+                changed = true;
+            }
+        }
+        if !changed || frozen.iter().all(|f| *f) {
+            return out;
+        }
+    }
+}
+
+/// The sideways scroll offset (gpui's: zero or negative) that shows the span `start..end` in a
+/// viewport `view_w` wide, moving as little as possible.
+pub fn scroll_to_show(offset: f32, view_w: f32, start: f32, end: f32) -> f32 {
+    if start < -offset {
+        -start
+    } else if end > view_w - offset {
+        -(end - view_w).min(start)
+    } else {
+        offset
+    }
+}
+
 impl Grid {
+    /// The grid column `sel` sits in: 0 for a row header, then one per status column.
+    pub fn column(&self, sel: &Sel) -> Option<usize> {
+        match self.locate(sel)? {
+            Pos::Header(_) => Some(0),
+            Pos::Card { col, .. } => Some(col + 1),
+        }
+    }
+
     pub fn build(snap: &BoardSnapshot, expanded: &HashSet<RowId>) -> Self {
         let mut task_row = HashMap::new();
         let lanes = snap
@@ -750,5 +800,50 @@ mod tests {
             start.elapsed()
         );
         assert!(sel.is_some());
+    }
+
+    #[test]
+    fn columns_share_the_width_by_weight_when_they_fit() {
+        let w = column_widths(840.0);
+        let want = [240.0, 200.0, 200.0, 200.0];
+        assert!(
+            w.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.01),
+            "{w:?}"
+        );
+        // Both side panels pinned at the default window size: all four still fit.
+        let w = column_widths(628.0);
+        assert!(w.iter().zip(COL_MINS).all(|(w, min)| *w >= min), "{w:?}");
+        assert!((w.iter().sum::<f32>() - 628.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn columns_stop_at_their_minimum_and_the_board_scrolls() {
+        assert_eq!(column_widths(300.0), COL_MINS);
+        // Work hits its minimum first; the status columns share what is left.
+        let w = column_widths(610.0);
+        assert_eq!(w[0], 180.0);
+        assert!((w[1] - 430.0 / 3.0).abs() < 0.01, "{w:?}");
+    }
+
+    #[test]
+    fn scrolling_shows_a_column_with_the_least_movement() {
+        // Already in view: no change.
+        assert_eq!(scroll_to_show(-100.0, 400.0, 150.0, 300.0), -100.0);
+        // Off to the left: its start lines up with the left edge.
+        assert_eq!(scroll_to_show(-200.0, 400.0, 100.0, 250.0), -100.0);
+        // Off to the right: its end lines up with the right edge.
+        assert_eq!(scroll_to_show(0.0, 400.0, 350.0, 500.0), -100.0);
+        // Wider than the view: its start wins.
+        assert_eq!(scroll_to_show(0.0, 100.0, 50.0, 400.0), -50.0);
+    }
+
+    #[test]
+    fn the_grid_column_follows_the_selection() {
+        let snap = board();
+        let grid = Grid::build(&snap, &HashSet::new());
+        let row = &snap.rows[0];
+        assert_eq!(grid.column(&Sel::Row(row.row.id.clone())), Some(0));
+        let waiting = Column::Waiting.tasks(row)[0].task.id.clone();
+        assert_eq!(grid.column(&Sel::Task(waiting)), Some(1));
     }
 }
