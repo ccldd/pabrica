@@ -344,3 +344,10 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Held up: suspended start, handle cleanup, no breakaway, host-matching tricks, streaming size cap.
 - **Coordinator decision C7** (given to the fix agent): containment alone isn't enough on Windows, so trust-sensitive writes from a client without a session token (`config.patch`, `secret.*`, `terminal.*`, writes to an agent-owned task/row) ask me in the window: Allow once / allow this connection 10 min / Deny. Reads stay open; the UI is never asked.
 - Spawned **security fix (opus)** for all 11.
+
+## 2026-12-17 15:40 — REVIEW-3 fixes done and checked live
+- **Security fix (opus) done**, 98b2798, 01cec2f, a4d2b19: all 11 REVIEW-3 findings fixed with tests. Tokenless trust-sensitive writes wait for my OK (C7 in DECISIONS); https-only token signing, redirect hops checked; caller worked out at accept, gone/unopenable = Unknown, job membership read from the job's own process list; `image.get` refused for agents/chats and limited to upload/attachment routes; images as base64, image cache capped at 200 MB LRU; registration by (session, pid), registered before resume; no job → agent not started; chat passes exact and per turn; layout not saved before config loads; SQLite off the async workers.
+  - Decisions (agent): agents may not `secret.set/delete` either (it found an agent could replace a stored token); redirects off the allow list fail (may break GitLab uploads on object storage).
+- **Checked by me, live:** full workspace **637 tests pass, 0 fail**, clippy 0, fmt clean. Real app: a tokenless `config.patch` waits and shows the card ("An API client wants to config.patch …": Deny / Allow this connection for 10 minutes / Allow once); config unchanged until answered. (A first attempt looked like a bypass — it was a stale `target/debug` binary; rebuilt and rechecked.)
+- Fixed a wrong example in `docs/api.md` (`config.patch` needs `{"patch": …}`).
+- Note for later: "Allow once" is the highlighted default on the card; Deny would be the safer default.
