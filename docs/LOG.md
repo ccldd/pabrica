@@ -310,3 +310,7 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Decision (agent): a shared table instead of an `Envelope` field, to avoid touching a destructured struct mid-edit by another agent.
   - Left: orphaned grandchildren break the chain (a job object per agent would close it); macOS uncovered.
 - Forwarded the pid registration (agents `SessionHandle.pid`, engine insert/remove, chat sessions too) to the E2E run 2 agent.
+
+## 2026-12-17 — Images done; U4 side panels requested
+- **Images (opus) done**, d338626: authenticated inline images (`Provider::fetch_image`; token only to the provider's own hosts, redirects off-host without it, 10 MB cap, type sniffed, cached by URL); `image.get` core command; UI `RemoteImages` asset in PR and work-item panes; fake work-item sample. Screenshot checked by me: area path, links and the inline image render. Engine handler forwarded to the E2E run 2 agent.
+- **U4 (user):** "i want the side bar to be floating or pinnable (so it doesn't cover the board)" + "should also be resizable". Decision: applies to both the left sidebar and the right detail pane (the pane is what overlaps the board today); pinned = docked and the board narrows; floating = overlays and hides on Esc/click away; drag to resize; mode + width remembered. Spawned a **UI panels (opus)** agent; it also fixes the api `every_method_has_help` failure for `image.get`.
