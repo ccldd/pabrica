@@ -26,6 +26,9 @@ pub struct Caller {
     pub chain: Vec<Proc>,
     /// The agent session whose process group holds the client. Holds when the chain breaks.
     pub group: Option<SessionId>,
+    /// The client is not in the live process table: it has exited, though a handle may keep it
+    /// openable.
+    pub gone: bool,
 }
 
 impl Caller {
@@ -55,7 +58,11 @@ impl Caller {
                 started,
             });
         }
-        Caller { chain, group: None }
+        Caller {
+            gone: table.parent(pid).is_none(),
+            chain,
+            group: None,
+        }
     }
 
     /// The chain of `pid` from this machine's process table.
@@ -92,12 +99,17 @@ pub enum Standing {
 }
 
 impl Standing {
+    /// A client that is gone or cannot be opened (an empty DACL) is `Unknown` (review 3, finding 3).
     pub fn of(caller: Option<&Caller>, agents: &AgentProcesses) -> Standing {
         match caller {
             None => Standing::Unknown,
-            Some(c) => c
-                .agent_session(agents)
-                .map_or(Standing::Plain, Standing::Agent),
+            Some(c) => match c.agent_session(agents) {
+                Some(s) => Standing::Agent(s),
+                None if c.gone || c.chain.first().is_some_and(|p| p.started.is_none()) => {
+                    Standing::Unknown
+                }
+                None => Standing::Plain,
+            },
         }
     }
 }
@@ -253,8 +265,11 @@ mod os {
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn parse_stat(line: &str) -> Option<(u32, u64)> {
     let mut f = line.get(line.rfind(')')? + 1..)?.split_whitespace();
-    // After the name: state, ppid, then starttime is the 20th.
-    let ppid = f.nth(1)?.parse().ok()?;
+    // After the name: state, ppid, then starttime is the 20th. A zombie has exited.
+    if matches!(f.next()?, "Z" | "X") {
+        return None;
+    }
+    let ppid = f.next()?.parse().ok()?;
     let start = f.nth(17)?.parse().ok()?;
     Some((ppid, start))
 }
@@ -342,6 +357,20 @@ mod tests {
     }
 
     #[test]
+    fn a_client_that_is_gone_or_cannot_be_opened_is_unknown() {
+        let agents = AgentProcesses::default();
+        agents.insert("ses_a".into(), 20);
+        // No start time: the process exited, or it denies being opened.
+        let gone = Caller::walk(&Fake::new(&[(40, 30, None)]), 40);
+        assert_eq!(Standing::of(Some(&gone), &agents), Standing::Unknown);
+        assert!(check_standing(&Standing::Unknown, None, None).is_err());
+        // Exited, so not in the live table, though a handle still opens it.
+        let exited = Caller::walk(&Fake::new(&[]), 40);
+        assert!(exited.gone);
+        assert_eq!(Standing::of(Some(&exited), &agents), Standing::Unknown);
+    }
+
+    #[test]
     fn the_agent_group_counts_even_when_the_chain_is_broken() {
         // The client's parent exited (a Git Bash fork), so the walk stops at the client.
         let c = Caller {
@@ -384,6 +413,7 @@ mod tests {
                     1000 100 18446744073709551615";
         assert_eq!(parse_stat(line), Some((77, 987654)));
         assert_eq!(parse_stat("garbage"), None);
+        assert_eq!(parse_stat(&line.replace(") S ", ") Z ")), None, "a zombie");
     }
 
     #[cfg(windows)]

@@ -3,6 +3,7 @@
 //! See `docs/specs/data-model.md`. Only stream S0 edits this crate.
 
 pub mod agent_procs;
+pub mod base64;
 pub mod board;
 pub mod history;
 pub mod ids;

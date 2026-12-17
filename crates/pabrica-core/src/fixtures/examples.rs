@@ -346,6 +346,7 @@ pub fn examples() -> Vec<Command> {
         AppConfirm {
             id: "confirm_1".into(),
             allow: true,
+            for_connection: false,
         },
         EventsSubscribe {
             topics: Topics::of(&[Topic::Board]),

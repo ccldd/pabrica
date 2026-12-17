@@ -370,7 +370,13 @@ pub enum Command {
     AppBoardFilterSet { filter: BoardFilter },
     /// Answer to an `Event::ConfirmRequest`.
     #[serde(rename = "app.confirm")]
-    AppConfirm { id: String, allow: bool },
+    AppConfirm {
+        id: String,
+        allow: bool,
+        /// Also allow the rest of this API connection's calls that need my OK, for 10 minutes.
+        #[serde(default)]
+        for_connection: bool,
+    },
     /// Streams events; the API server handles it, the engine never sees it.
     #[serde(rename = "events.subscribe")]
     EventsSubscribe {
@@ -544,7 +550,7 @@ impl Command {
         ),
         m(
             "image.get",
-            "An image in a pull request or work item, from that account's host",
+            "An upload or attachment image from that account's host, bytes in base64. Not from agent sessions or chats",
             false,
         ),
         m(
@@ -852,10 +858,11 @@ pub enum Reply {
     Recent(Vec<RecentItem>),
     Pr(Box<PrDetail>),
     WorkItem(Box<WorkItemDetail>),
-    /// For `image.get`: the raw bytes and the host's content type.
+    /// For `image.get`: the bytes (base64 in JSON) and the content type read from them.
     Image {
         #[serde(default)]
         content_type: Option<String>,
+        #[serde(with = "crate::base64")]
         bytes: Vec<u8>,
     },
     Integrations(Vec<IntegrationHealth>),
@@ -994,6 +1001,9 @@ pub enum Event {
         id: String,
         title: String,
         command: Box<Command>,
+        /// An API client asked, so I may also allow its connection for 10 minutes.
+        #[serde(default)]
+        per_connection: bool,
     },
     OrchestratorChanged {
         state: OrchestratorState,
@@ -1166,6 +1176,8 @@ pub struct Envelope {
     pub session: Option<SessionId>,
     /// The secret the engine gave that session (`PABRICA_SESSION_TOKEN`); it proves the claim.
     pub token: Option<String>,
+    /// The socket connection it came on, so I can allow one connection for a while.
+    pub connection: Option<u64>,
     pub reply: flume::Sender<Result<Reply, EngineError>>,
 }
 
@@ -1178,6 +1190,7 @@ pub struct EngineHandle {
     /// The agent session a socket client says it runs in (`PABRICA_SESSION_ID`).
     session: Option<SessionId>,
     token: Option<String>,
+    connection: Option<u64>,
 }
 
 /// The engine's end: requests to answer and the bus to publish on.
@@ -1198,6 +1211,7 @@ impl EngineHandle {
                 origin: Origin::Ui,
                 session: None,
                 token: None,
+                connection: None,
             },
             EngineInbox { requests: rx, bus },
         )
@@ -1212,6 +1226,7 @@ impl EngineHandle {
                 origin: self.origin,
                 session: self.session.clone(),
                 token: self.token.clone(),
+                connection: self.connection,
                 reply,
             })
             .await
@@ -1228,6 +1243,7 @@ impl EngineHandle {
                 origin: self.origin,
                 session: self.session.clone(),
                 token: self.token.clone(),
+                connection: self.connection,
                 reply,
             })
             .map_err(|_| stopped())?;
@@ -1259,6 +1275,14 @@ impl EngineHandle {
     pub fn with_token(&self, token: Option<String>) -> EngineHandle {
         EngineHandle {
             token,
+            ..self.clone()
+        }
+    }
+
+    /// The same handle, tagged with the socket connection it serves.
+    pub fn with_connection(&self, connection: u64) -> EngineHandle {
+        EngineHandle {
+            connection: Some(connection),
             ..self.clone()
         }
     }

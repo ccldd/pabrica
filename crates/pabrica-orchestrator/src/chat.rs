@@ -68,8 +68,9 @@ struct Run {
     next_call: u64,
     /// The last turn's context use, as a share of the model's limit.
     context: f32,
-    /// API methods I allowed on a card, each good for one call from the chat's session.
-    passes: Vec<String>,
+    /// Calls I allowed on a card, as command JSON: each good for one matching call from the
+    /// chat's session, until the turn ends.
+    passes: Vec<Value>,
 }
 
 pub struct Chats {
@@ -307,36 +308,41 @@ impl Chats {
         } else {
             ToolCallState::Denied
         };
-        if allow && let Some(method) = self.api_method_of(id, call) {
-            self.runs.entry(id.clone()).or_default().passes.push(method);
+        if allow && let Some(pass) = self.api_command_of(id, call) {
+            self.runs.entry(id.clone()).or_default().passes.push(pass);
         }
         self.set_call_state(id, call, state);
         Ok(Reply::Ok)
     }
 
-    /// The API method on card `call`, if it is one.
-    fn api_method_of(&self, id: &ChatId, call: &str) -> Option<String> {
+    /// The API command on card `call`, as JSON, if it is one.
+    fn api_command_of(&self, id: &ChatId, call: &str) -> Option<Value> {
         let i = self.index(id).ok()?;
-        self.list[i]
+        let c = self.list[i]
             .detail
             .messages
             .iter()
             .flat_map(|m| &m.tool_calls)
-            .find(|c| c.call_id == call)
-            .map(|c| c.method.clone())
-            .filter(|m| Command::METHODS.iter().any(|x| x.name == m))
+            .find(|c| c.call_id == call)?;
+        let cmd = Command::from_method(&c.method, c.params.clone()).ok()?;
+        serde_json::to_value(cmd).ok()
     }
 
     /// Why a socket call from chat session `session` is refused: the chat may not make it without
-    /// asking me, and I did not allow it on a card. `None` lets it through, as for other callers.
-    pub fn refuses(&mut self, session: &SessionId, method: &str, writes: bool) -> Option<String> {
+    /// asking me, and I did not allow that exact call on a card this turn (review 3, finding 10).
+    /// `None` lets it through, as for other callers.
+    pub fn refuses(&mut self, session: &SessionId, command: &Command) -> Option<String> {
         let id = self.by_session(session)?;
         let i = self.index(&id).ok()?;
-        if !writes || (self.list[i].detail.chat.allow_writes && !ALWAYS_ASK.contains(&method)) {
+        let method = command.method();
+        if !command.writes()
+            || (self.list[i].detail.chat.allow_writes && !ALWAYS_ASK.contains(&method))
+        {
             return None;
         }
+        let call = serde_json::to_value(command).ok();
         let passes = &mut self.runs.entry(id).or_default().passes;
-        match passes.iter().position(|m| m == method) {
+        match passes.iter().position(|p| Some(p) == call.as_ref()) {
             Some(p) => {
                 passes.remove(p);
                 None
@@ -634,6 +640,7 @@ impl Chats {
         }
         if let Some(r) = self.runs.get_mut(id) {
             r.permissions.clear();
+            r.passes.clear();
         }
         self.list[i].detail.chat.updated_at = now;
         self.save(i);

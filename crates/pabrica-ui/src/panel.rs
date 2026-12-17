@@ -141,8 +141,17 @@ impl Panels {
 #[derive(Default)]
 struct Store {
     panels: Panels,
+    /// Set by [`init`] once the config has loaded; until then nothing is saved, so the default
+    /// layout never overwrites mine (review 3, finding 11).
     engine: Option<EngineHandle>,
     save: Option<Task<()>>,
+}
+
+impl Store {
+    /// The engine and the patch to save, once the config has loaded.
+    fn save_patch(&self) -> Option<(EngineHandle, Value)> {
+        Some((self.engine.clone()?, self.panels.patch()))
+    }
 }
 
 impl Global for Store {}
@@ -154,7 +163,7 @@ pub fn panels(cx: &App) -> Panels {
         .unwrap_or_default()
 }
 
-/// Sets the loaded layout and the engine that saves changes.
+/// Sets the layout loaded from the config, and the engine that saves changes from now on.
 pub fn init(engine: EngineHandle, panels: Panels, cx: &mut App) {
     cx.set_global(Store {
         panels,
@@ -170,10 +179,9 @@ pub fn update(cx: &mut App, f: impl FnOnce(&mut Panels)) {
     }
     let store = cx.global_mut::<Store>();
     f(&mut store.panels);
-    let Some(engine) = store.engine.clone() else {
+    let Some((engine, patch)) = store.save_patch() else {
         return;
     };
-    let patch = store.panels.patch();
     let task = cx.spawn(async move |cx| {
         cx.background_executor()
             .timer(Duration::from_millis(500))
@@ -302,6 +310,16 @@ mod tests {
         assert_eq!(p.width(Side::Detail, 1100.0), 660.0);
         p.reset(Side::Detail);
         assert_eq!(p.detail.width, 520.0);
+    }
+
+    #[test]
+    fn layout_is_not_saved_before_the_config_has_loaded() {
+        let mut s = Store::default();
+        s.panels.toggle_pin(Side::Sidebar);
+        assert!(s.save_patch().is_none());
+        s.engine = Some(EngineHandle::channel().0);
+        let (_, patch) = s.save_patch().unwrap();
+        assert_eq!(patch["ui"]["sidebar"]["pinned"], false);
     }
 
     #[test]

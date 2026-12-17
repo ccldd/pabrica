@@ -23,28 +23,36 @@ pub fn prepare_contained(cmd: &mut std::process::Command) {
     }
 }
 
-/// Puts process `pid`, just spawned from a [`prepare_contained`] command, in its own group and
-/// lets it run. A group that cannot be made is logged and skipped: the parent walk still applies.
-/// An error means the process could not be started running, so the caller must kill it.
+/// Puts process `pid`, just spawned from a [`prepare_contained`] command, in its own group. On
+/// Windows it stays suspended until [`resume`], so it can be registered first (review 3,
+/// finding 9). An error means no group could be made: kill the process, since an agent without
+/// one is held only by the parent walk (finding 8).
 pub fn contain(pid: u32) -> io::Result<Option<Arc<dyn ProcessGroup>>> {
     imp::contain(pid)
+}
+
+/// Lets a [`contain`]ed process run. On an error the caller must kill it.
+pub fn resume(pid: u32) -> io::Result<()> {
+    imp::resume(pid)
 }
 
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use std::mem::offset_of;
     use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
     use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, IsProcessInJob,
-        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-        JobObjectExtendedLimitInformation, SetInformationJobObject,
+        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_BASIC_PROCESS_ID_LIST, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation, QueryInformationJobObject,
+        SetInformationJobObject,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, OpenThread, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_QUOTA,
-        PROCESS_TERMINATE, ResumeThread, THREAD_SUSPEND_RESUME,
+        OpenProcess, OpenThread, PROCESS_SET_QUOTA, PROCESS_TERMINATE, ResumeThread,
+        THREAD_SUSPEND_RESUME,
     };
 
     /// A job object. Closing the last handle kills every process still in it.
@@ -118,20 +126,52 @@ mod imp {
         }
     }
 
+    impl Job {
+        /// The ids of every process in the job, read from the job itself.
+        fn pids(&self) -> Vec<u32> {
+            let head =
+                offset_of!(JOBOBJECT_BASIC_PROCESS_ID_LIST, ProcessIdList) / size_of::<usize>();
+            let mut room = 64;
+            loop {
+                // `usize` words, so the list is aligned like the struct.
+                let mut buf = vec![0usize; head + room];
+                // SAFETY: `buf` is writable for the length given and outlives the call.
+                let ok = unsafe {
+                    QueryInformationJobObject(
+                        self.0,
+                        JobObjectBasicProcessIdList,
+                        buf.as_mut_ptr().cast(),
+                        (buf.len() * size_of::<usize>()) as u32,
+                        std::ptr::null_mut(),
+                    )
+                };
+                // SAFETY: `buf` starts with the struct's two counts.
+                let list = unsafe { &*buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>() };
+                let (all, listed) = (
+                    list.NumberOfAssignedProcesses as usize,
+                    (list.NumberOfProcessIdsInList as usize).min(room),
+                );
+                if ok == 0 && (all <= room || room >= 1 << 16) {
+                    return Vec::new();
+                }
+                if all > room && room < 1 << 16 {
+                    room = all + 16;
+                    continue;
+                }
+                return buf[head..head + listed].iter().map(|p| *p as u32).collect();
+            }
+        }
+    }
+
     impl ProcessGroup for Job {
+        /// Asks the job, so the client process never has to be opened (review 3, finding 3).
         fn contains(&self, pid: u32) -> bool {
-            let Ok(p) = Handle::process(PROCESS_QUERY_LIMITED_INFORMATION, pid) else {
-                return false;
-            };
-            let mut inside = 0;
-            // SAFETY: both handles are live and `inside` is a valid out-pointer.
-            let ok = unsafe { IsProcessInJob(p.0, self.0, &mut inside) };
-            ok != 0 && inside != 0
+            self.pids().contains(&pid)
         }
     }
 
     /// Resumes every thread of a suspended process. A new process has just its main thread.
-    fn resume(pid: u32) -> io::Result<()> {
+    pub fn resume(pid: u32) -> io::Result<()> {
         // SAFETY: plain call; the handle is closed below.
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snap == INVALID_HANDLE_VALUE {
@@ -170,12 +210,9 @@ mod imp {
 
     pub fn contain(pid: u32) -> io::Result<Option<Arc<dyn ProcessGroup>>> {
         // Assigned while suspended, so nothing it starts can escape the job.
-        let job = Job::new().and_then(|j| j.assign(pid).map(|()| j));
-        if let Err(e) = &job {
-            tracing::warn!(error = %e, pid, "could not put the agent process in a job object");
-        }
-        resume(pid)?;
-        Ok(job.ok().map(|j| Arc::new(j) as Arc<dyn ProcessGroup>))
+        let job = Job::new()?;
+        job.assign(pid)?;
+        Ok(Some(Arc::new(job)))
     }
 }
 
@@ -199,6 +236,11 @@ mod imp {
     pub fn contain(pid: u32) -> io::Result<Option<Arc<dyn ProcessGroup>>> {
         Ok(Some(Arc::new(Pgid(pid))))
     }
+
+    /// Unix processes are not started suspended.
+    pub fn resume(_pid: u32) -> io::Result<()> {
+        Ok(())
+    }
 }
 
 /// macOS and the rest: no group check, only the parent walk (a documented gap).
@@ -208,6 +250,10 @@ mod imp {
 
     pub fn contain(_pid: u32) -> io::Result<Option<Arc<dyn ProcessGroup>>> {
         Ok(None)
+    }
+
+    pub fn resume(_pid: u32) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -238,7 +284,25 @@ mod tests {
         prepare_contained(&mut cmd);
         let child = cmd.spawn().unwrap();
         let group = contain(child.id()).unwrap().expect("a group on this OS");
+        resume(child.id()).unwrap();
         (child, group)
+    }
+    #[cfg(windows)]
+    #[test]
+    fn a_contained_process_waits_for_resume_and_a_missing_job_fails() {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "exit 0"]);
+        prepare_contained(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let job = contain(child.id()).unwrap().expect("a job");
+        // Still suspended: there is time to register it before it can start anything.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(child.try_wait().unwrap().is_none());
+        assert!(job.contains(child.id()));
+        resume(child.id()).unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(0));
+        // No process, no job: the launcher refuses to start the agent.
+        assert!(contain(u32::MAX - 2).is_err());
     }
 
     #[cfg(windows)]

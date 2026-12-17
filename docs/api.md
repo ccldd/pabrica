@@ -528,7 +528,7 @@ pabrica api workitem.get '{"fresh":true,"wi":{"id":1234,"project":"Doors","provi
 
 #### `image.get`
 
-An image in a pull request or work item, from that account's host. Read-only.
+An upload or attachment image from that account's host, bytes in base64. Not from agent sessions or chats. Read-only.
 
 ```sh
 pabrica api image.get '{"provider":"ado:work","url":"https://tfs.example.com/tfs/DefaultCollection/_apis/wit/attachments/0d5e7a10-1234?fileName=schedule.png"}'

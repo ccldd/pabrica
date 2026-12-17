@@ -13,15 +13,12 @@ pub trait ProcessGroup: Send + Sync + std::fmt::Debug {
     fn contains(&self, pid: u32) -> bool;
 }
 
-#[derive(Clone, Debug)]
-struct Entry {
-    pid: u32,
-    group: Option<Arc<dyn ProcessGroup>>,
-}
+type Group = Option<Arc<dyn ProcessGroup>>;
 
-/// Agent processes by session. Clones share one table.
+/// Agent processes by session and pid: a resumed session runs a new process under the same id,
+/// and the old one's late exit must not drop it (review 3, finding 6). Clones share one table.
 #[derive(Clone, Debug, Default)]
-pub struct AgentProcesses(Arc<Mutex<HashMap<SessionId, Entry>>>);
+pub struct AgentProcesses(Arc<Mutex<HashMap<(SessionId, u32), Group>>>);
 
 static SHARED: LazyLock<AgentProcesses> = LazyLock::new(AgentProcesses::default);
 
@@ -37,25 +34,30 @@ impl AgentProcesses {
     }
 
     /// Records `session`'s agent process and the group it runs in, if it has one.
-    pub fn insert_in(&self, session: SessionId, pid: u32, group: Option<Arc<dyn ProcessGroup>>) {
-        self.lock().insert(session, Entry { pid, group });
+    pub fn insert_in(&self, session: SessionId, pid: u32, group: Group) {
+        self.lock().insert((session, pid), group);
     }
 
-    /// Forgets `session`'s process. Call when it exits.
+    /// Forgets every process of `session`.
     pub fn remove(&self, session: &SessionId) {
-        self.lock().remove(session);
+        self.lock().retain(|(s, _), _| s != session);
+    }
+
+    /// Forgets `session`'s process `pid` only. Call when that process exits.
+    pub fn remove_process(&self, session: &SessionId, pid: u32) {
+        self.lock().remove(&(session.clone(), pid));
     }
 
     /// Forgets process `pid`, whatever its session. For sessions whose processes come and go.
     pub fn remove_pid(&self, pid: u32) {
-        self.lock().retain(|_, e| e.pid != pid);
+        self.lock().retain(|(_, p), _| *p != pid);
     }
 
     /// The session whose agent process is `pid`, if any.
     pub fn session_of(&self, pid: u32) -> Option<SessionId> {
         self.lock()
-            .iter()
-            .find_map(|(s, e)| (e.pid == pid).then(|| s.clone()))
+            .keys()
+            .find_map(|(s, p)| (*p == pid).then(|| s.clone()))
     }
 
     /// The session whose process group holds `pid`, if any. Asks the OS, so call off async code.
@@ -63,7 +65,7 @@ impl AgentProcesses {
         let groups: Vec<_> = self
             .lock()
             .iter()
-            .filter_map(|(s, e)| e.group.clone().map(|g| (s.clone(), g)))
+            .filter_map(|((s, _), g)| g.clone().map(|g| (s.clone(), g)))
             .collect();
         groups
             .into_iter()
@@ -74,7 +76,7 @@ impl AgentProcesses {
         self.lock().is_empty()
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, Entry>> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<(SessionId, u32), Group>> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -82,6 +84,17 @@ impl AgentProcesses {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_late_exit_of_an_old_process_keeps_the_new_one() {
+        let a = AgentProcesses::default();
+        a.insert("ses_1".into(), 10);
+        // A resume starts a new process under the same session.
+        a.insert("ses_1".into(), 20);
+        a.remove_process(&"ses_1".into(), 10);
+        assert_eq!(a.session_of(20), Some("ses_1".into()));
+        assert_eq!(a.session_of(10), None);
+    }
 
     #[test]
     fn clones_share_one_table() {

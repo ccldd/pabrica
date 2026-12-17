@@ -1264,6 +1264,7 @@ async fn merge_waits_for_confirm_then_cleanup_closes_the_row() {
     h.call(Command::AppConfirm {
         id: confirm,
         allow: true,
+        for_connection: false,
     })
     .await;
     assert_eq!(pending.await.unwrap(), Ok(Reply::Ok));
@@ -2240,6 +2241,7 @@ async fn the_socket_cannot_merge_confirm_or_close_my_review() {
         Command::AppConfirm {
             id: "c1".into(),
             allow: true,
+            for_connection: false,
         },
         Command::SessionPermission {
             id: session,
@@ -2359,6 +2361,7 @@ async fn merge_sends_the_approved_head_and_refuses_a_moved_one() {
     h.call(Command::AppConfirm {
         id: confirm,
         allow: true,
+        for_connection: false,
     })
     .await;
     let _ = pending.await;
@@ -3274,4 +3277,247 @@ async fn sending_back_test_takes_human_review_off_me_until_it_reruns() {
             .any(|n| n.target == target && n.resolved_at.is_none())
     })
     .await;
+}
+
+// ---- review 3 ----
+
+/// The next confirm card: its id, title and whether it offers "this connection".
+async fn next_confirm(h: &H) -> (String, String, bool) {
+    loop {
+        if let Ok(Event::ConfirmRequest {
+            id,
+            title,
+            per_connection,
+            ..
+        }) = h.events.recv_async().await
+        {
+            return (id, title, per_connection);
+        }
+    }
+}
+
+fn confirm(id: String, allow: bool, for_connection: bool) -> Command {
+    Command::AppConfirm {
+        id,
+        allow,
+        for_connection,
+    }
+}
+
+fn patch() -> Command {
+    Command::ConfigPatch {
+        patch: serde_json::json!({ "ui": {} }),
+    }
+}
+
+#[tokio::test]
+async fn a_tokenless_socket_client_needs_my_ok_for_trust_sensitive_writes() {
+    let h = H::new();
+    h.feature("owned").await;
+    h.sessions(1).await;
+    let owned = h.driver.task_of(0);
+    let sock = h.engine.for_socket().with_connection(7);
+    let spawn = |s: &EngineHandle, c: Command| {
+        let s = s.clone();
+        tokio::spawn(async move { s.call(c).await })
+    };
+    // Reads and other writes pass as before.
+    assert!(sock.call(Command::OrchestratorStatus).await.is_ok());
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            sock.call(Command::NotificationRead { ids: vec![] })
+        )
+        .await
+        .unwrap()
+        .is_ok()
+    );
+
+    // config.patch waits for a card; Allow once runs it.
+    let call = spawn(&sock, patch());
+    let (id, title, per_connection) = next_confirm(&h).await;
+    assert!(
+        title.starts_with("An API client wants to config.patch"),
+        "{title}"
+    );
+    assert!(per_connection);
+    h.call(confirm(id, true, false)).await;
+    assert_eq!(call.await.unwrap(), Ok(Reply::Ok));
+
+    // A write to the task an agent works on asks too; Deny refuses it.
+    let call = spawn(
+        &sock,
+        Command::TaskComplete {
+            id: owned.clone(),
+            summary: "not by the agent".into(),
+            artifacts: vec![],
+        },
+    );
+    let (id, title, _) = next_confirm(&h).await;
+    assert!(title.contains("an agent is working on"), "{title}");
+    h.call(confirm(id, false, false)).await;
+    assert_eq!(call.await.unwrap().unwrap_err().code, ErrorCode::Denied);
+    assert_eq!(h.task(&owned).await.status, TaskStatus::InProgress);
+
+    // Allowed for this connection: later calls on it pass, another connection still asks.
+    let call = spawn(
+        &sock,
+        Command::SecretSet {
+            key: "github:github.com".into(),
+            value: "t0k".into(),
+        },
+    );
+    let (id, title, _) = next_confirm(&h).await;
+    assert!(!title.contains("t0k"), "never shows the secret: {title}");
+    h.call(confirm(id, true, true)).await;
+    assert!(call.await.unwrap().is_ok());
+    let again = tokio::time::timeout(Duration::from_secs(2), sock.call(patch())).await;
+    assert_eq!(again.unwrap(), Ok(Reply::Ok));
+    let other = spawn(&h.engine.for_socket().with_connection(8), patch());
+    next_confirm(&h).await;
+
+    // Unanswered for two minutes: denied.
+    h.clock.advance(chrono::Duration::minutes(3));
+    h.feature("tick").await;
+    assert_eq!(other.await.unwrap().unwrap_err().code, ErrorCode::Denied);
+
+    // The window itself is never asked.
+    assert_eq!(h.engine.call(patch()).await, Ok(Reply::Ok));
+}
+
+#[tokio::test]
+async fn agents_and_chats_cannot_fetch_images_or_set_secrets() {
+    let h = H::new();
+    h.feature("img").await;
+    h.sessions(1).await;
+    let token = h.driver.env_of(0, "PABRICA_SESSION_TOKEN");
+    let agent = h.engine.for_socket().with_token(Some(token));
+    let image = Command::ImageGet {
+        provider: "github:github.com".into(),
+        url: "https://github.com/u/a.png".into(),
+    };
+    let err = agent.call(image.clone()).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    let err = agent
+        .call(Command::SecretSet {
+            key: "github:github.com".into(),
+            value: "x".into(),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+
+    let chat = h.new_chat().await;
+    h.call(ask(&chat, "show the image")).await;
+    h.sessions(2).await;
+    let from_chat = h
+        .engine
+        .for_socket()
+        .with_token(Some(h.driver.env_of(1, "PABRICA_SESSION_TOKEN")));
+    let err = from_chat.call(image.clone()).await.unwrap_err();
+    assert_eq!(err.code, ErrorCode::Forbidden);
+    // The window still fetches it.
+    assert!(h.engine.call(image).await.is_ok());
+}
+
+#[tokio::test]
+async fn an_old_processs_late_exit_keeps_the_resumed_one_registered() {
+    let h = H::new();
+    h.feature("take over").await;
+    h.sessions(1).await;
+    let task = h.driver.task_of(0);
+    h.driver.emit(
+        0,
+        AgentEvent::Started {
+            claude_session_id: "claude-1".into(),
+        },
+    );
+    let session = loop {
+        let t = h.task(&task).await;
+        if let Some(s) = t.session
+            && h.store_has_claude_id().await
+        {
+            break s;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    };
+    h.call(Command::TerminalOpen {
+        target: TerminalTarget::Session {
+            id: session.clone(),
+        },
+        size: PtySize { rows: 24, cols: 80 },
+    })
+    .await;
+    // I close the terminal at once; the old headless process has not exited yet.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let pty = h.ptys.0.lock().unwrap().remove(0);
+    drop(pty.output);
+    pty.exited.send(Some(0)).unwrap();
+    h.sessions(2).await;
+    let (pid, procs) = (h.driver.pid_of(1), pabrica_core::AgentProcesses::shared());
+    h.until(|| async { procs.session_of(pid).as_ref() == Some(&session) })
+        .await;
+    h.driver.emit(0, AgentEvent::Exited { code: Some(1) });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(procs.session_of(pid), Some(session));
+    assert_eq!(h.task(&task).await.status, TaskStatus::InProgress);
+    assert_eq!(
+        h.driver.count(),
+        2,
+        "the old exit is not a crash of the new one"
+    );
+}
+
+#[tokio::test]
+async fn a_card_pass_fits_only_that_call_and_ends_with_the_turn() {
+    let h = H::new();
+    let chat = h.new_chat().await;
+    h.call(ask(&chat, "Add a todo")).await;
+    h.sessions(1).await;
+    let token = h.driver.env_of(0, "PABRICA_SESSION_TOKEN");
+    let from_chat = h.engine.for_socket().with_token(Some(token));
+    let todo = |title: &str| {
+        Command::TodoCreate(NewTodo {
+            title: title.into(),
+            body_md: String::new(),
+            due_at: None,
+            links: vec![],
+            reminders: vec![],
+        })
+    };
+    let allow_card = |id: &str, title: &str| {
+        h.driver.emit(
+            0,
+            bash(
+                id,
+                &format!(r#"pabrica api todo.create '{{"title":"{title}"}}'"#),
+            ),
+        );
+        async {
+            let deltas = h
+                .deltas_until(|d| {
+                    matches!(d, ChatDeltaKind::ToolCall(c) if c.state == ToolCallState::AwaitingConfirm)
+                })
+                .await;
+            let Some(ChatDeltaKind::ToolCall(card)) = deltas.last() else {
+                panic!()
+            };
+            h.call(Command::ChatConfirm {
+                chat: chat.clone(),
+                call_id: card.call_id.clone(),
+                allow: true,
+            })
+            .await;
+        }
+    };
+    allow_card("w1", "milk").await;
+    // Another call of the same method does not ride on the pass.
+    assert!(from_chat.call(todo("other")).await.is_err());
+    assert!(from_chat.call(todo("milk")).await.is_ok());
+
+    // A pass the CLI never used ends with the turn.
+    allow_card("w2", "eggs").await;
+    h.driver.emit(0, turn_end("done"));
+    h.deltas_until(is_done).await;
+    assert!(from_chat.call(todo("eggs")).await.is_err());
 }

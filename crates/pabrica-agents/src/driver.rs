@@ -194,6 +194,8 @@ pub struct LaunchSpec {
     pub args: Vec<String>,
     pub cwd: PathBuf,
     pub env: Vec<(String, String)>,
+    /// The session it runs for; its process is registered for the API server before it runs.
+    pub session: Option<SessionId>,
 }
 
 /// A started process with piped stdio.
@@ -242,9 +244,13 @@ impl Launcher for TokioLauncher {
             .kill_on_drop(true);
         crate::contain::prepare_contained(cmd.as_std_mut());
         let mut child = cmd.spawn()?;
-        let group = match child.id().map(crate::contain::contain).transpose() {
-            Ok(g) => g.flatten(),
-            Err(e) => {
+        let group = match child
+            .id()
+            .map(|pid| start_contained(pid, spec.session.as_ref()))
+        {
+            None => None,
+            Some(Ok(g)) => g,
+            Some(Err(e)) => {
                 let _ = child.start_kill();
                 return Err(AgentError::Spawn(e));
             }
@@ -266,6 +272,25 @@ impl Launcher for TokioLauncher {
             child: Box::new(TokioChild(child, group)),
         })
     }
+}
+
+/// Contains process `pid`, registers it for the API server, then lets it run, so nothing it starts
+/// can call `pabrica api` before the server knows it (review 3, finding 9).
+fn start_contained(
+    pid: u32,
+    session: Option<&SessionId>,
+) -> std::io::Result<Option<Arc<dyn ProcessGroup>>> {
+    let group = crate::contain::contain(pid)?;
+    let procs = pabrica_core::AgentProcesses::shared();
+    if let Some(s) = session {
+        procs.insert_in(s.clone(), pid, group.clone());
+    }
+    crate::contain::resume(pid).inspect_err(|_| {
+        if let Some(s) = session {
+            procs.remove_process(s, pid);
+        }
+    })?;
+    Ok(group)
 }
 
 /// The process and its group; dropping the last group handle ends what the session left running.
@@ -346,6 +371,7 @@ impl ClaudeDriver {
             args: claude_args(spec),
             cwd: spec.cwd.clone(),
             env: spec.env.clone(),
+            session: Some(spec.session.clone()),
         }
     }
 }

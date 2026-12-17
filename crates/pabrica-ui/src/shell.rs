@@ -5,6 +5,8 @@
 
 use std::rc::Rc;
 
+use gpui::prelude::FluentBuilder as _;
+
 use gpui::{
     Action, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
     ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
@@ -142,7 +144,6 @@ impl Focusable for Workspace {
 impl Workspace {
     pub fn new(engine: EngineHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
-        panel::init(engine.clone(), Panels::default(), cx);
         window.focus(&focus, cx);
         let board = cx.new(|cx| BoardView::new(engine.clone(), cx));
         let sidebar = cx.new(|cx| Sidebar::new(engine.clone(), cx));
@@ -560,54 +561,57 @@ impl Workspace {
             }
             Event::Navigate { route } => self.go(route, window, cx),
             Event::Focus => window.activate_window(),
-            Event::ConfirmRequest { id, title, command } => {
-                self.confirm(id, title, command.method(), window, cx)
-            }
+            Event::ConfirmRequest {
+                id,
+                title,
+                command,
+                per_connection,
+            } => self.confirm(id, title, command.method(), per_connection, window, cx),
             _ => {}
         }
     }
 
-    /// Asks you to allow a command an API client or agent wants to run, e.g. a merge.
+    /// Asks you to allow a command an API client or agent wants to run, e.g. a merge. An API
+    /// client's call can also be allowed for its whole connection, for 10 minutes (DECISIONS C7).
+    /// Closing the dialog leaves it unanswered; the engine denies it after a while.
     fn confirm(
         &mut self,
         id: String,
         title: String,
         method: &'static str,
+        per_connection: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let engine = self.engine.clone();
         window.open_alert_dialog(cx, move |alert, _, _| {
-            let (allow, deny) = (engine.clone(), engine.clone());
-            let (id_ok, id_no) = (id.clone(), id.clone());
+            let answer = |label: &'static str, allow: bool, for_connection: bool| {
+                let (engine, id) = (engine.clone(), id.clone());
+                Button::new(label)
+                    .label(label)
+                    .when(allow && !for_connection, |b| b.primary())
+                    .on_click(move |_, window, cx| {
+                        let id = id.clone();
+                        let cmd = Command::AppConfirm {
+                            id,
+                            allow,
+                            for_connection,
+                        };
+                        send(&engine, cmd, cx);
+                        window.close_dialog(cx);
+                    })
+            };
+            let mut buttons = h_flex()
+                .gap_2()
+                .justify_end()
+                .child(answer("Deny", false, false));
+            if per_connection {
+                buttons = buttons.child(answer("Allow this connection for 10 minutes", true, true));
+            }
             alert
                 .title(title.clone())
                 .description(format!("Runs `{method}`."))
-                .ok_text("Allow")
-                .cancel_text("Deny")
-                .show_cancel(true)
-                .on_ok(move |_, _, cx| {
-                    send(
-                        &allow,
-                        Command::AppConfirm {
-                            id: id_ok.clone(),
-                            allow: true,
-                        },
-                        cx,
-                    );
-                    true
-                })
-                .on_cancel(move |_, _, cx| {
-                    send(
-                        &deny,
-                        Command::AppConfirm {
-                            id: id_no.clone(),
-                            allow: false,
-                        },
-                        cx,
-                    );
-                    true
-                })
+                .footer(buttons.child(answer("Allow once", true, false)))
         });
     }
 

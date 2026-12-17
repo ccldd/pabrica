@@ -99,12 +99,17 @@ enum Internal {
         session: SessionId,
         error: String,
     },
+    /// An event of the process started by launch `epoch`; a stale epoch is an older process.
     Agent {
         session: SessionId,
+        epoch: u64,
+        pid: Option<u32>,
         event: AgentEvent,
     },
     Gone {
         session: SessionId,
+        epoch: u64,
+        pid: Option<u32>,
     },
     Integration(Vec<IntegrationEvent>),
     Polled(IntegrationHealth),
@@ -166,6 +171,14 @@ struct Term {
 
 type ReplyTx = flume::Sender<Result<Reply, EngineError>>;
 
+/// A socket call waiting for my OK in the window.
+struct Approval {
+    command: Command,
+    connection: Option<u64>,
+    reply: ReplyTx,
+    asked: Timestamp,
+}
+
 struct Core {
     deps: Arc<EngineDeps>,
     state: State,
@@ -187,6 +200,15 @@ struct Core {
     providers: HashMap<ProviderId, LiveProvider>,
     /// Events waiting for my identity on their provider.
     held: Vec<IntegrationEvent>,
+    /// The epoch of each task session's newest process.
+    launches: HashMap<SessionId, u64>,
+    next_launch: u64,
+    /// API calls waiting for my OK (DECISIONS C7), by confirm id.
+    approvals: HashMap<String, Approval>,
+    /// Connections I allowed, until when.
+    allowed: HashMap<u64, Timestamp>,
+    /// Calls I allowed, run after the current message.
+    approved: Vec<(Command, ReplyTx)>,
 }
 
 struct LiveProvider {
@@ -233,6 +255,11 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
         chat_controls: HashMap::new(),
         providers: HashMap::new(),
         held: Vec::new(),
+        launches: HashMap::new(),
+        next_launch: 0,
+        approvals: HashMap::new(),
+        allowed: HashMap::new(),
+        approved: Vec::new(),
     };
     for l in core.state.recover(now) {
         core.launch(l);
@@ -260,7 +287,10 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
     loop {
         tokio::select! {
             env = inbox.requests.recv_async() => match env {
-                Ok(env) => core.command(env).await,
+                Ok(env) => {
+                    core.command(env).await;
+                    core.run_approved().await;
+                }
                 Err(_) => break,
             },
             Ok(m) = rx.recv_async() => core.internal(m),
@@ -286,9 +316,24 @@ async fn run(deps: EngineDeps, inbox: EngineInbox, ext_rx: flume::Receiver<Vec<I
     }
 }
 
+/// Forgets one agent process, so a newer process of the same session stays registered.
+fn forget_process(session: &SessionId, pid: Option<u32>) {
+    if let Some(pid) = pid {
+        pabrica_core::AgentProcesses::shared().remove_process(session, pid);
+    }
+}
+
 /// Debug builds only: lets an end-to-end run answer window-only prompts over the socket.
 fn socket_acts_as_window() -> bool {
     cfg!(debug_assertions) && std::env::var_os("PABRICA_E2E_SOCKET_AS_UI").is_some()
+}
+
+/// `s` cut to `max` characters, with an ellipsis when cut.
+fn short_text(s: &str, max: usize) -> String {
+    match s.char_indices().nth(max) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_owned(),
+    }
 }
 
 fn short(sha: &str) -> &str {
@@ -483,6 +528,21 @@ impl Core {
                 let _ = reply.send(Err(EngineError::new(ErrorCode::Denied, msg)));
             }
         }
+        // An API call nobody answers is denied after two minutes.
+        let cutoff = now - chrono::Duration::minutes(2);
+        let late: Vec<String> = self
+            .approvals
+            .iter()
+            .filter(|(_, a)| a.asked < cutoff)
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in late {
+            if let Some(a) = self.approvals.remove(&id) {
+                let msg = "Nobody allowed this call in the pabrica window in time";
+                let _ = a.reply.send(Err(EngineError::new(ErrorCode::Denied, msg)));
+            }
+        }
+        self.allowed.retain(|_, until| *until > now);
     }
 
     fn fetch_identity(&self, p: Arc<dyn Provider>) {
@@ -546,34 +606,57 @@ impl Core {
             Internal::LaunchFailed { session, error } => {
                 self.state.session_failed(&session, error, now);
             }
+            // An older process of a resumed session: forget only that process (review 3, finding 6).
+            Internal::Agent {
+                session,
+                epoch,
+                pid,
+                event,
+            } if self.launches.get(&session) != Some(&epoch) => {
+                if matches!(event, AgentEvent::Exited { .. }) {
+                    forget_process(&session, pid);
+                }
+            }
+            Internal::Gone {
+                session,
+                epoch,
+                pid,
+            } if self.launches.get(&session) != Some(&epoch) => forget_process(&session, pid),
             // A finished task's process is gone: its slot is free.
             Internal::Agent {
                 session,
+                pid,
                 event: AgentEvent::Exited { .. },
+                ..
             }
-            | Internal::Gone { session }
+            | Internal::Gone { session, pid, .. }
                 if self.state.finishing.remove(&session) =>
             {
                 self.controls.remove(&session);
-                pabrica_core::AgentProcesses::shared().remove(&session);
+                forget_process(&session, pid);
             }
             // The stopped headless process of a session the human took over.
-            Internal::Agent { session, .. } | Internal::Gone { session }
+            Internal::Agent { session, pid, .. } | Internal::Gone { session, pid, .. }
                 if self.state.is_interactive(&session) =>
             {
                 self.controls.remove(&session);
-                pabrica_core::AgentProcesses::shared().remove(&session);
+                forget_process(&session, pid);
             }
-            Internal::Agent { session, event } => {
+            Internal::Agent {
+                session,
+                pid,
+                event,
+                ..
+            } => {
                 if matches!(event, AgentEvent::Exited { .. }) {
                     self.controls.remove(&session);
-                    pabrica_core::AgentProcesses::shared().remove(&session);
+                    forget_process(&session, pid);
                 }
                 self.state.on_agent_event(&session, event, now);
             }
-            Internal::Gone { session } => {
+            Internal::Gone { session, pid, .. } => {
                 self.controls.remove(&session);
-                pabrica_core::AgentProcesses::shared().remove(&session);
+                forget_process(&session, pid);
                 self.state.session_gone(&session, None, now);
             }
             Internal::Integration(evs) => self.integration(evs),
@@ -677,16 +760,26 @@ impl Core {
             .state
             .session(&session)
             .is_some_and(|s| s.state == SessionState::Starting);
+        let pid = handle.pid;
         if !wanted {
-            // The task closed while the workspace was being prepared.
+            // The task closed while the workspace was being prepared. The launcher registered
+            // the process; it stays registered until it is gone.
             let _ = handle.control.send(AgentControl::Stop);
+            let events = handle.events;
+            tokio::spawn(async move {
+                while events.recv_async().await.is_ok() {}
+                forget_process(&session, pid);
+            });
             return;
         }
         self.state.live.insert(session.clone());
-        // The API server holds this process's descendants to the session's token.
-        if let Some(pid) = handle.pid {
+        // The launcher registered it before it ran; this also covers launchers that did not.
+        if let Some(pid) = pid {
             pabrica_core::AgentProcesses::shared().insert_in(session.clone(), pid, handle.group);
         }
+        self.next_launch += 1;
+        let epoch = self.next_launch;
+        self.launches.insert(session.clone(), epoch);
         self.controls.insert(session.clone(), handle.control);
         let task = self.state.session_mut(&session).and_then(|s| {
             s.cwd = workspace.path.clone();
@@ -707,10 +800,16 @@ impl Core {
             while let Ok(event) = events.recv_async().await {
                 let _ = tx.send(Internal::Agent {
                     session: session.clone(),
+                    epoch,
+                    pid,
                     event,
                 });
             }
-            let _ = tx.send(Internal::Gone { session });
+            let _ = tx.send(Internal::Gone {
+                session,
+                epoch,
+                pid,
+            });
         });
     }
 
@@ -1015,7 +1114,10 @@ impl Core {
         let params = serde_json::to_value(command).ok()?.get("params").cloned();
         let own = params.is_none_or(|p| crate::events::own_target(&p, task));
         let method = command.method();
-        if method == "config.patch" || method.starts_with("terminal.") {
+        if method == "config.patch"
+            || method.starts_with("terminal.")
+            || (method.starts_with("secret.") && command.writes())
+        {
             return Some(format!("{method} does not work from an agent session"));
         }
         (command.writes() && !own).then(|| {
@@ -1033,6 +1135,7 @@ impl Core {
             origin,
             session,
             token,
+            connection,
             reply,
         } = env;
         let session = match self
@@ -1050,13 +1153,94 @@ impl Core {
             .flatten()
             .or_else(|| self.foreign(session.as_ref(), &command))
             .or_else(|| {
+                // Images are fetched with my token: never for an agent or a chat (review 3, finding 4).
+                (session.is_some() && matches!(command, Command::ImageGet { .. }))
+                    .then(|| "image.get does not work from an agent session or a chat".to_owned())
+            })
+            .or_else(|| {
                 let s = session.as_ref()?;
-                self.chats.refuses(s, command.method(), command.writes())
+                self.chats.refuses(s, &command)
             });
         if let Some(why) = refused {
             let _ = reply.send(Err(EngineError::new(ErrorCode::Forbidden, why)));
             return;
         }
+        let now = self.now();
+        // A socket client without a session token may be an agent's escaped child (WMI, Task
+        // Scheduler, COM), so trust-sensitive writes wait for my OK in the window (DECISIONS C7).
+        if origin == Origin::Socket
+            && !socket_acts_as_window()
+            && session.is_none()
+            && let Some(what) = self.needs_approval(&command)
+            && !connection.is_some_and(|c| self.allowed.get(&c).is_some_and(|t| *t > now))
+        {
+            let id = NotificationId::new().0;
+            self.bus.publish(Event::ConfirmRequest {
+                id: id.clone(),
+                title: format!("An API client wants to {what}"),
+                command: Box::new(command.clone()),
+                per_connection: connection.is_some(),
+            });
+            self.approvals.insert(
+                id,
+                Approval {
+                    command,
+                    connection,
+                    reply,
+                    asked: now,
+                },
+            );
+            return;
+        }
+        self.execute(command, reply).await;
+    }
+
+    /// Runs the commands I allowed since the last message.
+    async fn run_approved(&mut self) {
+        for (command, reply) in std::mem::take(&mut self.approved) {
+            self.execute(command, reply).await;
+        }
+    }
+
+    /// What a write from a socket client without a token would do, when it needs my OK: config,
+    /// secrets, terminals, and any write to a task or row a running agent session owns.
+    fn needs_approval(&self, command: &Command) -> Option<String> {
+        let method = command.method();
+        let params = serde_json::to_value(command)
+            .ok()
+            .and_then(|v| v.get("params").cloned())
+            .unwrap_or_default();
+        let s = |k: &str| params.get(k).and_then(serde_json::Value::as_str);
+        if method.starts_with("secret.") && command.writes() {
+            return Some(format!("{method} {}", s("key").unwrap_or("")));
+        }
+        if method == "config.patch" || method.starts_with("terminal.") {
+            let mut p = params.to_string();
+            if method == "terminal.input" {
+                p = "(keystrokes)".into();
+            }
+            return Some(format!("{method} {}", short_text(&p, 160)));
+        }
+        if !command.writes() {
+            return None;
+        }
+        let task = s("task_id").or_else(|| method.starts_with("task.").then(|| s("id")).flatten());
+        let row = s("row_id").or_else(|| method.starts_with("row.").then(|| s("id")).flatten());
+        let owned = self
+            .state
+            .live
+            .iter()
+            .filter_map(|id| self.state.session(id)?.task_id.as_ref())
+            .filter_map(|t| self.state.task(t).ok())
+            .find(|t| task == Some(t.id.0.as_str()) || row == Some(t.row_id.0.as_str()))?;
+        Some(format!(
+            "{method} on \"{}\", which an agent is working on",
+            owned.title
+        ))
+    }
+
+    /// Runs a command that passed every check.
+    async fn execute(&mut self, command: Command, reply: ReplyTx) {
         let now = self.now();
         use Command::*;
         let result: Result<Reply, EngineError> = match command {
@@ -1118,11 +1302,30 @@ impl Core {
                         pr: pr.clone(),
                         method,
                     }),
+                    per_connection: false,
                 });
                 self.confirms.insert(id, (pr, method, sha, reply, now));
                 return;
             }
-            AppConfirm { id, allow } => match self.confirms.remove(&id) {
+            AppConfirm {
+                id,
+                allow,
+                for_connection,
+            } if self.approvals.contains_key(&id) => {
+                if let Some(a) = self.approvals.remove(&id) {
+                    if !allow {
+                        let msg = "The user denied this call in the pabrica window";
+                        let _ = a.reply.send(Err(EngineError::new(ErrorCode::Denied, msg)));
+                    } else {
+                        if for_connection && let Some(c) = a.connection {
+                            self.allowed.insert(c, now + chrono::Duration::minutes(10));
+                        }
+                        self.approved.push((a.command, a.reply));
+                    }
+                }
+                Ok(Reply::Ok)
+            }
+            AppConfirm { id, allow, .. } => match self.confirms.remove(&id) {
                 Some((pr, method, sha, waiting, _)) => {
                     // The head may have moved while the dialog was open.
                     let check = if allow {
@@ -1708,6 +1911,13 @@ impl Core {
         if !self.chats.launched(&chat, epoch) {
             // The chat was deleted, or a newer process replaced this one.
             let _ = handle.control.send(AgentControl::Stop);
+            let (events, pid) = (handle.events, handle.pid);
+            tokio::spawn(async move {
+                while events.recv_async().await.is_ok() {}
+                if let Some(pid) = pid {
+                    pabrica_core::AgentProcesses::shared().remove_pid(pid);
+                }
+            });
             return;
         }
         self.chat_controls

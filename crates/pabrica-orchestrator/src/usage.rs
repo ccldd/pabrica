@@ -76,18 +76,34 @@ impl StoreBaselines {
     }
 }
 
+// The driver calls these from its async stream reader, so SQLite runs off the async workers.
 impl pabrica_agents::stream::UsageBaselines for StoreBaselines {
     fn get(&self, claude_session: &str) -> Option<Vec<ModelUsage>> {
-        self.0
-            .kv_get(&Self::key(claude_session))
-            .inspect_err(|e| tracing::warn!("reading a usage baseline: {e}"))
-            .ok()
-            .flatten()
+        let read = || {
+            self.0
+                .kv_get(&Self::key(claude_session))
+                .inspect_err(|e| tracing::warn!("reading a usage baseline: {e}"))
+                .ok()
+                .flatten()
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(read)
+            }
+            _ => read(),
+        }
     }
 
     fn put(&self, claude_session: &str, totals: &[ModelUsage]) {
-        if let Err(e) = self.0.kv_set(&Self::key(claude_session), &totals) {
-            tracing::warn!("saving a usage baseline: {e}");
+        let (store, key, totals) = (self.0.clone(), Self::key(claude_session), totals.to_vec());
+        let save = move || {
+            if let Err(e) = store.kv_set(&key, &totals) {
+                tracing::warn!("saving a usage baseline: {e}");
+            }
+        };
+        match tokio::runtime::Handle::try_current() {
+            Ok(h) => drop(h.spawn_blocking(save)),
+            Err(_) => save(),
         }
     }
 }
@@ -134,5 +150,20 @@ mod baseline_tests {
         // Another Claude session starts from nothing.
         let other = StreamState::with_baselines(Some(open())).turn_usage(&result("s-2", 10, 0.1));
         assert_eq!(other[0].tokens.output, 10);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn baselines_are_read_and_saved_off_the_async_workers() {
+        let dir = tempfile::tempdir().unwrap();
+        let b = StoreBaselines(pabrica_store::Store::open(&dir.path().join("p.db")).unwrap());
+        let totals = result("s-1", 5, 0.5).model_usage;
+        b.put("s-1", &totals);
+        for _ in 0..200 {
+            if b.get("s-1").is_some() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert_eq!(b.get("s-1"), Some(totals));
     }
 }

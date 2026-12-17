@@ -1,6 +1,7 @@
 //! Accepts socket connections and forwards each request to the engine. Owned by stream S9.
 
 use std::io;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use interprocess::local_socket::tokio::{Listener, Stream, prelude::*};
@@ -86,29 +87,31 @@ pub fn spawn_server(
         .spawn(move || rt.block_on(server.run(engine)))?)
 }
 
+/// Numbers connections, so I can allow one for a while (DECISIONS C7).
+static NEXT_CONNECTION: AtomicU64 = AtomicU64::new(1);
+
 async fn handle_conn(conn: Stream, engine: EngineHandle) {
+    let engine = engine.with_connection(NEXT_CONNECTION.fetch_add(1, Ordering::Relaxed));
+    let agents = AgentProcesses::shared();
+    // Worked out at accept, before any request is read: a client that writes and exits, or
+    // hides its process, is `Unknown` rather than plain (review 3, finding 3). An agent's
+    // process is registered before it runs, so none can connect before it is known.
+    let standing = if agents.is_empty() {
+        Standing::Plain
+    } else {
+        Standing::of(caller_of(&conn, &agents).await.as_ref(), &agents)
+    };
     let mut lines = BufReader::new(&conn).lines();
     let mut out = &conn;
-    let agents = AgentProcesses::shared();
-    // Walked once, on the first request, while the client is alive and connected.
-    let mut caller: Option<Option<Caller>> = None;
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
         }
-        let session = if agents.is_empty() {
-            Ok(request_session(&line))
-        } else {
-            if caller.is_none() {
-                caller = Some(caller_of(&conn, &agents).await);
-            }
-            let standing = Standing::of(caller.as_ref().and_then(Option::as_ref), &agents);
-            check_standing(
-                &standing,
-                request_session(&line),
-                request_token(&line).as_deref(),
-            )
-        };
+        let session = check_standing(
+            &standing,
+            request_session(&line),
+            request_token(&line).as_deref(),
+        );
         let response = match (session, parse_request(&line)) {
             (_, Err(bad)) => bad,
             (Err(why), Ok((id, _))) => Response::err(id, ErrorCode::Forbidden, why),

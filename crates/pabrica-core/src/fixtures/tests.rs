@@ -351,6 +351,15 @@ fn api_example_shapes() {
     assert_eq!(Reply::Ok.to_result_value(), serde_json::Value::Null);
     let b = Reply::Board(BoardSnapshot::default()).to_result_value();
     assert!(b["rows"].is_array());
+    // Image bytes are one base64 string, not a list of numbers (review 3, finding 5).
+    let img = Reply::Image {
+        content_type: Some("image/png".into()),
+        bytes: b"\x89PNG".to_vec(),
+    };
+    let v = img.to_result_value();
+    assert_eq!(v["bytes"], "iVBORw==");
+    let back: Reply = serde_json::from_value(serde_json::json!({ "image": v })).unwrap();
+    assert_eq!(back, img);
 }
 
 #[test]

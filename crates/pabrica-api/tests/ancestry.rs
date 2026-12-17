@@ -15,6 +15,7 @@ const PROBE: &str = "PABRICA_PROBE_SOCKET";
 const RAW: &str = "PABRICA_PROBE_RAW";
 const MIDDLE: &str = "PABRICA_PROBE_MIDDLE";
 const ORPHAN: &str = "PABRICA_PROBE_ORPHAN";
+const LEAVE: &str = "PABRICA_PROBE_LEAVE";
 const PROBE_ARGS: [&str; 4] = ["--exact", "probe_child", "--nocapture", "--test-threads=1"];
 
 fn pipe() -> String {
@@ -50,6 +51,13 @@ fn probe_child() {
         while !gone() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
+    }
+    if let Ok(req) = std::env::var(LEAVE) {
+        // Writes a request with no newline and exits: the server reads it only at EOF.
+        let name = sock.as_str().to_ns_name::<GenericNamespaced>().unwrap();
+        let mut s = Stream::connect(name).unwrap();
+        std::io::Write::write_all(&mut s, req.as_bytes()).unwrap();
+        return;
     }
     if std::env::var_os(RAW).is_some() {
         let name = sock.as_str().to_ns_name::<GenericNamespaced>().unwrap();
@@ -135,6 +143,43 @@ fn a_tokenless_call_from_under_an_agent_is_refused() {
     );
     // With one, it goes on to the engine (which checks the token; the fake does not).
     assert_eq!(probe_says(spawn_probe(&sock, false, Some("t"))), ok);
+    agents.remove(&"ses_a".into());
+    agents.remove(&"ses_other".into());
+}
+
+#[test]
+fn a_request_left_by_a_client_that_exited_is_refused() {
+    let engine = FakeEngine::start();
+    let agents = AgentProcesses::shared();
+    let sock = pipe();
+    spawn_server(engine.clone(), &sock).unwrap();
+    let req = r#"{"id":1,"method":"todo.create","params":{"title":"left behind"}}"#;
+    // The agent is `cmd`, registered by pid only (no job) before it runs.
+    let mut c = Command::new("cmd");
+    c.arg("/C")
+        .arg(std::env::current_exe().unwrap())
+        .args(PROBE_ARGS)
+        .env(PROBE, &sock)
+        .env(LEAVE, req)
+        .env_remove("PABRICA_SESSION_ID")
+        .env_remove("PABRICA_SESSION_TOKEN")
+        .stdout(Stdio::null());
+    pabrica_agents::contain::prepare_contained(&mut c);
+    let mut agent = c.spawn().unwrap();
+    let _job = pabrica_agents::contain::contain(agent.id()).unwrap();
+    agents.insert("ses_leave".into(), agent.id());
+    pabrica_agents::contain::resume(agent.id()).unwrap();
+    agent.wait().unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    agents.remove(&"ses_leave".into());
+    // Before the fix the server walked the chain at the first line, after the client was gone,
+    // found nothing and let it through as plain.
+    let todos = engine
+        .call_blocking(
+            pabrica_core::Command::from_method("todo.list", serde_json::json!({})).unwrap(),
+        )
+        .unwrap();
+    assert!(!format!("{todos:?}").contains("left behind"), "{todos:?}");
 }
 
 /// An agent in a job runs `cmd /C` -> a middle process that starts the probe and exits first.
@@ -175,17 +220,20 @@ fn a_tokenless_call_from_an_orphan_in_an_agents_job_is_refused() {
     // The parent walk alone misses the orphan: registered by pid only, it passes as plain.
     let (pid, _job, agent) = orphan_under_a_job(&sock, None);
     agents.insert("ses_walk_only".into(), pid);
+    pabrica_agents::contain::resume(pid).unwrap();
     assert_eq!(probe_says(agent), ok);
     agents.remove(&"ses_walk_only".into());
 
     // With the job registered, the server sees the orphan is under the agent.
     let (pid, job, agent) = orphan_under_a_job(&sock, None);
     agents.insert_in("ses_job".into(), pid, Some(job));
+    pabrica_agents::contain::resume(pid).unwrap();
     assert_eq!(probe_says(agent), "PROBE ok=false code=Forbidden");
     agents.remove(&"ses_job".into());
 
     let (pid, job, agent) = orphan_under_a_job(&sock, Some("t"));
     agents.insert_in("ses_job_t".into(), pid, Some(job));
+    pabrica_agents::contain::resume(pid).unwrap();
     assert_eq!(probe_says(agent), ok);
     agents.remove(&"ses_job_t".into());
 }
