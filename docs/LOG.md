@@ -298,3 +298,9 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - If the PR detail fetch fails at launch, a PR row falls back to a new `pabrica/<slug>` branch.
 - **Still blocked on the user:** CI needs `gh auth refresh -h github.com -s workflow --user ccldd`, then `git mv .github/ci.yml.pending .github/workflows/ci.yml` and push.
 - **Next if resumed:** parent-process check for socket callers; persist the usage baseline; a second live E2E run covering branch push, allowed tools, agent pool and snooze; ADO inline images.
+
+## 2026-12-17 14:05 — Resumed (user: "you can continue"); batch 6
+- Spawned (all opus):
+  - **E2E run 2**: persist the usage baseline, then a second live run covering branch push to a bare origin, allowed_tools, two developers in parallel, send-back, snooze across restart, session tokens, status history, usage after restart. Owns orchestrator, agents, store, main.rs.
+  - **API security**: close the known gap — find the socket caller's process and parents; calls from descendants of an agent process must carry a valid session token. Owns pabrica-api; hands back the engine change.
+  - **Integrations + UI**: authenticated inline images (ADO attachments, GitHub/GitLab uploads; provider host only, size cap); fake work-item sample + screenshot.
