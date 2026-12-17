@@ -63,17 +63,25 @@ What an agent cannot do:
 
 **Each agent runs in its own group.** The parent walk alone broke under Git Bash, which runs each command through a short-lived fork, so the caller's parent is already gone (E2E run 2). So `contain.rs` starts every `claude` process in a group that its descendants cannot leave:
 
-- **Windows: a job object.** The process starts suspended, joins a new job, then resumes, so nothing it starts escapes. The job has `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when the process exits and the driver drops the job, whatever the session left running is killed. The server asks `IsProcessInJob` for each registered agent, then falls back to the walk.
+- **Windows: a job object.** The process starts suspended and joins a new job. The launcher registers it for the API server, then resumes it, so nothing it starts can call before the server knows it. The job has `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when the process exits and the driver drops the job, whatever the session left running is killed. The server reads each registered job's process list (`QueryInformationJobObject`), so it never has to open the client, then falls back to the walk. If no job can be made, the agent does not start.
+- **One entry per process.** The table is keyed by session and pid. A resumed session runs a new process under the same id, and the old one's late exit removes only its own entry. The engine also drops events from an older process of a session.
 - **Linux: a process group.** The process leads a new group (`process_group(0)`), and the server reads the client's group from `/proc/<pid>/stat`. Bash without job control keeps its commands in that group.
 - **Take over and resume.** "Take over in terminal" stops the headless process (its job closes) and starts `claude --resume` in a PTY that pabrica spawns itself, outside any job. Every `--resume` is a new process with a new job.
 - **Chats too.** A chat process gets a token bound to its session, and is registered and contained like a task agent. A call with a chat's token is held to what the chat may do without asking: reads always, writes only when the chat allows changes and the method is not one that always asks. A write I allowed on a card passes once (`Chats::refuses`).
 
 What this does not cover:
 
-- **Leaving the group.** On Linux a child can call `setpgid` or `setsid`, then orphan itself, and both checks miss it. A Windows job cannot be left (we do not allow breakaway).
+- **Starting a process outside the group.** A Windows job allows no breakaway, but an agent can still start a process that is not its child: through WMI (`Win32_Process.Create`), Task Scheduler, or an out-of-process COM server. That process's parent is a system service, so neither check finds the agent. On Linux a child can also call `setpgid` or `setsid` and orphan itself.
 - **Linux after the agent exits.** A process group is not killed when the session ends, and its entry is gone, so a leftover child counts as plain.
 - **macOS.** The socket does not give the peer's pid there, so every client counts as plain, and agents get no group.
 - **The "Take over in terminal" process** is not registered. It gets the session token anyway.
+
+### Layers, so an escape gains little (DECISIONS C7)
+
+1. **The token.** A call with an agent's token is held to that session's task and row (or to what a chat may do).
+2. **Where the caller runs.** A client in an agent's job or under its process must send the token. A client that is gone or cannot be opened counts as unknown and must send one too, while any agent runs.
+3. **Your OK in the window.** A call with no token, which is what an escaped process looks like, may read everything. But `config.patch`, `secret.set`, `secret.delete`, `terminal.*` and any write to a task or row a running agent owns wait for a card in the window: Allow once, Allow this connection for 10 minutes, or Deny. No answer in two minutes is a deny. The window itself is never asked.
+4. **No images for agents.** `image.get` sends my token to the provider, so it is refused for agent and chat sessions, and only fetches upload and attachment routes.
 
 Keep `allowed_tools` to commands whose behaviour the agent cannot change all the same.
 
@@ -190,3 +198,4 @@ S6 driver done (2026-12-16). In `pabrica-agents`:
 - **E2E (2026-12-17):** first real run with opus (see `docs/E2E.md`). Child processes get pabrica's folder first on PATH. Each phase gets a brief (`kind_brief`); Research, Plan and Investigate must not change files. Task sessions pass `--allowedTools` for `TASK_AGENT_METHODS`. `AgentControl::Finish` lets the last turn end (120 s) so its usage is kept.
 - **One command per call (2026-12-17):** rule 5 of `system_rules` asks for Read, Grep and Glob over `cat`/`grep`/`find`, and one command per Bash call with no chains. Test: `rules_ask_for_one_command_per_bash_call`.
 - **Containment (2026-12-17):** `contain::prepare_contained` and `contain::contain` put each `claude` process in a job object (Windows) or a process group (Linux). `SessionHandle::group` carries it; the engine registers it with `AgentProcesses::insert_in`, and the API server checks it before the parent walk. Chats get `PABRICA_SESSION_ID` and `PABRICA_SESSION_TOKEN`, are registered and contained, and their token is held to what the chat may do. Tests: `a_contained_process_runs_in_its_job_and_dies_with_it`, `a_tokenless_call_from_an_orphan_in_an_agents_job_is_refused`, `a_chat_is_contained_and_its_token_allows_only_what_the_chat_may_do`. `real_claude_turn` ran once with opus, contained.
+- **Review 3 (2026-12-17):** the spec no longer says a job cannot be left; see "Layers". `contain` no longer resumes: `start_contained` in the launcher registers the process (`LaunchSpec::session`) between `contain` and `resume`, and a job that cannot be made stops the launch. `Job::contains` reads the job's pid list. `AgentProcesses` is keyed by session and pid (`remove_process`), and the engine tags each process's events with a launch epoch. Tests: `a_contained_process_waits_for_resume_and_a_missing_job_fails`, `a_late_exit_of_an_old_process_keeps_the_new_one`, `an_old_processs_late_exit_keeps_the_resumed_one_registered`, `a_tokenless_socket_client_needs_my_ok_for_trust_sensitive_writes`, `agents_and_chats_cannot_fetch_images_or_set_secrets`, `a_card_pass_fits_only_that_call_and_ends_with_the_turn`. A chat's card pass now fits only that exact call and ends with the turn. Baselines are read with `block_in_place` and saved with `spawn_blocking`.

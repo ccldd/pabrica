@@ -29,7 +29,11 @@ pabrica api version --pretty                         # indented output
 
 `not_found`, `invalid_params`, `unknown_method`, `rule` (breaks a board rule, such as an illegal status change), `conflict`, `unsupported`, `denied` (you said no), `remote` (GitHub, ADO or GitLab failed), `internal`, `stopped` (the engine shut down), `forbidden` (only the pabrica window may do this, or an agent session reached past its own task).
 
-Inside an agent session the CLI sends `PABRICA_SESSION_ID` and `PABRICA_SESSION_TOKEN` with each call. A session id without its matching token is refused. A call from a session may change only its own task and row, and may not use `config.patch` or `terminal.*`. Snoozing or reopening a Human review or Merge task works only from the window.
+Inside an agent session the CLI sends `PABRICA_SESSION_ID` and `PABRICA_SESSION_TOKEN` with each call. A session id without its matching token is refused. A call from a session may change only its own task and row, and may not use `config.patch`, `secret.set`, `secret.delete`, `terminal.*` or `image.get`. Snoozing or reopening a Human review or Merge task works only from the window.
+
+### Calls the window must allow
+
+A call with no session token can read anything. A few writes wait until you answer a card in the pabrica window: `config.patch`, `secret.set`, `secret.delete`, `terminal.*`, and any write to a task or row an agent is working on. The card offers **Allow once**, **Allow this connection for 10 minutes** and **Deny**. With no answer in about two minutes the call fails with `denied`.
 
 ## Watch the board
 
@@ -50,7 +54,8 @@ pabrica api events.subscribe '{"topics":["todo"]}'   # the same thing, long form
 You only need this if you are not using the CLI.
 
 - **Where**: the named pipe `pabrica-<username>` on Windows. Elsewhere `$XDG_RUNTIME_DIR/pabrica.sock`, else `pabrica.sock` in the data folder (`$PABRICA_DATA_DIR`, `$XDG_DATA_HOME/pabrica` or `~/.local/share/pabrica`). `PABRICA_SOCKET` overrides it on every OS.
-- **Who**: only your own OS user can connect. There is no token.
+- **Who**: only your own OS user can connect. You need no token, though some writes wait for the window (see "Calls the window must allow").
+- **Bytes**: `image.get` returns `{"content_type": "...", "bytes": "<base64>"}`.
 - **Framing**: one JSON object per line each way. Requests on one connection are answered in order.
 
 ```json
