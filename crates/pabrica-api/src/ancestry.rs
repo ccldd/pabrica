@@ -1,0 +1,368 @@
+//! Who is calling: the client's process and its parents. A client that runs under an agent
+//! process the engine started must prove its session with the token (see `agents-claude.md`).
+
+use pabrica_core::{AgentProcesses, SessionId};
+
+/// One process in a caller's chain. `started` is in OS units and only compared on one machine.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Proc {
+    pub pid: u32,
+    pub started: Option<u64>,
+}
+
+/// What the server needs from the OS process table. Tests use a fake.
+pub trait ProcessTable {
+    fn parent(&self, pid: u32) -> Option<u32>;
+    fn started(&self, pid: u32) -> Option<u64>;
+}
+
+/// Deeper chains are cut here: real ones are far shorter.
+const MAX_DEPTH: usize = 64;
+
+/// The connecting client and its ancestors, nearest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Caller {
+    pub chain: Vec<Proc>,
+}
+
+impl Caller {
+    /// Walks from `pid` up through its parents. A parent that started after its child is a
+    /// reused pid, so the walk stops there; so it does at a loop or pid 0.
+    pub fn walk(table: &impl ProcessTable, pid: u32) -> Caller {
+        let mut chain = vec![Proc {
+            pid,
+            started: table.started(pid),
+        }];
+        while chain.len() < MAX_DEPTH {
+            let child = chain.iter().rev().find_map(|p| p.started);
+            let Some(parent) = chain.last().and_then(|c| table.parent(c.pid)) else {
+                break;
+            };
+            if parent == 0 || chain.iter().any(|p| p.pid == parent) {
+                break;
+            }
+            let started = table.started(parent);
+            if let (Some(c), Some(p)) = (child, started)
+                && p > c
+            {
+                break;
+            }
+            chain.push(Proc {
+                pid: parent,
+                started,
+            });
+        }
+        Caller { chain }
+    }
+
+    /// The chain of `pid` from this machine's process table.
+    pub fn of_pid(pid: u32) -> Caller {
+        Caller::walk(&os::Table::snapshot(), pid)
+    }
+
+    /// The nearest agent session this caller runs under, itself included.
+    pub fn agent_session(&self, agents: &AgentProcesses) -> Option<SessionId> {
+        self.chain.iter().find_map(|p| agents.session_of(p.pid))
+    }
+}
+
+/// Where a socket client stands, worked out once per connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Standing {
+    /// Not under any agent process: the human's CLI, a script, another app.
+    Plain,
+    /// Under the agent process of this session.
+    Agent(SessionId),
+    /// The peer's process could not be read, so it may be under an agent.
+    Unknown,
+}
+
+impl Standing {
+    pub fn of(caller: Option<&Caller>, agents: &AgentProcesses) -> Standing {
+        match caller {
+            None => Standing::Unknown,
+            Some(c) => c
+                .agent_session(agents)
+                .map_or(Standing::Plain, Standing::Agent),
+        }
+    }
+}
+
+/// The session a request speaks for, given where its sender stands, or why it is refused.
+/// Plain clients pass as they are; the engine still checks any session and token they send.
+pub fn check_standing(
+    standing: &Standing,
+    session: Option<SessionId>,
+    token: Option<&str>,
+) -> Result<Option<SessionId>, String> {
+    const NEED: &str = "This process runs inside an agent session, so its calls must carry \
+                        PABRICA_SESSION_TOKEN";
+    match (standing, session, token) {
+        (Standing::Plain, s, _) => Ok(s),
+        (_, _, None) => Err(NEED.into()),
+        (Standing::Unknown, s, Some(_)) => Ok(s),
+        (Standing::Agent(a), None, Some(_)) => Ok(Some(a.clone())),
+        (Standing::Agent(a), Some(s), Some(_)) if *a == s => Ok(Some(s)),
+        (Standing::Agent(_), Some(_), Some(_)) => {
+            Err("This process runs inside another agent session".into())
+        }
+    }
+}
+
+/// The peer's process id. `Ok(None)` where the OS does not say (macOS): such clients count as
+/// plain, a documented gap.
+// The pid is u32 on Windows but i32 on Unix.
+#[allow(clippy::useless_conversion)]
+pub fn peer_pid(
+    conn: &impl interprocess::local_socket::traits::StreamCommon,
+) -> std::io::Result<Option<u32>> {
+    Ok(conn.peer_creds()?.pid().and_then(|p| u32::try_from(p).ok()))
+}
+
+#[cfg(windows)]
+mod os {
+    use std::collections::HashMap;
+
+    use windows_sys::Win32::Foundation::{CloseHandle, FILETIME, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    /// Parent ids from one Toolhelp snapshot; start times read live.
+    pub struct Table(HashMap<u32, u32>);
+
+    impl Table {
+        pub fn snapshot() -> Table {
+            let mut parents = HashMap::new();
+            // SAFETY: plain call; the handle is closed below.
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snap == INVALID_HANDLE_VALUE {
+                return Table(parents);
+            }
+            let mut e = PROCESSENTRY32W {
+                dwSize: size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            // SAFETY: `snap` is a live snapshot and `e.dwSize` is set.
+            let mut ok = unsafe { Process32FirstW(snap, &mut e) };
+            while ok != 0 {
+                parents.insert(e.th32ProcessID, e.th32ParentProcessID);
+                // SAFETY: as above.
+                ok = unsafe { Process32NextW(snap, &mut e) };
+            }
+            // SAFETY: we opened `snap` above.
+            unsafe { CloseHandle(snap) };
+            Table(parents)
+        }
+    }
+
+    impl super::ProcessTable for Table {
+        fn parent(&self, pid: u32) -> Option<u32> {
+            self.0.get(&pid).copied()
+        }
+
+        /// Creation time in 100 ns ticks since 1601.
+        fn started(&self, pid: u32) -> Option<u64> {
+            // SAFETY: plain call; the handle is closed below.
+            let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if h.is_null() {
+                return None;
+            }
+            let zero = FILETIME {
+                dwLowDateTime: 0,
+                dwHighDateTime: 0,
+            };
+            let (mut c, mut x, mut k, mut u) = (zero, zero, zero, zero);
+            // SAFETY: `h` is a live process handle and all four out-pointers are valid.
+            let ok = unsafe { GetProcessTimes(h, &mut c, &mut x, &mut k, &mut u) };
+            // SAFETY: we opened `h` above.
+            unsafe { CloseHandle(h) };
+            (ok != 0).then(|| (u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod os {
+    /// Reads `/proc/<pid>/stat` on demand.
+    pub struct Table;
+
+    impl Table {
+        pub fn snapshot() -> Table {
+            Table
+        }
+    }
+
+    fn stat(pid: u32) -> Option<(u32, u64)> {
+        super::parse_stat(&std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?)
+    }
+
+    impl super::ProcessTable for Table {
+        fn parent(&self, pid: u32) -> Option<u32> {
+            stat(pid).map(|s| s.0)
+        }
+
+        /// Clock ticks since boot.
+        fn started(&self, pid: u32) -> Option<u64> {
+            stat(pid).map(|s| s.1)
+        }
+    }
+}
+
+/// macOS and the rest: no table, so the chain is the client alone (a documented gap).
+#[cfg(not(any(windows, target_os = "linux")))]
+mod os {
+    pub struct Table;
+
+    impl Table {
+        pub fn snapshot() -> Table {
+            Table
+        }
+    }
+
+    impl super::ProcessTable for Table {
+        fn parent(&self, _pid: u32) -> Option<u32> {
+            None
+        }
+
+        fn started(&self, _pid: u32) -> Option<u64> {
+            None
+        }
+    }
+}
+
+/// `(ppid, starttime)` from a `/proc/<pid>/stat` line. The name may hold spaces and `)`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn parse_stat(line: &str) -> Option<(u32, u64)> {
+    let mut f = line.get(line.rfind(')')? + 1..)?.split_whitespace();
+    // After the name: state, ppid, then starttime is the 20th.
+    let ppid = f.nth(1)?.parse().ok()?;
+    let start = f.nth(17)?.parse().ok()?;
+    Some((ppid, start))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// pid -> (parent, started)
+    struct Fake(HashMap<u32, (u32, Option<u64>)>);
+
+    impl Fake {
+        fn new(rows: &[(u32, u32, Option<u64>)]) -> Fake {
+            Fake(rows.iter().map(|&(p, pp, s)| (p, (pp, s))).collect())
+        }
+    }
+
+    impl ProcessTable for Fake {
+        fn parent(&self, pid: u32) -> Option<u32> {
+            self.0.get(&pid).map(|r| r.0)
+        }
+        fn started(&self, pid: u32) -> Option<u64> {
+            self.0.get(&pid).and_then(|r| r.1)
+        }
+    }
+
+    fn pids(c: &Caller) -> Vec<u32> {
+        c.chain.iter().map(|p| p.pid).collect()
+    }
+
+    #[test]
+    fn walks_up_to_the_root() {
+        // node(40) <- npm(30) <- claude(20) <- pabrica(10) <- explorer(1) <- 0
+        let t = Fake::new(&[
+            (40, 30, Some(400)),
+            (30, 20, Some(300)),
+            (20, 10, Some(200)),
+            (10, 1, Some(100)),
+            (1, 0, Some(1)),
+        ]);
+        assert_eq!(pids(&Caller::walk(&t, 40)), [40, 30, 20, 10, 1]);
+    }
+
+    #[test]
+    fn a_parent_younger_than_its_child_is_a_reused_pid() {
+        // 30 died; its pid now belongs to a process that started after 40.
+        let t = Fake::new(&[
+            (40, 30, Some(400)),
+            (30, 20, Some(500)),
+            (20, 10, Some(200)),
+        ]);
+        assert_eq!(pids(&Caller::walk(&t, 40)), [40]);
+    }
+
+    #[test]
+    fn an_unknown_start_is_skipped_but_checked_against_the_last_known() {
+        // 30 cannot be opened; 20 started after 40, so it is not 30's real parent.
+        let t = Fake::new(&[(40, 30, Some(400)), (30, 20, None), (20, 10, Some(450))]);
+        assert_eq!(pids(&Caller::walk(&t, 40)), [40, 30]);
+        let t = Fake::new(&[(40, 30, Some(400)), (30, 20, None), (20, 10, Some(150))]);
+        assert_eq!(pids(&Caller::walk(&t, 40)), [40, 30, 20, 10]);
+    }
+
+    #[test]
+    fn loops_and_missing_parents_end_the_walk() {
+        let t = Fake::new(&[(5, 6, None), (6, 5, None)]);
+        assert_eq!(pids(&Caller::walk(&t, 5)), [5, 6]);
+        assert_eq!(pids(&Caller::walk(&Fake::new(&[]), 9)), [9]);
+    }
+
+    #[test]
+    fn finds_the_nearest_agent_session() {
+        let t = Fake::new(&[(40, 30, Some(4)), (30, 20, Some(3)), (20, 10, Some(2))]);
+        let c = Caller::walk(&t, 40);
+        let agents = AgentProcesses::default();
+        assert_eq!(Standing::of(Some(&c), &agents), Standing::Plain);
+        agents.insert("ses_a".into(), 20);
+        assert_eq!(
+            Standing::of(Some(&c), &agents),
+            Standing::Agent("ses_a".into())
+        );
+        assert_eq!(Standing::of(None, &agents), Standing::Unknown);
+    }
+
+    #[test]
+    fn under_an_agent_a_call_needs_that_agents_token() {
+        let a = Standing::Agent("ses_a".into());
+        let s = |x: &str| Some(SessionId::from(x));
+        assert!(check_standing(&a, None, None).is_err());
+        assert!(check_standing(&a, s("ses_a"), None).is_err());
+        assert_eq!(check_standing(&a, None, Some("t")), Ok(s("ses_a")));
+        assert_eq!(check_standing(&a, s("ses_a"), Some("t")), Ok(s("ses_a")));
+        assert!(check_standing(&a, s("ses_b"), Some("t")).is_err());
+
+        assert!(check_standing(&Standing::Unknown, None, None).is_err());
+        assert_eq!(
+            check_standing(&Standing::Unknown, s("ses_b"), Some("t")),
+            Ok(s("ses_b"))
+        );
+        assert_eq!(check_standing(&Standing::Plain, None, None), Ok(None));
+        assert_eq!(
+            check_standing(&Standing::Plain, s("ses_b"), None),
+            Ok(s("ses_b"))
+        );
+    }
+
+    #[test]
+    fn parses_proc_stat_with_a_tricky_name() {
+        let line = "1234 (a b) c) S 77 1234 1234 0 -1 4194560 100 0 0 0 1 2 0 0 20 0 1 0 987654 \
+                    1000 100 18446744073709551615";
+        assert_eq!(parse_stat(line), Some((77, 987654)));
+        assert_eq!(parse_stat("garbage"), None);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn my_own_chain_starts_with_me_and_reaches_my_parent() {
+        let c = Caller::of_pid(std::process::id());
+        assert_eq!(c.chain[0].pid, std::process::id());
+        assert!(c.chain[0].started.is_some());
+        assert!(c.chain.len() >= 2, "{c:?}");
+    }
+}

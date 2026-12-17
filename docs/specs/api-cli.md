@@ -30,7 +30,8 @@ $ pabrica api theme.set '{"name":"Harbour Night"}'
 
 - **Socket**: the `interprocess` crate's local sockets. A named pipe `pabrica-<user>` on Windows, a Unix socket at `$XDG_RUNTIME_DIR/pabrica.sock` elsewhere. `PABRICA_SOCKET` overrides both.
 - **Windows pipe security**: the pipe is created first-instance with a DACL for the current user only. The client checks that the serving process runs as the same user before sending anything. A lock file `pabrica.lock` in the data folder stops a second engine on the same database.
-- **Access**: the socket is only open to the current user (pipe security descriptor on Windows, mode `0600` on Unix). There is no token.
+- **Access**: the socket is only open to the current user (pipe security descriptor on Windows, mode `0600` on Unix). A plain client needs no token.
+- **Callers under an agent**: on a client's first request the server reads its process id (`GetNamedPipeClientProcessId` on Windows, `SO_PEERCRED` on Linux) and walks its parents. If any of them is an agent process the engine started, every request on that connection must carry `PABRICA_SESSION_TOKEN`, or it gets `forbidden`. A token with no session id is bound to that agent's session, and a different session id is refused. Unrelated clients (your terminal, scripts, other apps) are not affected. See `agents-claude.md` for the limits.
 - **Framing**: one JSON object per line in each direction.
 
 ```json
@@ -124,3 +125,4 @@ Left:
 - **AC7** on Windows is not tested automatically; it needs a second OS user.
 - Linux paths compile only under CI from this machine.
 - **Session-bound calls (2026-12-17, review 2 finding 2):** the CLI adds `"session"` from `PABRICA_SESSION_ID` and `"token"` from `PABRICA_SESSION_TOKEN`; the server passes both on with `EngineHandle::as_session` and `with_token`, and the engine refuses an id without its token. Test: `a_request_may_name_its_agent_session`.
+- **Process ancestry (2026-12-17, closes the agents-claude.md gap):** `ancestry.rs` has `Caller::walk(table, pid)` over a `ProcessTable` (Toolhelp32 plus `GetProcessTimes` on Windows, `/proc/<pid>/stat` on Linux, none on macOS), `Standing` (plain, under an agent, or unknown) and `check_standing`. The server checks it against `AgentProcesses::shared()`, the one table per process that the engine fills. A parent that started after its child is a reused pid and ends the walk. A client whose pid cannot be read counts as unknown and needs a token while any agent runs. Tests: unit tests on a fake table, and `tests/ancestry.rs`, which runs the test binary as a grandchild through `cmd` and checks the chain and the refusal over a real pipe.

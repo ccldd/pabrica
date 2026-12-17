@@ -5,11 +5,12 @@ use std::time::Duration;
 
 use interprocess::local_socket::tokio::{Listener, Stream, prelude::*};
 use interprocess::local_socket::{ListenerNonblockingMode, ListenerOptions};
-use pabrica_core::{Command, EngineHandle, Event, Topics};
+use pabrica_core::{AgentProcesses, Command, EngineHandle, ErrorCode, Event, Topics};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
-    ApiClient, ApiError, Response, parse_request, request_session, request_token, socket::to_name,
+    ApiClient, ApiError, Caller, Response, Standing, check_standing, parse_request, peer_pid,
+    request_session, request_token, socket::to_name,
 };
 
 /// The bound API socket. Only one per socket name: a second bind fails with `AlreadyRunning`.
@@ -88,13 +89,30 @@ pub fn spawn_server(
 async fn handle_conn(conn: Stream, engine: EngineHandle) {
     let mut lines = BufReader::new(&conn).lines();
     let mut out = &conn;
+    let agents = AgentProcesses::shared();
+    // Walked once, on the first request, while the client is alive and connected.
+    let mut caller: Option<Option<Caller>> = None;
     while let Ok(Some(line)) = lines.next_line().await {
         if line.trim().is_empty() {
             continue;
         }
-        let response = match parse_request(&line) {
-            Err(bad) => bad,
-            Ok((id, Command::EventsSubscribe { topics })) => {
+        let session = if agents.is_empty() {
+            Ok(request_session(&line))
+        } else {
+            if caller.is_none() {
+                caller = Some(caller_of(&conn).await);
+            }
+            let standing = Standing::of(caller.as_ref().and_then(Option::as_ref), &agents);
+            check_standing(
+                &standing,
+                request_session(&line),
+                request_token(&line).as_deref(),
+            )
+        };
+        let response = match (session, parse_request(&line)) {
+            (_, Err(bad)) => bad,
+            (Err(why), Ok((id, _))) => Response::err(id, ErrorCode::Forbidden, why),
+            (Ok(_), Ok((id, Command::EventsSubscribe { topics }))) => {
                 // Subscribe before the ack so no event slips between them.
                 let rx = engine.subscribe(topics_or_all(topics));
                 if write_json(&mut out, &Response::ok(id, serde_json::Value::Null))
@@ -106,8 +124,8 @@ async fn handle_conn(conn: Stream, engine: EngineHandle) {
                 stream_events(&mut lines, &mut out, rx).await;
                 return;
             }
-            Ok((id, cmd)) => match engine
-                .as_session(request_session(&line))
+            (Ok(session), Ok((id, cmd))) => match engine
+                .as_session(session)
                 .with_token(request_token(&line))
                 .call(cmd)
                 .await
@@ -118,6 +136,20 @@ async fn handle_conn(conn: Stream, engine: EngineHandle) {
         };
         if write_json(&mut out, &response).await.is_err() {
             return;
+        }
+    }
+}
+
+/// The client's process chain, or `None` when its process cannot be read.
+async fn caller_of(conn: &Stream) -> Option<Caller> {
+    match peer_pid(conn) {
+        Ok(Some(pid)) => tokio::task::spawn_blocking(move || Caller::of_pid(pid))
+            .await
+            .ok(),
+        Ok(None) => Some(Caller::default()),
+        Err(e) => {
+            tracing::warn!("api: cannot read the client's process id: {e}");
+            None
         }
     }
 }

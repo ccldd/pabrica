@@ -2,6 +2,7 @@
 //!
 //! Owned by stream S9. See `docs/specs/api-cli.md`.
 
+mod ancestry;
 mod cli;
 mod client;
 mod methods;
@@ -11,6 +12,7 @@ mod socket;
 mod winsec;
 mod wire;
 
+pub use ancestry::*;
 pub use cli::*;
 pub use client::*;
 pub use methods::*;
