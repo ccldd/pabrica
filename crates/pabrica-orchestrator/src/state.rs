@@ -520,16 +520,7 @@ impl State {
         self.tasks[i] = transition(&self.tasks[i], to, why)?;
         self.save_task(i);
         if from != to {
-            let change = TaskStatusChange {
-                task_id: id.clone(),
-                row_id: self.tasks[i].row_id.clone(),
-                from,
-                to,
-                at: now,
-                by,
-            };
-            self.out.changes.push(Change::TaskStatus(change.clone()));
-            self.task_status.push(change);
+            self.record_status(i, from, by, now);
         }
         // Leaving a status that waited on me clears its toasts.
         if matches!(from, TaskStatus::Blocked | TaskStatus::Answered) && to != from {
@@ -548,6 +539,20 @@ impl State {
             self.settle_all(now);
         }
         Ok(())
+    }
+
+    /// Keeps a status change of task `i` (now in its new status) for the row history.
+    fn record_status(&mut self, i: usize, from: TaskStatus, by: String, at: Timestamp) {
+        let change = TaskStatusChange {
+            task_id: self.tasks[i].id.clone(),
+            row_id: self.tasks[i].row_id.clone(),
+            from,
+            to: self.tasks[i].status,
+            at,
+            by,
+        };
+        self.out.changes.push(Change::TaskStatus(change.clone()));
+        self.task_status.push(change);
     }
 
     /// Who a status change comes from: the agent on the task, me, pabrica itself, or Claude's answer.
@@ -628,6 +633,8 @@ impl State {
                 self.tasks[i].block = None;
                 continue;
             }
+            // settle only promotes Waiting tasks.
+            self.record_status(i, TaskStatus::Waiting, "pabrica".into(), now);
             self.save_task(i);
             self.notify_needs_me(i, now);
         }
@@ -1146,7 +1153,8 @@ impl State {
                 // Check first: a refused report pushes nothing and adds no artifacts.
                 transition(&task, TaskStatus::Closed, done.clone())?;
                 let row_id = task.row_id.clone();
-                if matches!(task.kind, TaskKind::Develop | TaskKind::Fix)
+                // Every phase that may commit pushes, so the branch on origin stays current.
+                if pushes_after(task.kind)
                     && let Ok(row) = self.row(&row_id)
                     && row.repo.is_some()
                 {
@@ -2175,4 +2183,21 @@ impl State {
             _ => Ok(Some(owner)),
         }
     }
+}
+
+/// Kinds whose agent may commit to the row's branch. Cleanup is left out: it must not bring back a merged branch.
+fn pushes_after(kind: TaskKind) -> bool {
+    use TaskKind::*;
+    matches!(
+        kind,
+        Develop
+            | Fix
+            | Review
+            | Test
+            | AddressComment
+            | FixCi
+            | FixTests
+            | ResolveConflict
+            | UpdateBranch
+    )
 }

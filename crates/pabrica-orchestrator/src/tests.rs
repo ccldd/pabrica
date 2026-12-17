@@ -2601,6 +2601,20 @@ async fn a_finished_develop_task_pushes_the_branch_and_records_it() {
 }
 
 #[tokio::test]
+async fn review_and_test_push_their_commits_too() {
+    let h = H::new();
+    let row = h.feature("Export").await;
+    for n in 0..5 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    // Develop, Review and Test each may commit (E2E run 2: a Review commit stayed local).
+    h.until(|| async { h.ws.pushed.lock().unwrap().len() == 3 })
+        .await;
+    assert!(h.ws.pushed.lock().unwrap().iter().all(|r| r == &row));
+}
+
+#[tokio::test]
 async fn a_failed_push_is_recorded_and_notifies_me() {
     let h = H::new();
     *h.ws.push_error.lock().unwrap() = Some("rejected (non-fast-forward)".into());
@@ -2828,6 +2842,38 @@ async fn row_get_carries_each_task_status_change_and_who_made_it() {
     );
     h.until(|| async { store.snapshot().task_status.len() >= 2 })
         .await;
+}
+
+#[tokio::test]
+async fn human_review_turning_red_is_in_the_history() {
+    let h = H::new();
+    let row = h.feature("history").await;
+    for n in 0..5 {
+        h.sessions(n + 1).await;
+        h.finish(n).await;
+    }
+    let human = h
+        .tasks()
+        .await
+        .into_iter()
+        .find(|t| t.kind == TaskKind::HumanReview)
+        .unwrap()
+        .id;
+    h.status_is(&human, TaskStatus::Blocked).await;
+    let Reply::Row(detail) = h.call(Command::RowGet { id: row }).await else {
+        panic!("row.get")
+    };
+    // E2E run 2: the timeline showed no entry for Human review at all.
+    let changes: Vec<_> = detail
+        .history
+        .iter()
+        .filter(|c| c.task_id == human)
+        .map(|c| (c.from, c.to, c.by.as_str()))
+        .collect();
+    assert_eq!(
+        changes,
+        [(TaskStatus::Waiting, TaskStatus::Blocked, "pabrica")]
+    );
 }
 
 #[tokio::test]
