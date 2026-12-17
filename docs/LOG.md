@@ -324,3 +324,9 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 ## 2026-12-17 — U4 side panels built; column fit follow-up
 - **UI panels (opus) done**, a01c2e0 + a014ba2: left sidebar and detail pane each pin (dock, board narrows) or float (overlay, hide on Esc/click away); pin button + `Ctrl+Shift+B` / `Ctrl+Shift+D`; drag the inner edge to resize (sidebar 180–480 px, detail 320 px–60%), double-click resets; mode and width saved to `ui.sidebar` / `ui.detail`. `image.get` help added; api test green.
 - **Checked by me:** with both pinned, the In progress column is still clipped at the pane edge and there is no visible sideways scrollbar, so it still looks covered. Spawned **board layout (opus)**: columns share the available width with a minimum, visible scrollbar only when they can't fit, Esc closes a hover-opened sidebar.
+
+## 2026-12-17 — Containment done
+- **Containment (opus) done**, 41fc5ff: each agent `claude` starts suspended, joins its own Windows job object (kill on close), then resumes; the server checks job membership before the parent walk. Linux: agent leads a process group, server reads the client's group. Chats now get session tokens and are contained too; a chat token allows only what the chat can already do. Integration test: agent → `cmd /C` → exiting middle → orphan is refused without a token, admitted with it. `real_claude_turn` (opus) passed contained.
+  - Decisions (agent): leftover processes die with the session; "Take over in terminal" stays outside the job so take-over and `--resume` work; Linux uses the process group, not `setsid`.
+  - Left: on Linux a child can `setsid` out; leftover group members aren't killed. macOS has no group check.
+- Marked the Run 2 gap fixed in `docs/E2E.md`.

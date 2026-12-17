@@ -149,7 +149,7 @@ Also done in this pass: agent process ids are registered for the API server (`Se
 
 ## Still rough
 
-- **The ancestry check does not hold under Git Bash (API stream).** With pids registered, the agent's token-less `board.get` still returned the whole board. Git Bash runs each command through a short-lived fork, so `pabrica.exe`'s parent process is already gone and the walk never reaches `claude.exe`. Checked by hand: `env.exe`'s parent pid no longer exists. A Windows job object per agent process would close this. The permission card still stops it in practice.
+- **The ancestry check does not hold under Git Bash (API stream).** With pids registered, the agent's token-less `board.get` still returned the whole board. Git Bash runs each command through a short-lived fork, so `pabrica.exe`'s parent process is already gone and the walk never reaches `claude.exe`. Checked by hand: `env.exe`'s parent pid no longer exists. A Windows job object per agent process would close this. The permission card still stops it in practice. **Fixed in 41fc5ff:** each agent and chat now runs in its own Windows job object, and the server checks job membership (`IsProcessInJob`) before the parent walk, so an orphan inside an agent's job is refused without a token. Linux uses the process group; a child that calls `setsid` can still escape there.
 - **Chats are not registered.** Chat sessions get no session id or token. Registering their pids would make the server refuse every chat call. They need their own token and a chat rule in the engine first.
 - **`session.list` after a restart** shows only each task's latest session. Older transcripts still open by id.
 - **Review is not a `writes_worktree` kind** in core, though it may commit. The pipeline order keeps it safe today.
