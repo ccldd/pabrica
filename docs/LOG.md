@@ -320,3 +320,7 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Bugs fixed with tests: Review/Test commits not pushed; Human review turning red missing from history; send-back left Human review red; cleared notification didn't return on re-block; usage baseline lost on restart (now in kv). Also: agent pids registered in `AgentProcesses`; `image.get` handled.
   - **Found live:** on Windows the socket's parent walk breaks (Git Bash forks), so a token-stripped call from under an agent passes as a plain client. The permission card still stops it in practice.
 - Spawned **agent containment (opus)**: a Windows Job object per agent (kill-on-close), server checks `IsProcessInJob`; Linux pgid/sid; chat sessions get tokens.
+
+## 2026-12-17 — U4 side panels built; column fit follow-up
+- **UI panels (opus) done**, a01c2e0 + a014ba2: left sidebar and detail pane each pin (dock, board narrows) or float (overlay, hide on Esc/click away); pin button + `Ctrl+Shift+B` / `Ctrl+Shift+D`; drag the inner edge to resize (sidebar 180–480 px, detail 320 px–60%), double-click resets; mode and width saved to `ui.sidebar` / `ui.detail`. `image.get` help added; api test green.
+- **Checked by me:** with both pinned, the In progress column is still clipped at the pane edge and there is no visible sideways scrollbar, so it still looks covered. Spawned **board layout (opus)**: columns share the available width with a minimum, visible scrollbar only when they can't fit, Esc closes a hover-opened sidebar.
