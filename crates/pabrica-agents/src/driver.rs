@@ -280,6 +280,7 @@ pub struct ClaudeDriver {
     program: PathBuf,
     launcher: Arc<dyn Launcher>,
     usage: Option<UsageSink>,
+    baselines: Option<Arc<dyn crate::stream::UsageBaselines>>,
 }
 
 impl ClaudeDriver {
@@ -297,12 +298,19 @@ impl ClaudeDriver {
             program,
             launcher,
             usage: None,
+            baselines: None,
         }
     }
 
     /// Sends every turn's usage to `sink` (DECISIONS U3).
     pub fn with_usage_sink(mut self, sink: UsageSink) -> Self {
         self.usage = Some(sink);
+        self
+    }
+
+    /// Keeps each Claude session's usage totals in `baselines`, so a resume after a restart counts only new usage.
+    pub fn with_baselines(mut self, baselines: Arc<dyn crate::stream::UsageBaselines>) -> Self {
+        self.baselines = Some(baselines);
         self
     }
 
@@ -323,7 +331,8 @@ impl AgentDriver for ClaudeDriver {
         let (ev_tx, events) = flume::unbounded();
         let (control, ctl_rx) = flume::unbounded();
         let usage = self.usage.clone().map(|s| (spec.session.clone(), s));
-        tokio::spawn(run_session(io, spec.prompt, ev_tx, ctl_rx, usage));
+        let state = crate::stream::StreamState::with_baselines(self.baselines.clone());
+        tokio::spawn(run_session(io, spec.prompt, ev_tx, ctl_rx, usage, state));
         Ok(SessionHandle { events, control })
     }
 }

@@ -65,3 +65,70 @@ pub async fn summary(
     }
     Ok(Reply::Usage(Box::new(s)))
 }
+
+/// Usage totals per Claude session in the store's kv, so a resume after a restart counts only new usage.
+#[derive(Debug)]
+pub struct StoreBaselines(pub pabrica_store::Store);
+
+impl StoreBaselines {
+    fn key(claude_session: &str) -> String {
+        format!("usage.baseline.{claude_session}")
+    }
+}
+
+impl pabrica_agents::stream::UsageBaselines for StoreBaselines {
+    fn get(&self, claude_session: &str) -> Option<Vec<ModelUsage>> {
+        self.0
+            .kv_get(&Self::key(claude_session))
+            .inspect_err(|e| tracing::warn!("reading a usage baseline: {e}"))
+            .ok()
+            .flatten()
+    }
+
+    fn put(&self, claude_session: &str, totals: &[ModelUsage]) {
+        if let Err(e) = self.0.kv_set(&Self::key(claude_session), &totals) {
+            tracing::warn!("saving a usage baseline: {e}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod baseline_tests {
+    use pabrica_agents::stream::{StreamState, TurnResult, UsageBaselines};
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn result(session: &str, output: u64, cost: f64) -> TurnResult {
+        TurnResult {
+            session_id: Some(session.into()),
+            model_usage: vec![ModelUsage {
+                model: "claude-opus-5-5".into(),
+                tokens: UsageTokens {
+                    output,
+                    ..Default::default()
+                },
+                cost_usd: cost,
+            }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_resume_after_a_restart_counts_only_new_usage() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("pabrica.db");
+        let open = || -> Arc<dyn UsageBaselines> {
+            Arc::new(StoreBaselines(pabrica_store::Store::open(&db).unwrap()))
+        };
+        let first = StreamState::with_baselines(Some(open())).turn_usage(&result("s-1", 80, 1.0));
+        assert_eq!(first[0].tokens.output, 80);
+        // A new store on the same file stands for a restarted app; the resumed process reports its totals.
+        let turn = StreamState::with_baselines(Some(open())).turn_usage(&result("s-1", 95, 1.25));
+        assert_eq!(turn[0].tokens.output, 15);
+        assert!((turn[0].cost_usd - 0.25).abs() < 1e-9);
+        // Another Claude session starts from nothing.
+        let other = StreamState::with_baselines(Some(open())).turn_usage(&result("s-2", 10, 0.1));
+        assert_eq!(other[0].tokens.output, 10);
+    }
+}

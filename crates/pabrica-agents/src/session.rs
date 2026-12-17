@@ -185,6 +185,7 @@ pub(crate) async fn run_session(
     events: flume::Sender<AgentEvent>,
     control: flume::Receiver<AgentControl>,
     usage: Option<(SessionId, UsageSink)>,
+    mut state: StreamState,
 ) {
     let ProcessIo {
         stdin,
@@ -193,7 +194,7 @@ pub(crate) async fn run_session(
     } = io;
     let mut stdin: Stdin = Some(stdin);
     let mut lines = BufReader::new(stdout).lines();
-    let mut state = StreamState::default();
+
     let mut seq = 0u64;
     let mut control_open = true;
     let mut kill_at: Option<tokio::time::Instant> = None;

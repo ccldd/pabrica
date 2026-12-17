@@ -62,7 +62,7 @@ impl TokenUsage {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct TurnResult {
     pub session_id: Option<String>,
     pub is_error: bool,
@@ -233,10 +233,38 @@ pub fn question_text(input: &Value) -> String {
         .unwrap_or_default()
 }
 
-/// The last cumulative `modelUsage` seen per Claude session id, kept across processes.
-static BASELINES: std::sync::LazyLock<
-    std::sync::Mutex<HashMap<String, HashMap<String, ModelUsage>>>,
-> = std::sync::LazyLock::new(Default::default);
+/// The last cumulative `modelUsage` per Claude session id, kept across processes so a
+/// `--resume`d session counts only new usage. The app keeps it in the store, so a restart does too.
+pub trait UsageBaselines: Send + Sync + std::fmt::Debug {
+    fn get(&self, claude_session: &str) -> Option<Vec<ModelUsage>>;
+    fn put(&self, claude_session: &str, totals: &[ModelUsage]);
+}
+
+/// Baselines in memory only, lost on restart. The default.
+#[derive(Debug, Default)]
+pub struct MemoryBaselines(std::sync::Mutex<HashMap<String, Vec<ModelUsage>>>);
+
+impl MemoryBaselines {
+    fn map(&self) -> std::sync::MutexGuard<'_, HashMap<String, Vec<ModelUsage>>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+impl UsageBaselines for MemoryBaselines {
+    fn get(&self, claude_session: &str) -> Option<Vec<ModelUsage>> {
+        self.map().get(claude_session).cloned()
+    }
+
+    fn put(&self, claude_session: &str, totals: &[ModelUsage]) {
+        self.map()
+            .insert(claude_session.to_owned(), totals.to_vec());
+    }
+}
+
+static MEMORY_BASELINES: std::sync::LazyLock<MemoryBaselines> =
+    std::sync::LazyLock::new(Default::default);
 
 /// Turns parsed messages into `AgentEvent`s and remembers what a reply needs.
 #[derive(Debug, Default)]
@@ -251,9 +279,18 @@ pub struct StreamState {
     /// Cumulative `modelUsage` at the last result, to work out a turn when the CLI sends
     /// no per-turn numbers.
     seen_usage: HashMap<String, ModelUsage>,
+    /// Where totals live between processes; `None` uses [`MemoryBaselines`].
+    baselines: Option<std::sync::Arc<dyn UsageBaselines>>,
 }
 
 impl StreamState {
+    pub fn with_baselines(baselines: Option<std::sync::Arc<dyn UsageBaselines>>) -> Self {
+        Self {
+            baselines,
+            ..Self::default()
+        }
+    }
+
     pub fn apply(&mut self, msg: StreamMessage) -> Vec<AgentEvent> {
         let mut out = Vec::new();
         match msg {
@@ -342,18 +379,14 @@ impl StreamState {
     /// growth of its cumulative ones since the last result. Models with no use are left out.
     pub fn turn_usage(&mut self, r: &TurnResult) -> Vec<ModelUsage> {
         // A `--resume`d process starts from the last process's totals for that Claude session (review 2, finding 9).
-        let baselines = || {
-            BASELINES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+        let baselines: &dyn UsageBaselines = match &self.baselines {
+            Some(b) => b.as_ref(),
+            None => &*MEMORY_BASELINES,
         };
         if self.seen_usage.is_empty()
-            && let Some(prev) = r
-                .session_id
-                .as_ref()
-                .and_then(|id| baselines().get(id).cloned())
+            && let Some(prev) = r.session_id.as_deref().and_then(|id| baselines.get(id))
         {
-            self.seen_usage = prev;
+            self.seen_usage = prev.into_iter().map(|u| (u.model.clone(), u)).collect();
         }
         let turn: Vec<ModelUsage> = match &r.turn_model_usage {
             Some(t) => t.clone(),
@@ -379,7 +412,9 @@ impl StreamState {
             self.seen_usage.insert(u.model.clone(), u.clone());
         }
         if let Some(id) = &r.session_id {
-            baselines().insert(id.clone(), self.seen_usage.clone());
+            let mut totals: Vec<ModelUsage> = self.seen_usage.values().cloned().collect();
+            totals.sort_by(|a, b| a.model.cmp(&b.model));
+            baselines.put(id, &totals);
         }
         turn.into_iter()
             .filter(|u| u.tokens.total() > 0 || u.cost_usd > 0.0)
