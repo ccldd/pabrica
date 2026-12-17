@@ -351,3 +351,12 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
 - **Checked by me, live:** full workspace **637 tests pass, 0 fail**, clippy 0, fmt clean. Real app: a tokenless `config.patch` waits and shows the card ("An API client wants to config.patch …": Deny / Allow this connection for 10 minutes / Allow once); config unchanged until answered. (A first attempt looked like a bypass — it was a stale `target/debug` binary; rebuilt and rechecked.)
 - Fixed a wrong example in `docs/api.md` (`config.patch` needs `{"patch": …}`).
 - Note for later: "Allow once" is the highlighted default on the card; Deny would be the safer default.
+
+## 2026-12-17 16:00 — HANDOVER (batch 6 done)
+- **Image redirects (opus) done**, 37f5621: off-host redirects followed only over https, without the token, to a public address pinned for the connection (no loopback/private/link-local/CGNAT/ULA, IPv4-in-IPv6 forms refused). The first URL must still be a provider image route; the token goes only to the provider's own hosts.
+  - Decisions (agent): off-host hops skip the system proxy (pinning needs a direct connection); private object storage (on-prem MinIO/S3 on a private IP) is refused for off-host hops; any private address in the DNS answer refuses the hop. Provider-own hosts on private IPs (on-prem ADO) are unaffected.
+- **Verified by me:** **639 tests pass, 0 fail**, clippy 0, fmt clean, tree clean, debug build ok.
+- **This batch:** usage baseline persisted; E2E run 2 (5 bugs fixed); socket caller ancestry + Windows job object per agent and chat; inline images; U4 pinnable/floating/resizable panels with columns that fit; REVIEW-3 (11) fixed incl. C7 approval card (checked live).
+- **Known limits:** Linux children can `setsid` out of the process group; macOS has no group check; off-host image hops bypass a required corporate proxy.
+- **Still blocked on the user:** CI needs `gh auth refresh -h github.com -s workflow --user ccldd`, then `git mv .github/ci.yml.pending .github/workflows/ci.yml` and push.
+- **Next if resumed:** honour the system proxy for off-host image hops (proxy CONNECT to the pinned host); Linux cgroup-free containment (PR_SET_CHILD_SUBREAPER + pidfd tracking); a fourth review only if larger changes land.
