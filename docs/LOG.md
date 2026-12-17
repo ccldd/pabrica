@@ -336,3 +336,11 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Decision (agent): smaller column minimums than suggested so four columns fit beside two pinned panels.
 - **Checked by me:** screenshot shows all four columns fully visible with both panels pinned. Full workspace: **622 tests pass, 0 fail**, fmt clean, clippy 0 warnings, tree clean.
 - Spawned **third read-only review (opus)** of everything since e7f2c90 → `docs/REVIEW-3.md` (containment, chat tokens, image fetching/SSRF, usage baseline, panels).
+
+## 2026-12-17 — Third review landed; fixes started
+- **Reviewer 3 (opus) done**: `docs/REVIEW-3.md` (0cee99e, 4d59ba6), 11 findings: 3 high (2 plausible), 3 medium, 5 low.
+  - High: a process started via WMI/Task Scheduler/COM leaves the agent's job and looks like a plain client (can `config.patch`, `secret.*`); `http://` image links on a signed host send the token in clear; an exited or unopenable client counts as plain.
+  - Medium: untrusted reviewers can `image.get` any URL on the provider host with my token; 10 MB image → ~320 MB JSON values, unbounded image cache; a late `Exited` can drop a resumed session's registration.
+  - Held up: suspended start, handle cleanup, no breakaway, host-matching tricks, streaming size cap.
+- **Coordinator decision C7** (given to the fix agent): containment alone isn't enough on Windows, so trust-sensitive writes from a client without a session token (`config.patch`, `secret.*`, `terminal.*`, writes to an agent-owned task/row) ask me in the window: Allow once / allow this connection 10 min / Deny. Reads stay open; the UI is never asked.
+- Spawned **security fix (opus)** for all 11.
