@@ -330,3 +330,9 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - Decisions (agent): leftover processes die with the session; "Take over in terminal" stays outside the job so take-over and `--resume` work; Linux uses the process group, not `setsid`.
   - Left: on Linux a child can `setsid` out; leftover group members aren't killed. macOS has no group check.
 - Marked the Run 2 gap fixed in `docs/E2E.md`.
+
+## 2026-12-17 — Board fits beside panels; verified; third review
+- **Board layout (opus) done**, b3c4e87: columns share the board width by weight (Work 1.2, status 1 each; min 180/140 px), titles wrap, sideways scroll + visible scrollbar only when they can't fit; `h`/`l` reveal the column; Esc hides a floating sidebar from the board.
+  - Decision (agent): smaller column minimums than suggested so four columns fit beside two pinned panels.
+- **Checked by me:** screenshot shows all four columns fully visible with both panels pinned. Full workspace: **622 tests pass, 0 fail**, fmt clean, clippy 0 warnings, tree clean.
+- Spawned **third read-only review (opus)** of everything since e7f2c90 → `docs/REVIEW-3.md` (containment, chat tokens, image fetching/SSRF, usage baseline, panels).
