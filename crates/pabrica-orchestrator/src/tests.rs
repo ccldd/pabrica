@@ -3202,4 +3202,13 @@ async fn sending_back_test_takes_human_review_off_me_until_it_reruns() {
     h.sessions(6).await;
     h.finish(5).await;
     h.status_is(&human, TaskStatus::Blocked).await;
+    // ... and its notification shows again, not only the red card.
+    let target = Some(EntityRef::Task(human));
+    h.until(|| async {
+        h.notifications()
+            .await
+            .iter()
+            .any(|n| n.target == target && n.resolved_at.is_none())
+    })
+    .await;
 }

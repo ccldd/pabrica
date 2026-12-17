@@ -21,6 +21,34 @@ impl State {
         dedupe_key: String,
         now: Timestamp,
     ) -> Option<NotificationId> {
+        // A task that waits on me again (after a send-back rerun) shows its cleared notification again.
+        let needs_me = matches!(
+            kind,
+            NotificationKind::HumanReviewReady
+                | NotificationKind::MergeReady
+                | NotificationKind::Mention
+        );
+        if needs_me
+            && let Some(n) = self
+                .notifications
+                .iter_mut()
+                .rev()
+                .find(|n| n.dedupe_key == dedupe_key && n.resolved_at.is_some())
+        {
+            n.resolved_at = None;
+            n.read_at = None;
+            let n = n.clone();
+            let id = n.id.clone();
+            self.out.changes.push(Change::Notification(n.clone()));
+            self.out.events.push(Event::Notified {
+                notification: Box::new(n),
+                delivery: Delivery {
+                    in_app: true,
+                    os_toast: false,
+                },
+            });
+            return Some(id);
+        }
         let dup = self.notifications.iter().any(|n| {
             n.dedupe_key == dedupe_key
                 // A cleared integration problem may come back.
