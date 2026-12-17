@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -101,6 +102,25 @@ pub trait HttpTransport: Send + Sync {
         }
         Ok(resp)
     }
+
+    /// The addresses `host` resolves to. Fakes override this so tests never use DNS.
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<IpAddr>, HttpError> {
+        let addrs = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| HttpError::Transport(format!("{host}: {e}")))?;
+        Ok(addrs.map(|a| a.ip()).collect())
+    }
+
+    /// Like `send_raw`, but connects only to `addr`, so DNS cannot swap the host after it
+    /// was checked. No proxy, cookies or redirects.
+    async fn send_pinned(
+        &self,
+        req: HttpRequest,
+        max_bytes: usize,
+        _addr: SocketAddr,
+    ) -> Result<HttpResponse, HttpError> {
+        self.send_raw(req, max_bytes).await
+    }
 }
 
 fn too_large(max_bytes: usize) -> HttpError {
@@ -129,28 +149,44 @@ pub struct ReqwestTransport {
     client: reqwest::Client,
     /// Follows no redirects, so the caller decides which host sees the token.
     raw: reqwest::Client,
+    opts: TransportOptions,
+    certs: Vec<reqwest::Certificate>,
 }
 
 impl ReqwestTransport {
     pub fn new(opts: &TransportOptions) -> Result<Self, HttpError> {
-        let build = |redirects: reqwest::redirect::Policy| {
-            let mut builder = reqwest::Client::builder()
-                .user_agent(opts.user_agent.clone())
-                .timeout(opts.timeout)
-                .redirect(redirects);
-            if let Some(path) = &opts.ca_file {
-                let pem = std::fs::read(path)
-                    .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?;
-                let certs = reqwest::Certificate::from_pem_bundle(&pem)
-                    .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?;
-                builder = builder.tls_certs_merge(certs);
-            }
-            builder.build().map_err(|e| HttpError::Setup(e.to_string()))
+        let certs = match &opts.ca_file {
+            Some(path) => std::fs::read(path)
+                .map_err(|e| e.to_string())
+                .and_then(|pem| {
+                    reqwest::Certificate::from_pem_bundle(&pem).map_err(|e| e.to_string())
+                })
+                .map_err(|e| HttpError::Setup(format!("{}: {e}", path.display())))?,
+            None => Vec::new(),
+        };
+        let build = |redirects| {
+            Self::builder(opts, &certs, redirects)
+                .build()
+                .map_err(|e| HttpError::Setup(e.to_string()))
         };
         Ok(Self {
             client: build(reqwest::redirect::Policy::default())?,
             raw: build(reqwest::redirect::Policy::none())?,
+            opts: opts.clone(),
+            certs,
         })
+    }
+
+    fn builder(
+        opts: &TransportOptions,
+        certs: &[reqwest::Certificate],
+        redirects: reqwest::redirect::Policy,
+    ) -> reqwest::ClientBuilder {
+        reqwest::Client::builder()
+            .user_agent(opts.user_agent.clone())
+            .timeout(opts.timeout)
+            .redirect(redirects)
+            .tls_certs_merge(certs.to_vec())
     }
 
     async fn exchange(
@@ -219,6 +255,25 @@ impl HttpTransport for ReqwestTransport {
         max_bytes: usize,
     ) -> Result<HttpResponse, HttpError> {
         Self::exchange(&self.raw, req, Some(max_bytes)).await
+    }
+
+    async fn send_pinned(
+        &self,
+        req: HttpRequest,
+        max_bytes: usize,
+        addr: SocketAddr,
+    ) -> Result<HttpResponse, HttpError> {
+        let url = url::Url::parse(&req.url).map_err(|e| HttpError::Setup(e.to_string()))?;
+        // A proxy would resolve the name itself and undo the pin.
+        let mut builder =
+            Self::builder(&self.opts, &self.certs, reqwest::redirect::Policy::none()).no_proxy();
+        if let Some(url::Host::Domain(host)) = url.host() {
+            builder = builder.resolve(host, addr);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| HttpError::Setup(e.to_string()))?;
+        Self::exchange(&client, req, Some(max_bytes)).await
     }
 }
 
@@ -584,11 +639,15 @@ impl CachedClient {
             if !matches!(next.scheme(), "https" | "http") {
                 return Err(HttpError::Setup(format!("{next}: not a web address")));
             }
-            // Every redirect hop too, so an open redirect cannot reach other hosts.
-            if !hosts.allows(&next) {
-                return Err(refuse(&next));
-            }
-            let resp = self.image_hop(next.as_str(), hosts.signs(&next)).await?;
+            let resp = if hosts.allows(&next) {
+                self.image_hop(next.as_str(), hosts.signs(&next), None)
+                    .await?
+            } else {
+                // Object storage (GCS, S3, Azure Blob) on another host: https to a public
+                // address only, pinned, and never with the token.
+                let addr = self.public_addr(&next).await?;
+                self.image_hop(next.as_str(), false, Some(addr)).await?
+            };
             if (300..400).contains(&resp.status)
                 && let Some(loc) = resp.header("location")
             {
@@ -615,7 +674,38 @@ impl CachedClient {
         Err(HttpError::Transport(format!("{url}: too many redirects")))
     }
 
-    async fn image_hop(&self, url: &str, sign: bool) -> Result<HttpResponse, HttpError> {
+    /// The address to pin an off-host hop to: `https` only, and every address public.
+    async fn public_addr(&self, url: &url::Url) -> Result<SocketAddr, HttpError> {
+        let refuse = |why: &str| HttpError::Setup(format!("{url}: redirect refused: {why}"));
+        if url.scheme() != "https" {
+            return Err(refuse("not https"));
+        }
+        let port = url.port_or_known_default().unwrap_or(443);
+        let ips = match url.host() {
+            Some(url::Host::Ipv4(ip)) => vec![IpAddr::V4(ip)],
+            Some(url::Host::Ipv6(ip)) => vec![IpAddr::V6(ip)],
+            Some(url::Host::Domain(d)) => {
+                let d = d.trim_end_matches('.').to_ascii_lowercase();
+                if d == "localhost" || d.ends_with(".localhost") {
+                    return Err(refuse("localhost"));
+                }
+                self.transport.resolve(&d, port).await?
+            }
+            None => return Err(refuse("no host")),
+        };
+        match ips.first() {
+            None => Err(refuse("the name has no address")),
+            Some(_) if !ips.iter().all(|ip| is_public(*ip)) => Err(refuse("not a public address")),
+            Some(ip) => Ok(SocketAddr::new(*ip, port)),
+        }
+    }
+
+    async fn image_hop(
+        &self,
+        url: &str,
+        sign: bool,
+        pin: Option<SocketAddr>,
+    ) -> Result<HttpResponse, HttpError> {
         if let Some(until) = self.paused() {
             return Err(HttpError::RateLimited { until: Some(until) });
         }
@@ -637,7 +727,14 @@ impl CachedClient {
             headers,
             body: None,
         };
-        let resp = self.transport.send_raw(req, MAX_IMAGE_BYTES).await?;
+        let resp = match pin {
+            Some(addr) => {
+                self.transport
+                    .send_pinned(req, MAX_IMAGE_BYTES, addr)
+                    .await?
+            }
+            None => self.transport.send_raw(req, MAX_IMAGE_BYTES).await?,
+        };
         if sign { self.observe(&resp) } else { Ok(resp) }
     }
 
@@ -818,6 +915,51 @@ impl ImageHosts {
     }
 }
 
+/// False for loopback, private, link-local (cloud metadata), CGNAT, unique-local, multicast and
+/// other reserved addresses, including IPv4 addresses wrapped in IPv6.
+pub fn is_public(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(a) => {
+            let [o0, o1, ..] = a.octets();
+            !(a.is_unspecified()
+                || a.is_loopback()
+                || a.is_private()
+                || a.is_link_local()
+                || a.is_broadcast()
+                || a.is_multicast()
+                || a.is_documentation()
+                || o0 == 0
+                || o0 >= 240
+                || (o0 == 100 && (o1 & 0xc0) == 64)
+                || (o0 == 192 && o1 == 0)
+                || (o0 == 198 && (o1 & 0xfe) == 18))
+        }
+        IpAddr::V6(a) => {
+            if let Some(m) = a.to_ipv4_mapped() {
+                return is_public(IpAddr::V4(m));
+            }
+            let v4 = |hi: u16, lo: u16| {
+                let [a, b] = hi.to_be_bytes();
+                let [c, d] = lo.to_be_bytes();
+                is_public(IpAddr::V4(std::net::Ipv4Addr::new(a, b, c, d)))
+            };
+            let s = a.segments();
+            match s {
+                // IPv4-compatible `::a.b.c.d` and NAT64 `64:ff9b::a.b.c.d`.
+                [0, 0, 0, 0, 0, 0, hi, lo] | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => v4(hi, lo),
+                // 6to4 carries an IPv4 address in its prefix.
+                [0x2002, hi, lo, ..] => v4(hi, lo),
+                _ => {
+                    !(a.is_multicast()
+                        || (s[0] & 0xfe00) == 0xfc00
+                        || (s[0] & 0xffc0) == 0xfe80
+                        || (s[0] == 0x2001 && s[1] == 0x0db8))
+                }
+            }
+        }
+    }
+}
+
 /// `host` or `host:port`, lower case, with the scheme's default port left out.
 fn authority(url: &url::Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
@@ -991,6 +1133,8 @@ pub(crate) mod testing {
     pub struct FakeTransport {
         routes: Mutex<Vec<Route>>,
         log: Mutex<Vec<HttpRequest>>,
+        dns: Mutex<HashMap<String, Vec<IpAddr>>>,
+        pins: Mutex<Vec<(String, SocketAddr)>>,
     }
 
     impl FakeTransport {
@@ -1012,6 +1156,23 @@ pub(crate) mod testing {
                 }),
             }
             self
+        }
+
+        /// Makes `host` resolve to `ip`. Unknown names fail to resolve.
+        pub fn dns(&self, host: &str, ip: &str) -> &Self {
+            let ip = ip.parse().unwrap();
+            self.dns
+                .lock()
+                .unwrap()
+                .entry(host.to_owned())
+                .or_default()
+                .push(ip);
+            self
+        }
+
+        /// The URLs sent with a pinned address, and that address.
+        pub fn pins(&self) -> Vec<(String, SocketAddr)> {
+            self.pins.lock().unwrap().clone()
         }
 
         pub fn requests(&self) -> Vec<HttpRequest> {
@@ -1042,6 +1203,25 @@ pub(crate) mod testing {
             } else {
                 route.replies[0].clone()
             })
+        }
+
+        async fn resolve(&self, host: &str, _port: u16) -> Result<Vec<IpAddr>, HttpError> {
+            self.dns
+                .lock()
+                .unwrap()
+                .get(host)
+                .cloned()
+                .ok_or_else(|| HttpError::Transport(format!("{host}: no fake address")))
+        }
+
+        async fn send_pinned(
+            &self,
+            req: HttpRequest,
+            max_bytes: usize,
+            addr: SocketAddr,
+        ) -> Result<HttpResponse, HttpError> {
+            self.pins.lock().unwrap().push((req.url.clone(), addr));
+            self.send_raw(req, max_bytes).await
         }
     }
 
@@ -1387,18 +1567,80 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_redirect_to_another_host_is_refused() {
+    async fn a_signed_redirect_to_public_storage_is_followed_without_the_token() {
         let fake = FakeTransport::new();
-        let start = "https://git.example.com/user-attachments/assets/a1";
-        fake.on(
-            Method::Get,
-            start,
-            with(raw(302, b""), "Location", "http://127.0.0.1:8080/admin"),
-        );
+        let start = "https://gitlab.example.com/api/v4/projects/7/uploads/abc123/a.png";
+        let signed = "https://storage.example-cloud.com/bucket/a.png?X-Goog-Signature=s1g";
+        fake.on(Method::Get, start, with(raw(302, b""), "Location", signed))
+            .on(Method::Get, signed, raw(200, PNG))
+            .dns("storage.example-cloud.com", "34.120.0.10");
         let c = client(fake.clone());
-        let hosts = ImageHosts::roots(&["https://git.example.com"]);
-        assert!(c.get_image(start, &hosts).await.is_err());
-        assert_eq!(fake.requests().len(), 1, "the redirect was not followed");
+        let hosts = ImageHosts::roots(&["https://gitlab.example.com"]).routes(ImageRoutes::GitLab);
+        let img = c.get_image(start, &hosts).await.unwrap();
+        assert_eq!(img.bytes, PNG);
+        let auth: Vec<_> = fake
+            .requests()
+            .iter()
+            .map(|r| r.header("authorization").map(str::to_owned))
+            .collect();
+        assert_eq!(auth, [Some("Bearer t0k".to_owned()), None]);
+        let pinned = fake.pins();
+        assert_eq!(pinned.len(), 1);
+        assert_eq!(pinned[0].0, signed);
+        assert_eq!(pinned[0].1, "34.120.0.10:443".parse().unwrap());
+    }
+
+    #[tokio::test]
+    async fn off_host_redirects_to_plain_http_or_private_addresses_are_refused() {
+        for loc in [
+            "http://storage.example-cloud.com/a.png",
+            "https://127.0.0.1/a.png",
+            "https://10.1.2.3/a.png",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://100.64.0.1/a.png",
+            "https://[::1]/a.png",
+            "https://[::ffff:10.0.0.1]/a.png",
+            "https://[fd00::1]/a.png",
+            "https://localhost/a.png",
+            "https://inner.example.net/a.png",
+            "https://rebind.example.net/a.png",
+            "https://nowhere.example.net/a.png",
+        ] {
+            let fake = FakeTransport::new();
+            let start = "https://git.example.com/user-attachments/assets/a1";
+            fake.on(Method::Get, start, with(raw(302, b""), "Location", loc))
+                .on(Method::Get, loc, raw(200, PNG))
+                .dns("storage.example-cloud.com", "34.120.0.10")
+                .dns("inner.example.net", "10.0.0.5")
+                .dns("rebind.example.net", "34.120.0.11")
+                .dns("rebind.example.net", "10.0.0.5");
+            let c = client(fake.clone());
+            let hosts = ImageHosts::roots(&["https://git.example.com"]);
+            assert!(c.get_image(start, &hosts).await.is_err(), "{loc}");
+            assert_eq!(fake.requests().len(), 1, "{loc} was not followed");
+        }
+    }
+
+    #[test]
+    fn public_addresses_are_told_from_reserved_ones() {
+        let public = |s: &str| is_public(s.parse().unwrap());
+        for ip in ["34.120.0.10", "140.82.112.3", "2606:4700::1"] {
+            assert!(public(ip), "{ip}");
+        }
+        for ip in [
+            "0.0.0.0",
+            "172.16.0.1",
+            "192.168.1.1",
+            "100.127.255.255",
+            "224.0.0.1",
+            "fe80::1",
+            "::",
+            "::10.0.0.1",
+            "64:ff9b::7f00:1",
+            "2002:a00:1::",
+        ] {
+            assert!(!public(ip), "{ip}");
+        }
     }
 
     #[test]
