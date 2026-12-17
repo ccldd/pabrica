@@ -48,6 +48,15 @@ The board is the main page. It shows every open row as a lane and every task as 
 - **Claude mention task**: the Mention section shows my `@claude` comment. Once answered, a green "Claude's answer" box shows the reply's author, excerpt and link, and "Open in browser" (`o`) opens the reply instead of the mention.
 - **Sidebar**: the Board entry shows the red blocked count and, next to it, a green Answered count.
 
+**Side panels: pinned or floating, and resizable (U4)**
+
+- **Pinned** (the default for both): the sidebar and the detail pane dock beside the board. The board narrows to the space left and scrolls sideways when its columns do not fit, so no column sits under a panel.
+- **Floating**: the panel overlays the board. The sidebar shows from a thin strip on the left edge (hover or click), `Ctrl+B` or `Ctrl+0`. The detail pane opens over the board's right side. Each hides on `Esc`, a click outside it, or focus going back to the board.
+- **Switch mode** with the button in the panel's header, `Ctrl+Shift+B` (sidebar) or `Ctrl+Shift+D` (detail pane). Both are in the `?` list and the palette.
+- **Resize** by dragging the panel's inner edge (the cursor changes on hover). The sidebar takes 180 to 480 px, the detail pane 320 px to 60% of the window. Double-click the edge to reset.
+- **Saved** in config `ui.sidebar` and `ui.detail` (`pinned`, `width`), 500 ms after the last change.
+- `Ctrl+B` still collapses a pinned sidebar to icons.
+
 Opening any detail records a history entry.
 
 ## Key types and interfaces
@@ -130,9 +139,11 @@ S11, 2026-12-16. Built in `pabrica-ui/src/board/**` and `pabrica-ui/src/detail/*
 
 - **Work item area and links (2026-12-17):** the work item pane shows the area path and a Links list. A PR or work item link opens in the same pane; any other link opens in the browser (`remote::link_target`).
 
+- **Pinned, floating and resizable side panels (U4, 2026-12-17):** `pabrica-ui/src/panel.rs` holds the layout (`Panels`, a gpui global) with `Side::range` / `Side::clamp`, the drag handle (`panel::handle`, `panel::on_resize`) and the header button (`panel::pin_button`). The shell draws a floating sidebar over the page from an edge strip; the board and the shell draw a floating detail pane over the page. Actions `pabrica::TogglePinSidebar` (`Ctrl+Shift+B`) and `pabrica::TogglePinDetail` (`Ctrl+Shift+D`). Saved in config `ui.sidebar` / `ui.detail` (`PanelUiConfig`) through `config.patch`. Tests: `widths_clamp_to_each_panels_range`, `pinning_toggles_one_panel`, `layout_round_trips_through_config`, `side_panel_layout_reads_from_ui`. Screenshots checked: both pinned, detail floating, both resized, sidebar floating, and a width restored on restart with the real engine.
+
 **Left**
 
-- **Layout with chat open (done):** the board keeps at least 480 px. The detail pane narrows from 520 to 360 px first. A side panel (chat or notifications) docks only while the board and a detail pane still fit at their minimum widths; otherwise it overlays the detail pane from the right. The window cannot shrink below 1100 x 600.
+- **Layout with chat open (done):** the board keeps at least 480 px. A pinned detail pane narrows from its set width to 320 px first. A side panel (chat or notifications) docks only while the board and a detail pane still fit at their minimum widths; otherwise it overlays the detail pane from the right. The window cannot shrink below 1100 x 600.
 
 - **Engine side of "Not yet" (S8):** handle `task.snooze`: keep the task out of the queue, toasts and the "blocked on me" count until `until`, then bring it back.
 - The Terminal tab waits for S7; "Take over in terminal" is disabled.

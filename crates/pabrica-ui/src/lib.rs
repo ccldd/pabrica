@@ -12,6 +12,7 @@ mod keymap;
 mod lightbox;
 mod markdown;
 mod palette;
+mod panel;
 mod settings;
 mod shell;
 mod sidebar;

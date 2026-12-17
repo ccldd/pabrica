@@ -123,6 +123,7 @@ pub(super) fn header(pane: &DetailPane, cx: &mut Context<DetailPane>) -> impl In
                 .disabled(pane.url().is_none())
                 .on_click(cx.listener(|this, _, _, cx| this.open_in_browser(cx))),
         )
+        .child(crate::panel::pin_button(crate::panel::Side::Detail, cx))
         .child(
             Button::new("detail-close")
                 .label("Close")

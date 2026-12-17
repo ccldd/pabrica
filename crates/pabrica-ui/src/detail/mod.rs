@@ -22,6 +22,7 @@ use pabrica_core::{
 
 pub use session::{PendingPermission, pending_permission};
 
+use crate::panel::{self, Side};
 use crate::terminal::{TerminalEvent, TerminalView};
 
 /// What the pane shows. PR and work item targets are for history and the palette to open.
@@ -71,9 +72,8 @@ pub const ROW_TAB_TIMELINE: usize = 6;
 pub const ROW_TAB_TERMINAL: usize = 7;
 pub const TASK_TAB_SESSION: usize = 1;
 pub const TASK_TAB_TERMINAL: usize = 2;
-/// Preferred and smallest width of the pane.
-pub const DETAIL_W: f32 = 520.0;
-pub const DETAIL_MIN_W: f32 = 360.0;
+/// Smallest width of the pane; its width is `panel::Side::Detail`'s.
+pub const DETAIL_MIN_W: f32 = crate::panel::DETAIL_MIN;
 
 /// What the pane tells its host.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -739,14 +739,17 @@ impl Render for DetailPane {
                 .p_3()
                 .child(body)
         };
-        v_flex()
+        let layout = panel::panels(cx);
+        let w = layout.width(Side::Detail, f32::from(window.viewport_size().width));
+        let pane = v_flex()
             .id("detail-pane")
+            .relative()
             .track_focus(&self.focus)
             .key_context("Detail")
-            // Narrows before the board does; see the layout notes in docs/specs/board.md.
-            .w(px(DETAIL_W))
+            // Pinned, it narrows before the board does; see the layout notes in docs/specs/board.md.
+            .w(px(w))
             .min_w(px(DETAIL_MIN_W))
-            .flex_shrink(1.)
+            .flex_shrink(if layout.detail.pinned { 1. } else { 0. })
             .h_full()
             .overflow_hidden()
             .border_l_1()
@@ -756,6 +759,8 @@ impl Render for DetailPane {
             .child(views::tab_bar(self, cx))
             .child(body)
             .child(footer.pb_2())
+            .child(panel::handle(Side::Detail, cx));
+        panel::on_resize(pane, Side::Detail)
     }
 }
 

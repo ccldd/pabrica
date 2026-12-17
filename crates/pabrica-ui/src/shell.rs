@@ -7,7 +7,8 @@ use std::rc::Rc;
 
 use gpui::{
     Action, AppContext, Context, Entity, FocusHandle, Focusable, InteractiveElement, IntoElement,
-    ParentElement, Render, SharedString, Styled, Subscription, Task, Window, div, px,
+    ParentElement, Render, SharedString, StatefulInteractiveElement, Styled, Subscription, Task,
+    Window, div, px,
 };
 use gpui_component::{
     ActiveTheme, IconName, Sizable, WindowExt,
@@ -27,9 +28,10 @@ use crate::history::{HistoryPage, OpenEntity};
 use crate::keymap::{
     self, ActiveKeys, AskClaude, Dismiss, FocusSidebar, GoBack, GoForward, NewChat, OpenFeed,
     OpenPalette, Quit, SHORTCUTS, ShowBoard, ShowHistory, ShowSettings, ShowTodo, ToggleKeyHints,
-    ToggleQueue, ToggleSidebar, display_keys,
+    TogglePinDetail, TogglePinSidebar, ToggleQueue, ToggleSidebar, display_keys,
 };
 use crate::palette::{Palette, PaletteEvent, Run, kind_label};
+use crate::panel::{self, EDGE_W, Panels, Side};
 use crate::settings::SettingsPage;
 use crate::sidebar::{self, Sidebar, SidebarEvent};
 use crate::theme::{apply_theme, builtin};
@@ -123,6 +125,9 @@ pub struct Workspace {
     feed: Entity<Feed>,
     feed_open: bool,
     chat_open: bool,
+    /// A floating sidebar is showing over the page.
+    sidebar_peek: bool,
+    focus_sidebar_on_draw: bool,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _events: Task<()>,
@@ -137,6 +142,7 @@ impl Focusable for Workspace {
 impl Workspace {
     pub fn new(engine: EngineHandle, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
+        panel::init(engine.clone(), Panels::default(), cx);
         window.focus(&focus, cx);
         let board = cx.new(|cx| BoardView::new(engine.clone(), cx));
         let sidebar = cx.new(|cx| Sidebar::new(engine.clone(), cx));
@@ -170,7 +176,10 @@ impl Workspace {
                 &sidebar,
                 window,
                 |this, _, ev: &SidebarEvent, window, cx| match ev {
-                    SidebarEvent::Go(r) => this.go(r.clone(), window, cx),
+                    SidebarEvent::Go(r) => {
+                        this.sidebar_peek = false;
+                        this.go(r.clone(), window, cx)
+                    }
                     SidebarEvent::AskClaude => this.run_action(&AskClaude, window, cx),
                     SidebarEvent::Search => this.run_action(&OpenPalette, window, cx),
                     SidebarEvent::Feed => this.run_action(&OpenFeed, window, cx),
@@ -198,6 +207,11 @@ impl Workspace {
                     FeedEvent::Open(e) => this.go(Route::Entity(e.clone()), window, cx),
                 },
             ),
+            // A floating sidebar hides once focus leaves it.
+            cx.on_focus_out(&sidebar.focus_handle(cx), window, |this, _, _, cx| {
+                this.sidebar_peek = false;
+                cx.notify();
+            }),
         ];
         let events = engine.subscribe(Topics::of(&[
             Topic::Theme,
@@ -231,6 +245,8 @@ impl Workspace {
             feed,
             feed_open: false,
             chat_open: false,
+            sidebar_peek: false,
+            focus_sidebar_on_draw: false,
             focus,
             _subs: subs,
             _events: watch,
@@ -322,12 +338,26 @@ impl Workspace {
                 self.show(r, window, cx);
             }
         } else if is(&FocusSidebar) {
-            self.sidebar.update(cx, |s, cx| s.focus_list(window, cx));
+            self.focus_sidebar(window, cx);
         } else if is(&ToggleSidebar) {
-            self.sidebar.update(cx, |s, cx| {
-                s.collapsed = !s.collapsed;
+            if panel::panels(cx).sidebar.pinned {
+                self.sidebar.update(cx, |s, cx| {
+                    s.collapsed = !s.collapsed;
+                    cx.notify();
+                });
+            } else if self.sidebar_peek {
+                // Floating, Ctrl+B shows or hides it instead of collapsing it.
+                self.sidebar_peek = false;
+                window.focus(&self.focus, cx);
                 cx.notify();
-            });
+            } else {
+                self.focus_sidebar(window, cx);
+            }
+        } else if is(&TogglePinSidebar) {
+            self.sidebar_peek = false;
+            panel::toggle_pin(Side::Sidebar, window, cx);
+        } else if is(&TogglePinDetail) {
+            panel::toggle_pin(Side::Detail, window, cx);
         } else if is(&OpenPalette) {
             self.open_palette(window, cx);
         } else if is(&ToggleKeyHints) {
@@ -353,6 +383,7 @@ impl Workspace {
         } else if is(&ToggleQueue) {
             self.sidebar.update(cx, |s, cx| s.toggle_queue(cx));
         } else if is(&Dismiss) {
+            self.sidebar_peek = false;
             self.feed_open = false;
             self.chat_open = false;
             self.detail = None;
@@ -369,7 +400,7 @@ impl Workspace {
     /// in it, `notify:<title>` to raise a notification, `settings:<section>` to open Settings, or
     /// `board::SelectDown*40` to send a page action to the focused view, or
     /// `lightbox:<mermaid>` to open the diagram viewer, or `workitem:<id>` to open a sample
-    /// work item's detail.
+    /// work item's detail, or `width:sidebar=320` / `width:detail=700` to size a side panel.
     #[cfg(debug_assertions)]
     fn run_demo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Ok(steps) = std::env::var("PABRICA_UI_DEMO") else {
@@ -388,6 +419,19 @@ impl Workspace {
                         ws.go(Route::Settings(Some(slug.into())), window, cx)
                     }
                     Some(("lightbox", src)) => crate::lightbox::demo(src, window, cx),
+                    // `width:detail=700` sets a panel's width as a drag would.
+                    Some(("width", spec)) => {
+                        let (side, w) = spec.split_once('=').unwrap_or((spec, ""));
+                        let side = if side == "sidebar" {
+                            Side::Sidebar
+                        } else {
+                            Side::Detail
+                        };
+                        let window_w = f32::from(window.viewport_size().width);
+                        let w = w.parse().unwrap_or(side.default_width());
+                        panel::update(cx, |p| p.resize(side, w, window_w));
+                        window.refresh();
+                    }
                     Some(("workitem", id)) => {
                         let wi = pabrica_core::fixtures::sample::work_item(id.parse().unwrap_or(0));
                         ws.go(Route::Entity(EntityRef::WorkItem(wi)), window, cx)
@@ -419,6 +463,18 @@ impl Workspace {
             }
         })
         .detach();
+    }
+
+    /// Moves focus to the sidebar list, showing it first when it floats.
+    fn focus_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if panel::panels(cx).sidebar.pinned {
+            self.sidebar.update(cx, |s, cx| s.focus_list(window, cx));
+            return;
+        }
+        // A hidden sidebar is not drawn, so focus it in the frame that draws it.
+        self.sidebar_peek = true;
+        self.focus_sidebar_on_draw = true;
+        cx.notify();
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -601,6 +657,10 @@ impl Workspace {
                 for problem in keymap::apply(&overrides, cx) {
                     eprintln!("pabrica: {problem}");
                 }
+                if starting {
+                    panel::init(ws.engine.clone(), Panels::from_config(&config), cx);
+                    window.refresh();
+                }
                 ws.sidebar.update(cx, |_, cx| cx.notify());
                 cx.notify();
                 let page = start_page(&config);
@@ -759,15 +819,23 @@ fn send(engine: &EngineHandle, cmd: Command, cx: &mut gpui::App) {
 
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let board_detail = self.page == Page::Board && self.board.read(cx).has_detail();
-        let detail_min = if self.detail.is_some() || board_detail {
+        let layout = panel::panels(cx);
+        let detail_pinned = layout.detail.pinned;
+        let board_detail =
+            detail_pinned && self.page == Page::Board && self.board.read(cx).has_detail();
+        let detail_min = if (self.detail.is_some() && detail_pinned) || board_detail {
             DETAIL_MIN_W
         } else {
             0.0
         };
         // The page slot holds the board's own detail pane, so it needs room for both.
         let page_min = PAGE_MIN_W + if board_detail { DETAIL_MIN_W } else { 0.0 };
-        let avail = f32::from(window.viewport_size().width) - self.sidebar.read(cx).width();
+        let sidebar_w = if layout.sidebar.pinned {
+            self.sidebar.read(cx).width(cx)
+        } else {
+            EDGE_W
+        };
+        let avail = f32::from(window.viewport_size().width) - sidebar_w;
         let mut panels: Vec<(f32, gpui::AnyElement)> = Vec::new();
         if self.feed_open {
             panels.push((FEED_W, self.feed.clone().into_any_element()));
@@ -787,10 +855,24 @@ impl Render for Workspace {
                 .min_w(px(page_min))
                 .child(self.page_view()),
         );
-        if let Some((pane, _)) = &self.detail {
-            row = row.child(pane.clone());
-        }
         let mut overlay = h_flex().absolute().top_0().bottom_0().right_0();
+        match &self.detail {
+            Some((pane, _)) if detail_pinned => row = row.child(pane.clone()),
+            Some((pane, _)) => {
+                overlay = overlay.child(
+                    div()
+                        .h_full()
+                        .shadow_lg()
+                        .on_mouse_down_out(cx.listener(|ws, _, window, cx| {
+                            ws.detail = None;
+                            window.focus(&ws.focus, cx);
+                            cx.notify();
+                        }))
+                        .child(pane.clone()),
+                )
+            }
+            None => {}
+        }
         for ((w, el), docks) in panels.into_iter().zip(dock) {
             let panel = side_panel(w, cx).p_0().child(el);
             if docks {
@@ -807,6 +889,7 @@ impl Render for Workspace {
             .child(row)
             .child(overlay);
         let mut root = h_flex()
+            .relative()
             .size_full()
             .track_focus(&self.focus)
             .key_context(keymap::WORKSPACE);
@@ -821,18 +904,67 @@ impl Render for Workspace {
                 );
             }
         }
+        let page = v_flex()
+            .flex_1()
+            .h_full()
+            .min_w(px(0.0))
+            .child(self.top_bar(cx))
+            .child(main);
         let theme = cx.theme();
-        root.bg(theme.background)
-            .text_color(theme.foreground)
-            .child(self.sidebar.clone())
-            .child(
-                v_flex()
-                    .flex_1()
-                    .h_full()
-                    .min_w(px(0.0))
-                    .child(self.top_bar(cx))
-                    .child(main),
-            )
+        let root = root.bg(theme.background).text_color(theme.foreground);
+        if layout.sidebar.pinned {
+            return root.child(self.sidebar.clone()).child(page);
+        }
+        // Floating: a thin edge strip shows the sidebar on hover or click.
+        let edge = div()
+            .id("sidebar-edge")
+            .flex_none()
+            .w(px(EDGE_W))
+            .h_full()
+            .bg(theme.sidebar)
+            .border_r_1()
+            .border_color(theme.sidebar_border)
+            .on_hover(cx.listener(|ws, hovered: &bool, _, cx| {
+                if *hovered {
+                    ws.sidebar_peek = true;
+                    cx.notify();
+                }
+            }))
+            .on_click(cx.listener(|ws, _, _, cx| {
+                ws.sidebar_peek = true;
+                cx.notify();
+            }));
+        let mut root = root.child(edge).child(page);
+        if self.sidebar_peek {
+            let sidebar_focus = self.sidebar.focus_handle(cx);
+            if std::mem::take(&mut self.focus_sidebar_on_draw) {
+                self.sidebar.update(cx, |s, cx| s.focus_list(window, cx));
+            }
+            root = root.child(
+                div()
+                    .id("sidebar-float")
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .left_0()
+                    .shadow_lg()
+                    .on_hover(cx.listener(move |ws, hovered: &bool, window, cx| {
+                        // Opened by hover, it hides when the pointer leaves; opened by keys, on blur.
+                        let keep =
+                            sidebar_focus.contains_focused(window, cx) || cx.has_active_drag();
+                        if !*hovered && !keep {
+                            ws.sidebar_peek = false;
+                            cx.notify();
+                        }
+                    }))
+                    .on_mouse_down_out(cx.listener(|ws, _, _, cx| {
+                        ws.sidebar_peek = false;
+                        cx.notify();
+                    }))
+                    .child(self.sidebar.clone()),
+            );
+        }
+        root
     }
 }
 

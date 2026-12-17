@@ -730,6 +730,23 @@ mod tests {
         assert_eq!(t.name_for(Appearance::Light), "l");
         assert_eq!(t.name_for(Appearance::Dark), "d");
     }
+
+    #[test]
+    fn side_panel_layout_reads_from_ui() {
+        let ui: UiConfig = serde_json::from_value(serde_json::json!({
+            "sidebar": { "pinned": false, "width": 300.0 },
+            "detail": { "width": 640.0 },
+        }))
+        .unwrap();
+        assert_eq!(ui.sidebar.pinned, Some(false));
+        assert_eq!(ui.sidebar.width, Some(300.0));
+        assert_eq!(ui.detail.pinned, None);
+        // Unset fields stay out of the file.
+        assert_eq!(
+            serde_json::to_value(&ui.detail).unwrap(),
+            serde_json::json!({ "width": 640.0 })
+        );
+    }
 }
 
 /// UI state kept between runs. Written by the app, not usually by hand.
@@ -737,6 +754,20 @@ mod tests {
 #[serde(default)]
 pub struct UiConfig {
     pub board: BoardUiConfig,
+    /// The left navigation sidebar: pinned or floating, and its width.
+    pub sidebar: PanelUiConfig,
+    /// The right detail pane: pinned or floating, and its width.
+    pub detail: PanelUiConfig,
+}
+
+/// A side panel's layout; an unset field uses the app's default.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelUiConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pinned: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub width: Option<f32>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]

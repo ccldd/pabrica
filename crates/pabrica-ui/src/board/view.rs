@@ -69,11 +69,26 @@ pub(super) fn render(
     }
     board = board.child(grid(this, cx));
     let mut root = h_flex().absolute().inset_0().child(board);
-    if let Some(d) = &this.detail {
-        root = root.child(d.clone());
+    let mut overlay = None;
+    match &this.detail {
+        Some(d) if crate::panel::panels(cx).detail.pinned => root = root.child(d.clone()),
+        // Floating: over the board's right side; a click elsewhere hides it.
+        Some(d) => {
+            overlay = Some(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right_0()
+                    .shadow_lg()
+                    .on_mouse_down_out(cx.listener(|this, _, _, cx| this.close_detail(cx)))
+                    .child(d.clone()),
+            )
+        }
+        None => {}
     }
     // Absolute, so a wide board scrolls inside the page instead of widening it.
-    div().size_full().relative().child(root)
+    div().size_full().relative().child(root).children(overlay)
 }
 
 fn toolbar(

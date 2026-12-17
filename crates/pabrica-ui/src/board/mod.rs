@@ -327,6 +327,10 @@ impl BoardView {
                 let pane = cx.new(|cx| DetailPane::new(engine, target, cx));
                 let sub = cx.subscribe(&pane, |this, _, ev: &DetailEvent, cx| match ev {
                     DetailEvent::Close => this.close_detail(cx),
+                    // A floating pane hides once focus goes back to the board.
+                    DetailEvent::FocusBoard if !crate::panel::panels(cx).detail.pinned => {
+                        this.close_detail(cx)
+                    }
                     DetailEvent::FocusBoard => this.refocus = true,
                 });
                 self._subs.push(sub);

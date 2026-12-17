@@ -1,0 +1,338 @@
+//! Side panels (U4): the sidebar and the detail pane are each pinned beside the page or float
+//! over it, and you drag their inner edge to resize them. The layout is saved in config
+//! `ui.sidebar` / `ui.detail`.
+
+use std::time::Duration;
+
+use gpui::{
+    App, AppContext, Context, DragMoveEvent, Global, InteractiveElement, IntoElement, Render,
+    Stateful, StatefulInteractiveElement, Styled, Task, Window, div, px,
+};
+use gpui_component::ActiveTheme;
+use pabrica_core::{Command, EngineHandle};
+use serde_json::{Value, json};
+
+/// Which side panel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Side {
+    Sidebar,
+    Detail,
+}
+
+impl Side {
+    pub fn default_width(self) -> f32 {
+        match self {
+            Side::Sidebar => 252.0,
+            Side::Detail => 520.0,
+        }
+    }
+
+    /// Smallest and largest width in a window `window_w` wide.
+    pub fn range(self, window_w: f32) -> (f32, f32) {
+        match self {
+            Side::Sidebar => (180.0, 480.0),
+            Side::Detail => (DETAIL_MIN, (window_w * 3.0 / 5.0).max(DETAIL_MIN)),
+        }
+    }
+
+    pub fn clamp(self, w: f32, window_w: f32) -> f32 {
+        let (min, max) = self.range(window_w);
+        w.clamp(min, max)
+    }
+
+    fn key(self) -> &'static str {
+        match self {
+            Side::Sidebar => "sidebar",
+            Side::Detail => "detail",
+        }
+    }
+}
+
+pub const DETAIL_MIN: f32 = 320.0;
+/// Width of the edge strip that shows a floating sidebar on hover.
+pub const EDGE_W: f32 = 6.0;
+
+/// One panel's layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panel {
+    pub pinned: bool,
+    pub width: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Panels {
+    pub sidebar: Panel,
+    pub detail: Panel,
+}
+
+impl Default for Panels {
+    fn default() -> Self {
+        let p = |side: Side| Panel {
+            pinned: true,
+            width: side.default_width(),
+        };
+        Self {
+            sidebar: p(Side::Sidebar),
+            detail: p(Side::Detail),
+        }
+    }
+}
+
+impl Panels {
+    pub fn get(&self, side: Side) -> Panel {
+        match side {
+            Side::Sidebar => self.sidebar,
+            Side::Detail => self.detail,
+        }
+    }
+
+    fn get_mut(&mut self, side: Side) -> &mut Panel {
+        match side {
+            Side::Sidebar => &mut self.sidebar,
+            Side::Detail => &mut self.detail,
+        }
+    }
+
+    /// The width `side` draws at in a window `window_w` wide.
+    pub fn width(&self, side: Side, window_w: f32) -> f32 {
+        side.clamp(self.get(side).width, window_w)
+    }
+
+    pub fn toggle_pin(&mut self, side: Side) {
+        let p = self.get_mut(side);
+        p.pinned = !p.pinned;
+    }
+
+    pub fn resize(&mut self, side: Side, w: f32, window_w: f32) {
+        self.get_mut(side).width = side.clamp(w, window_w);
+    }
+
+    pub fn reset(&mut self, side: Side) {
+        self.get_mut(side).width = side.default_width();
+    }
+
+    /// Reads `ui.sidebar` and `ui.detail` from a `config.get` reply; defaults fill the gaps.
+    pub fn from_config(config: &Value) -> Self {
+        let mut out = Self::default();
+        for side in [Side::Sidebar, Side::Detail] {
+            let Some(v) = config.pointer(&format!("/ui/{}", side.key())) else {
+                continue;
+            };
+            let p = out.get_mut(side);
+            if let Some(b) = v.get("pinned").and_then(Value::as_bool) {
+                p.pinned = b;
+            }
+            if let Some(w) = v.get("width").and_then(Value::as_f64) {
+                let (min, _) = side.range(f32::MAX);
+                p.width = (w as f32).max(min);
+            }
+        }
+        out
+    }
+
+    /// The `config.patch` that saves both panels.
+    pub fn patch(&self) -> Value {
+        let p = |p: Panel| json!({ "pinned": p.pinned, "width": p.width.round() });
+        json!({ "ui": { "sidebar": p(self.sidebar), "detail": p(self.detail) } })
+    }
+}
+
+/// The live layout, shared by the shell, sidebar, board and detail panes.
+#[derive(Default)]
+struct Store {
+    panels: Panels,
+    engine: Option<EngineHandle>,
+    save: Option<Task<()>>,
+}
+
+impl Global for Store {}
+
+/// The current layout; defaults before [`init`].
+pub fn panels(cx: &App) -> Panels {
+    cx.try_global::<Store>()
+        .map(|s| s.panels)
+        .unwrap_or_default()
+}
+
+/// Sets the loaded layout and the engine that saves changes.
+pub fn init(engine: EngineHandle, panels: Panels, cx: &mut App) {
+    cx.set_global(Store {
+        panels,
+        engine: Some(engine),
+        save: None,
+    });
+}
+
+/// Changes the layout and saves it 500 ms after the last change, so a drag writes once.
+pub fn update(cx: &mut App, f: impl FnOnce(&mut Panels)) {
+    if !cx.has_global::<Store>() {
+        cx.set_global(Store::default());
+    }
+    let store = cx.global_mut::<Store>();
+    f(&mut store.panels);
+    let Some(engine) = store.engine.clone() else {
+        return;
+    };
+    let patch = store.panels.patch();
+    let task = cx.spawn(async move |cx| {
+        cx.background_executor()
+            .timer(Duration::from_millis(500))
+            .await;
+        let _ = engine.call(Command::ConfigPatch { patch }).await;
+    });
+    cx.global_mut::<Store>().save = Some(task);
+}
+
+/// Pins a floating panel or floats a pinned one, and redraws.
+pub fn toggle_pin(side: Side, window: &mut Window, cx: &mut App) {
+    update(cx, |p| p.toggle_pin(side));
+    window.refresh();
+}
+
+/// The header button that pins or floats `side`.
+pub fn pin_button(side: Side, cx: &App) -> gpui_component::button::Button {
+    use gpui_component::Sizable;
+    use gpui_component::button::{Button, ButtonVariants};
+    let pinned = panels(cx).get(side).pinned;
+    let action: &dyn gpui::Action = match side {
+        Side::Sidebar => &crate::keymap::TogglePinSidebar,
+        Side::Detail => &crate::keymap::TogglePinDetail,
+    };
+    let keys = crate::keymap::ActiveKeys::get(cx)
+        .label(action)
+        .unwrap_or_default();
+    let tip = if pinned {
+        "Float over the board"
+    } else {
+        "Pin beside the board"
+    };
+    // Only the default icon set is bundled, so panel icons stand in for a pin.
+    use gpui_component::IconName;
+    let icon = match (side, pinned) {
+        (Side::Sidebar, true) => IconName::PanelLeftClose,
+        (Side::Sidebar, false) => IconName::PanelLeft,
+        (Side::Detail, true) => IconName::PanelRightClose,
+        (Side::Detail, false) => IconName::PanelRight,
+    };
+    Button::new(match side {
+        Side::Sidebar => "sidebar-pin",
+        Side::Detail => "detail-pin",
+    })
+    .icon(icon)
+    .ghost()
+    .xsmall()
+    .tooltip(format!("{tip}  {keys}"))
+    .on_click(move |_, window, cx| toggle_pin(side, window, cx))
+}
+
+/// What a resize drag carries; draws nothing.
+#[derive(Clone)]
+struct Resize(Side);
+
+impl Render for Resize {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        gpui::Empty
+    }
+}
+
+/// The grab strip on a panel's inner edge: drag to resize, double-click to reset.
+pub fn handle(side: Side, cx: &App) -> Stateful<gpui::Div> {
+    let hover = cx.theme().primary.opacity(0.5);
+    let strip = div()
+        .id(match side {
+            Side::Sidebar => "sidebar-resize",
+            Side::Detail => "detail-resize",
+        })
+        .absolute()
+        .top_0()
+        .bottom_0()
+        .w(px(EDGE_W))
+        .cursor_col_resize()
+        .hover(move |s| s.bg(hover))
+        .on_drag(Resize(side), |d, _, _, cx| {
+            cx.stop_propagation();
+            cx.new(|_| d.clone())
+        })
+        .on_click(move |e, window, cx| {
+            if e.click_count() == 2 {
+                update(cx, |p| p.reset(side));
+                window.refresh();
+            }
+        });
+    match side {
+        Side::Sidebar => strip.right(px(-EDGE_W / 2.0)),
+        Side::Detail => strip.left(px(-EDGE_W / 2.0)),
+    }
+}
+
+/// Resizes `side` while its handle is dragged; put it on the panel's outer element.
+pub fn on_resize<E: InteractiveElement>(el: E, side: Side) -> E {
+    el.on_drag_move(move |e: &DragMoveEvent<Resize>, window, cx| {
+        if e.dragged_item().downcast_ref::<Resize>().map(|r| r.0) != Some(side) {
+            return;
+        }
+        let x = f32::from(e.event.position.x);
+        let w = match side {
+            Side::Sidebar => x - f32::from(e.bounds.left()),
+            Side::Detail => f32::from(e.bounds.right()) - x,
+        };
+        let window_w = f32::from(window.viewport_size().width);
+        update(cx, |p| p.resize(side, w, window_w));
+        window.refresh();
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widths_clamp_to_each_panels_range() {
+        let mut p = Panels::default();
+        p.resize(Side::Sidebar, 90.0, 1600.0);
+        assert_eq!(p.sidebar.width, 180.0);
+        p.resize(Side::Sidebar, 900.0, 1600.0);
+        assert_eq!(p.sidebar.width, 480.0);
+        p.resize(Side::Detail, 100.0, 1600.0);
+        assert_eq!(p.detail.width, DETAIL_MIN);
+        // The detail pane may take at most 60% of the window.
+        p.resize(Side::Detail, 2000.0, 1600.0);
+        assert_eq!(p.detail.width, 960.0);
+        // A saved width wider than a smaller window allows draws at that window's limit.
+        assert_eq!(p.width(Side::Detail, 1100.0), 660.0);
+        p.reset(Side::Detail);
+        assert_eq!(p.detail.width, 520.0);
+    }
+
+    #[test]
+    fn pinning_toggles_one_panel() {
+        let mut p = Panels::default();
+        assert!(p.sidebar.pinned && p.detail.pinned);
+        p.toggle_pin(Side::Detail);
+        assert!(!p.detail.pinned);
+        assert!(p.sidebar.pinned);
+        p.toggle_pin(Side::Detail);
+        assert!(p.detail.pinned);
+    }
+
+    #[test]
+    fn layout_round_trips_through_config() {
+        let mut p = Panels::default();
+        p.toggle_pin(Side::Sidebar);
+        p.resize(Side::Sidebar, 300.4, 1600.0);
+        p.resize(Side::Detail, 700.0, 1600.0);
+        let config = p.patch();
+        assert_eq!(
+            config["ui"]["sidebar"],
+            json!({ "pinned": false, "width": 300.0 })
+        );
+        let back = Panels::from_config(&config);
+        assert!(!back.sidebar.pinned);
+        assert_eq!(back.sidebar.width, 300.0);
+        assert_eq!(back.detail.width, 700.0);
+        assert_eq!(Panels::from_config(&json!({})), Panels::default());
+        // A hand-edited width below the minimum is raised to it.
+        let tiny = json!({ "ui": { "detail": { "width": 10 } } });
+        assert_eq!(Panels::from_config(&tiny).detail.width, DETAIL_MIN);
+    }
+}

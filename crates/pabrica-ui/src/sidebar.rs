@@ -22,6 +22,7 @@ use crate::keymap::{
     self, ActiveKeys, AskClaude, OpenFeed, OpenPalette, OpenSelected, SelectNext, SelectPrev,
     ShowBoard, ShowHistory, ShowSettings, ShowTodo, TogglePin,
 };
+use crate::panel::{self, Side};
 use crate::theme::{remote_state_color, status_color};
 use crate::todo::logic::badge_count;
 
@@ -158,8 +159,17 @@ impl Sidebar {
         cx.notify();
     }
 
-    pub fn width(&self) -> f32 {
-        if self.collapsed { 52.0 } else { 252.0 }
+    /// Collapsing to icons applies only while pinned; a floating sidebar shows in full.
+    pub fn is_collapsed(&self, cx: &App) -> bool {
+        self.collapsed && panel::panels(cx).sidebar.pinned
+    }
+
+    pub fn width(&self, cx: &App) -> f32 {
+        if self.is_collapsed(cx) {
+            52.0
+        } else {
+            panel::panels(cx).width(Side::Sidebar, 0.0)
+        }
     }
 
     /// Marks `page` as current and moves the keyboard cursor onto it, so one row stands out.
@@ -329,7 +339,7 @@ fn section(label: &'static str, cx: &App) -> impl IntoElement {
 impl Render for Sidebar {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.contains_focused(window, cx);
-        let collapsed = self.collapsed;
+        let collapsed = self.is_collapsed(cx);
         let theme = cx.theme();
         let (muted, danger_fg, warning, warning_fg, success_fg) = (
             theme.muted_foreground,
@@ -404,7 +414,17 @@ impl Render for Sidebar {
         }
 
         let theme = cx.theme();
-        v_flex()
+        let mut title = h_flex()
+            .px_2()
+            .h(px(32.0))
+            .justify_between()
+            .font_weight(FontWeight::SEMIBOLD)
+            .child(if collapsed { "p" } else { "pabrica" });
+        if !collapsed {
+            title = title.child(panel::pin_button(Side::Sidebar, cx));
+        }
+        let root = v_flex()
+            .relative()
             .track_focus(&self.focus)
             .key_context(keymap::SIDEBAR)
             .on_action(cx.listener(|s, _: &SelectPrev, _, cx| {
@@ -417,7 +437,7 @@ impl Render for Sidebar {
             }))
             .on_action(cx.listener(|s, _: &OpenSelected, _, cx| s.open(s.cursor, cx)))
             .on_action(cx.listener(|s, _: &TogglePin, _, cx| s.toggle_pin(cx)))
-            .w(px(self.width()))
+            .w(px(self.width(cx)))
             .flex_none()
             .h_full()
             .p_2()
@@ -426,15 +446,7 @@ impl Render for Sidebar {
             .text_color(theme.sidebar_foreground)
             .border_r_1()
             .border_color(theme.sidebar_border)
-            .child(
-                div()
-                    .px_2()
-                    .h(px(32.0))
-                    .flex()
-                    .items_center()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if collapsed { "p" } else { "pabrica" }),
-            )
+            .child(title)
             .child(nav)
             .child(
                 div()
@@ -444,7 +456,11 @@ impl Render for Sidebar {
                     .overflow_y_scroll()
                     .child(recent),
             )
-            .child(self.footer(cx))
+            .child(self.footer(cx));
+        if collapsed {
+            return root;
+        }
+        panel::on_resize(root.child(panel::handle(Side::Sidebar, cx)), Side::Sidebar)
     }
 }
 
@@ -471,7 +487,7 @@ impl Sidebar {
             .hover(|s| s.bg(theme.sidebar_accent.opacity(0.4)))
             .on_click(cx.listener(move |s, _, _, cx| s.open(i, cx)))
             .child(icon);
-        if !self.collapsed {
+        if !self.is_collapsed(cx) {
             row = row
                 .child(div().flex_1().truncate().child(label))
                 .child(right);
@@ -527,7 +543,7 @@ impl Sidebar {
             bell_box = bell_box.child(badge(self.unread, theme.primary, theme.primary_foreground));
         }
 
-        if self.collapsed {
+        if self.is_collapsed(cx) {
             return v_flex()
                 .gap_1()
                 .items_center()
