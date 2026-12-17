@@ -68,6 +68,8 @@ struct Run {
     next_call: u64,
     /// The last turn's context use, as a share of the model's limit.
     context: f32,
+    /// API methods I allowed on a card, each good for one call from the chat's session.
+    passes: Vec<String>,
 }
 
 pub struct Chats {
@@ -114,6 +116,12 @@ impl Chats {
             .iter()
             .find(|c| &c.detail.chat.session == session)
             .map(|c| c.detail.chat.id.clone())
+    }
+
+    /// The session of chat `id`.
+    pub fn session_of(&self, id: &ChatId) -> Option<SessionId> {
+        let i = self.index(id).ok()?;
+        Some(self.list[i].detail.chat.session.clone())
     }
 
     pub fn list(&self) -> Reply {
@@ -299,8 +307,44 @@ impl Chats {
         } else {
             ToolCallState::Denied
         };
+        if allow && let Some(method) = self.api_method_of(id, call) {
+            self.runs.entry(id.clone()).or_default().passes.push(method);
+        }
         self.set_call_state(id, call, state);
         Ok(Reply::Ok)
+    }
+
+    /// The API method on card `call`, if it is one.
+    fn api_method_of(&self, id: &ChatId, call: &str) -> Option<String> {
+        let i = self.index(id).ok()?;
+        self.list[i]
+            .detail
+            .messages
+            .iter()
+            .flat_map(|m| &m.tool_calls)
+            .find(|c| c.call_id == call)
+            .map(|c| c.method.clone())
+            .filter(|m| Command::METHODS.iter().any(|x| x.name == m))
+    }
+
+    /// Why a socket call from chat session `session` is refused: the chat may not make it without
+    /// asking me, and I did not allow it on a card. `None` lets it through, as for other callers.
+    pub fn refuses(&mut self, session: &SessionId, method: &str, writes: bool) -> Option<String> {
+        let id = self.by_session(session)?;
+        let i = self.index(&id).ok()?;
+        if !writes || (self.list[i].detail.chat.allow_writes && !ALWAYS_ASK.contains(&method)) {
+            return None;
+        }
+        let passes = &mut self.runs.entry(id).or_default().passes;
+        match passes.iter().position(|m| m == method) {
+            Some(p) => {
+                passes.remove(p);
+                None
+            }
+            None => Some(format!(
+                "{method} from a chat needs the user's OK: run it as a plain `pabrica api` command so they get a card"
+            )),
+        }
     }
 
     pub fn launched(&mut self, id: &ChatId, epoch: u64) -> bool {
@@ -338,6 +382,7 @@ impl Chats {
         run.live = false;
         run.starting = false;
         run.permissions.clear();
+        run.passes.clear();
         run.question = None;
         if run.answer.is_some() {
             self.finish(id, Some("Claude stopped unexpectedly.".into()), now);

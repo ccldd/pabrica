@@ -1,5 +1,6 @@
-//! Who is calling: the client's process and its parents. A client that runs under an agent
-//! process the engine started must prove its session with the token (see `agents-claude.md`).
+//! Who is calling: the agent process group (job object) the client runs in, else its process and
+//! its parents. A client under an agent the engine started must prove its session with the token
+//! (see `agents-claude.md`).
 
 use pabrica_core::{AgentProcesses, SessionId};
 
@@ -23,6 +24,8 @@ const MAX_DEPTH: usize = 64;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Caller {
     pub chain: Vec<Proc>,
+    /// The agent session whose process group holds the client. Holds when the chain breaks.
+    pub group: Option<SessionId>,
 }
 
 impl Caller {
@@ -52,7 +55,7 @@ impl Caller {
                 started,
             });
         }
-        Caller { chain }
+        Caller { chain, group: None }
     }
 
     /// The chain of `pid` from this machine's process table.
@@ -60,9 +63,20 @@ impl Caller {
         Caller::walk(&os::Table::snapshot(), pid)
     }
 
-    /// The nearest agent session this caller runs under, itself included.
+    /// The chain of client `pid`, and the agent group it runs in. Asks the OS, so call it off
+    /// async code, while the client is connected.
+    pub fn of_client(pid: u32, agents: &AgentProcesses) -> Caller {
+        Caller {
+            group: agents.session_containing(pid),
+            ..Caller::of_pid(pid)
+        }
+    }
+
+    /// The agent session this caller runs under: its group's, else the nearest in its chain.
     pub fn agent_session(&self, agents: &AgentProcesses) -> Option<SessionId> {
-        self.chain.iter().find_map(|p| agents.session_of(p.pid))
+        self.group
+            .clone()
+            .or_else(|| self.chain.iter().find_map(|p| agents.session_of(p.pid)))
     }
 }
 
@@ -325,6 +339,21 @@ mod tests {
             Standing::Agent("ses_a".into())
         );
         assert_eq!(Standing::of(None, &agents), Standing::Unknown);
+    }
+
+    #[test]
+    fn the_agent_group_counts_even_when_the_chain_is_broken() {
+        // The client's parent exited (a Git Bash fork), so the walk stops at the client.
+        let c = Caller {
+            group: Some("ses_job".into()),
+            ..Caller::walk(&Fake::new(&[(40, 30, Some(4))]), 40)
+        };
+        let agents = AgentProcesses::default();
+        agents.insert("ses_job".into(), 20);
+        assert_eq!(
+            Standing::of(Some(&c), &agents),
+            Standing::Agent("ses_job".into())
+        );
     }
 
     #[test]

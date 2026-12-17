@@ -100,7 +100,7 @@ async fn handle_conn(conn: Stream, engine: EngineHandle) {
             Ok(request_session(&line))
         } else {
             if caller.is_none() {
-                caller = Some(caller_of(&conn).await);
+                caller = Some(caller_of(&conn, &agents).await);
             }
             let standing = Standing::of(caller.as_ref().and_then(Option::as_ref), &agents);
             check_standing(
@@ -140,12 +140,15 @@ async fn handle_conn(conn: Stream, engine: EngineHandle) {
     }
 }
 
-/// The client's process chain, or `None` when its process cannot be read.
-async fn caller_of(conn: &Stream) -> Option<Caller> {
+/// The client's agent group and process chain, or `None` when its process cannot be read.
+async fn caller_of(conn: &Stream, agents: &AgentProcesses) -> Option<Caller> {
     match peer_pid(conn) {
-        Ok(Some(pid)) => tokio::task::spawn_blocking(move || Caller::of_pid(pid))
-            .await
-            .ok(),
+        Ok(Some(pid)) => {
+            let agents = agents.clone();
+            tokio::task::spawn_blocking(move || Caller::of_client(pid, &agents))
+                .await
+                .ok()
+        }
         Ok(None) => Some(Caller::default()),
         Err(e) => {
             tracing::warn!("api: cannot read the client's process id: {e}");

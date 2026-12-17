@@ -130,6 +130,7 @@ impl AgentDriver for LiveDriver {
             events: erx,
             control: ctx,
             pid: Some(pid),
+            group: None,
         })
     }
 }
@@ -3138,6 +3139,68 @@ async fn an_agent_process_is_registered_while_it_runs() {
     // Still there while the process finishes its last turn: it may call `pabrica api` until it exits.
     h.complete(0).await;
     assert_eq!(procs.session_of(pid), Some(session));
+    h.driver.emit(0, AgentEvent::Exited { code: Some(0) });
+    h.until(|| async { procs.session_of(pid).is_none() }).await;
+}
+
+#[tokio::test]
+async fn a_chat_is_contained_and_its_token_allows_only_what_the_chat_may_do() {
+    let h = H::new();
+    let chat = h.new_chat().await;
+    h.call(ask(&chat, "Add a todo")).await;
+    h.sessions(1).await;
+    let session: SessionId = h.driver.env_of(0, "PABRICA_SESSION_ID").into();
+    let token = h.driver.env_of(0, "PABRICA_SESSION_TOKEN");
+    let (pid, procs) = (h.driver.pid_of(0), pabrica_core::AgentProcesses::shared());
+    h.until(|| async { procs.session_of(pid).as_ref() == Some(&session) })
+        .await;
+
+    let from_chat = h.engine.for_socket().with_token(Some(token));
+    let todo = || {
+        Command::TodoCreate(NewTodo {
+            title: "x".into(),
+            body_md: String::new(),
+            due_at: None,
+            links: vec![],
+            reminders: vec![],
+        })
+    };
+    assert!(
+        from_chat
+            .call(Command::TodoList {
+                filter: TodoFilter::default()
+            })
+            .await
+            .is_ok()
+    );
+    let refused = from_chat.call(todo()).await.unwrap_err();
+    assert_eq!(refused.code, ErrorCode::Forbidden);
+
+    // Allowed on a card: good for one call.
+    h.driver
+        .emit(0, bash("w1", r#"pabrica api todo.create '{"title":"x"}'"#));
+    let deltas = h
+        .deltas_until(|d| {
+            matches!(d, ChatDeltaKind::ToolCall(c) if c.state == ToolCallState::AwaitingConfirm)
+        })
+        .await;
+    let Some(ChatDeltaKind::ToolCall(card)) = deltas.last() else {
+        panic!()
+    };
+    h.call(Command::ChatConfirm {
+        chat: chat.clone(),
+        call_id: card.call_id.clone(),
+        allow: true,
+    })
+    .await;
+    assert!(from_chat.call(todo()).await.is_ok());
+    assert!(from_chat.call(todo()).await.is_err());
+
+    // With changes allowed, writes go through.
+    h.call(Command::ChatSetAllowWrites { chat, allow: true })
+        .await;
+    assert!(from_chat.call(todo()).await.is_ok());
+
     h.driver.emit(0, AgentEvent::Exited { code: Some(0) });
     h.until(|| async { procs.session_of(pid).is_none() }).await;
 }

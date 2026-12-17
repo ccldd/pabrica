@@ -16,6 +16,7 @@ tracing.workspace = true
 
 [dev-dependencies]
 pabrica-core = { workspace = true, features = ["fixtures"] }
+pabrica-agents.workspace = true
 tempfile.workspace = true
 
 [target.'cfg(windows)'.dependencies]

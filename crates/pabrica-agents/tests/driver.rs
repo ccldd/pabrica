@@ -248,6 +248,9 @@ async fn real_claude_turn() {
     s.prompt = "Reply with just: ok".into();
     s.system_append.clear();
     let h = driver.start(s).await.unwrap();
+    // It runs contained, and still works after starting suspended.
+    #[cfg(any(windows, target_os = "linux"))]
+    assert!(h.group.as_ref().unwrap().contains(h.pid.unwrap()));
     let mut started = false;
     loop {
         let e = tokio::time::timeout(Duration::from_secs(180), h.events.recv_async())

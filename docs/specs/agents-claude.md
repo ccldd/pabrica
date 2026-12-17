@@ -59,13 +59,21 @@ What an agent cannot do:
 - **Borrow another session.** Setting `PABRICA_SESSION_ID` to another id fails without that session's token, and tokens are never stored, logged or returned by the API.
 - **Drop its identity from the command line without asking you.** None of these is auto-approved: `PABRICA_SESSION_ID= pabrica api ...`, `env -u ...`, `env -i ...`, `unset ...; pabrica api ...`, `export ...=x; ...`, a heredoc with any of those, `sh -c`, or writing to the pipe directly. The rules `shell::is_read_only`, `api_call`, `heredoc_api_call` and the untrusted rule all refuse `$`, `=` prefixes, chains with non-read parts, and anything not starting `pabrica api`. Each one reaches you as a permission card (test: `commands_that_drop_or_swap_the_session_identity_always_ask`).
 
-**Scripts run by the agent are bound too.** A trusted session in `acceptEdits` can write a script and run it through a command you pre-allowed in `allowed_tools` (for example, editing the `test` script, then `npm test`). That script inherits the session's id and token, so it is held to the session's own task. If it drops them, the API server still knows it: it walks the client's parent processes, and a client under an agent process the engine started must send that session's token or get `forbidden` (see `api-cli.md`, "Callers under an agent").
+**Scripts run by the agent are bound too.** A trusted session in `acceptEdits` can write a script and run it through a command you pre-allowed in `allowed_tools` (for example, editing the `test` script, then `npm test`). That script inherits the session's id and token, so it is held to the session's own task. If it drops them, the API server still knows it, and a client under an agent process the engine started must send that session's token or get `forbidden` (see `api-cli.md`, "Callers under an agent").
+
+**Each agent runs in its own group.** The parent walk alone broke under Git Bash, which runs each command through a short-lived fork, so the caller's parent is already gone (E2E run 2). So `contain.rs` starts every `claude` process in a group that its descendants cannot leave:
+
+- **Windows: a job object.** The process starts suspended, joins a new job, then resumes, so nothing it starts escapes. The job has `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: when the process exits and the driver drops the job, whatever the session left running is killed. The server asks `IsProcessInJob` for each registered agent, then falls back to the walk.
+- **Linux: a process group.** The process leads a new group (`process_group(0)`), and the server reads the client's group from `/proc/<pid>/stat`. Bash without job control keeps its commands in that group.
+- **Take over and resume.** "Take over in terminal" stops the headless process (its job closes) and starts `claude --resume` in a PTY that pabrica spawns itself, outside any job. Every `--resume` is a new process with a new job.
+- **Chats too.** A chat process gets a token bound to its session, and is registered and contained like a task agent. A call with a chat's token is held to what the chat may do without asking: reads always, writes only when the chat allows changes and the method is not one that always asks. A write I allowed on a card passes once (`Chats::refuses`).
 
 What this does not cover:
 
-- **A broken chain.** A script that starts a detached child and exits leaves an orphan whose parent is gone, so the walk cannot reach the agent. A Windows job object (or a Linux subreaper) per agent would close this; neither is built.
-- **macOS.** The socket does not give the peer's pid there, so every client counts as plain.
-- **Processes the engine does not register.** Only task agents whose driver reports a pid are checked; the chat and "Take over in terminal" are not (the terminal gets the token anyway).
+- **Leaving the group.** On Linux a child can call `setpgid` or `setsid`, then orphan itself, and both checks miss it. A Windows job cannot be left (we do not allow breakaway).
+- **Linux after the agent exits.** A process group is not killed when the session ends, and its entry is gone, so a leftover child counts as plain.
+- **macOS.** The socket does not give the peer's pid there, so every client counts as plain, and agents get no group.
+- **The "Take over in terminal" process** is not registered. It gets the session token anyway.
 
 Keep `allowed_tools` to commands whose behaviour the agent cannot change all the same.
 
@@ -181,3 +189,4 @@ S6 driver done (2026-12-16). In `pabrica-agents`:
 - **Review finding 2 (2026-12-17):** sessions on untrusted rows (PR review rows and PRs by others) run read-only with the flags above; auto-tracked review rows start on hold.
 - **E2E (2026-12-17):** first real run with opus (see `docs/E2E.md`). Child processes get pabrica's folder first on PATH. Each phase gets a brief (`kind_brief`); Research, Plan and Investigate must not change files. Task sessions pass `--allowedTools` for `TASK_AGENT_METHODS`. `AgentControl::Finish` lets the last turn end (120 s) so its usage is kept.
 - **One command per call (2026-12-17):** rule 5 of `system_rules` asks for Read, Grep and Glob over `cat`/`grep`/`find`, and one command per Bash call with no chains. Test: `rules_ask_for_one_command_per_bash_call`.
+- **Containment (2026-12-17):** `contain::prepare_contained` and `contain::contain` put each `claude` process in a job object (Windows) or a process group (Linux). `SessionHandle::group` carries it; the engine registers it with `AgentProcesses::insert_in`, and the API server checks it before the parent walk. Chats get `PABRICA_SESSION_ID` and `PABRICA_SESSION_TOKEN`, are registered and contained, and their token is held to what the chat may do. Tests: `a_contained_process_runs_in_its_job_and_dies_with_it`, `a_tokenless_call_from_an_orphan_in_an_agents_job_is_refused`, `a_chat_is_contained_and_its_token_allows_only_what_the_chat_may_do`. `real_claude_turn` ran once with opus, contained.

@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use async_trait::async_trait;
-use pabrica_core::{ModelUsage, SessionId};
+use pabrica_core::{ModelUsage, ProcessGroup, SessionId};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncWrite};
 
@@ -102,6 +102,8 @@ pub struct SessionHandle {
     pub control: flume::Sender<AgentControl>,
     /// The `claude` process id, so the API server can tell its descendants apart. `None` in fakes.
     pub pid: Option<u32>,
+    /// The job object or process group the process and all it starts run in. `None` in fakes.
+    pub group: Option<Arc<dyn ProcessGroup>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -209,6 +211,10 @@ pub trait ChildProcess: Send {
     fn id(&self) -> Option<u32> {
         None
     }
+    /// The group the process was started in (see [`crate::contain`]).
+    fn group(&self) -> Option<Arc<dyn ProcessGroup>> {
+        None
+    }
 }
 
 /// Starts processes. Tests swap in a fake that never runs `claude`.
@@ -234,10 +240,15 @@ impl Launcher for TokioLauncher {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
-        // No console window flashes up from the GUI.
-        #[cfg(windows)]
-        cmd.creation_flags(0x0800_0000);
+        crate::contain::prepare_contained(cmd.as_std_mut());
         let mut child = cmd.spawn()?;
+        let group = match child.id().map(crate::contain::contain).transpose() {
+            Ok(g) => g.flatten(),
+            Err(e) => {
+                let _ = child.start_kill();
+                return Err(AgentError::Spawn(e));
+            }
+        };
         let (Some(stdin), Some(stdout), Some(stderr)) =
             (child.stdin.take(), child.stdout.take(), child.stderr.take())
         else {
@@ -252,12 +263,13 @@ impl Launcher for TokioLauncher {
         Ok(ProcessIo {
             stdin: Box::new(stdin),
             stdout: Box::new(stdout),
-            child: Box::new(TokioChild(child)),
+            child: Box::new(TokioChild(child, group)),
         })
     }
 }
 
-struct TokioChild(tokio::process::Child);
+/// The process and its group; dropping the last group handle ends what the session left running.
+struct TokioChild(tokio::process::Child, Option<Arc<dyn ProcessGroup>>);
 
 #[async_trait]
 impl ChildProcess for TokioChild {
@@ -271,6 +283,10 @@ impl ChildProcess for TokioChild {
 
     fn id(&self) -> Option<u32> {
         self.0.id()
+    }
+
+    fn group(&self) -> Option<Arc<dyn ProcessGroup>> {
+        self.1.clone()
     }
 }
 
@@ -338,7 +354,7 @@ impl ClaudeDriver {
 impl AgentDriver for ClaudeDriver {
     async fn start(&self, spec: SessionSpec) -> Result<SessionHandle, AgentError> {
         let io = self.launcher.launch(&self.launch_spec(&spec))?;
-        let pid = io.child.id();
+        let (pid, group) = (io.child.id(), io.child.group());
         let (ev_tx, events) = flume::unbounded();
         let (control, ctl_rx) = flume::unbounded();
         let usage = self.usage.clone().map(|s| (spec.session.clone(), s));
@@ -348,6 +364,7 @@ impl AgentDriver for ClaudeDriver {
             events,
             control,
             pid,
+            group,
         })
     }
 }
@@ -461,6 +478,7 @@ impl AgentDriver for FakeDriver {
             events,
             control,
             pid: None,
+            group: None,
         })
     }
 }

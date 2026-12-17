@@ -4771,6 +4771,7 @@ dependencies = [
  "tokio",
  "tracing",
  "which",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -4779,6 +4780,7 @@ version = "0.1.0"
 dependencies = [
  "flume",
  "interprocess",
+ "pabrica-agents",
  "pabrica-core",
  "serde",
  "serde_json",

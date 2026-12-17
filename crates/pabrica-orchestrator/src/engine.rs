@@ -685,7 +685,7 @@ impl Core {
         self.state.live.insert(session.clone());
         // The API server holds this process's descendants to the session's token.
         if let Some(pid) = handle.pid {
-            pabrica_core::AgentProcesses::shared().insert(session.clone(), pid);
+            pabrica_core::AgentProcesses::shared().insert_in(session.clone(), pid, handle.group);
         }
         self.controls.insert(session.clone(), handle.control);
         let task = self.state.session_mut(&session).and_then(|s| {
@@ -1048,7 +1048,11 @@ impl Core {
         let refused = (origin == Origin::Socket && !socket_acts_as_window())
             .then(|| self.ui_only(&command))
             .flatten()
-            .or_else(|| self.foreign(session.as_ref(), &command));
+            .or_else(|| self.foreign(session.as_ref(), &command))
+            .or_else(|| {
+                let s = session.as_ref()?;
+                self.chats.refuses(s, command.method(), command.writes())
+            });
         if let Some(why) = refused {
             let _ = reply.send(Err(EngineError::new(ErrorCode::Forbidden, why)));
             return;
@@ -1656,8 +1660,10 @@ impl Core {
         }
     }
 
-    fn launch_chat(&self, l: ChatLaunch) {
+    fn launch_chat(&mut self, l: ChatLaunch) {
         let (deps, tx) = (self.deps.clone(), self.tx.clone());
+        // Bound to the chat: the API server holds what the chat starts to this token.
+        let token = self.state.session_token(&l.session);
         tokio::spawn(async move {
             let cfg = deps.config.current();
             // Chats run in a scratch folder: they read and change pabrica, not code.
@@ -1666,7 +1672,7 @@ impl Core {
                 tracing::warn!("could not create the chat folder: {e}");
             }
             let spec = SessionSpec {
-                session: l.session,
+                session: l.session.clone(),
                 resume: l.resume,
                 cwd,
                 model: crate::chat::chat_model(&cfg.agents.chat_model),
@@ -1675,7 +1681,11 @@ impl Core {
                 permission_mode: PermissionMode::Default,
                 untrusted: false,
                 allowed_tools: Vec::new(),
-                env: vec![("PABRICA_CHAT_ID".into(), l.chat.0.clone())],
+                env: vec![
+                    ("PABRICA_CHAT_ID".into(), l.chat.0.clone()),
+                    ("PABRICA_SESSION_ID".into(), l.session.0.clone()),
+                    ("PABRICA_SESSION_TOKEN".into(), token),
+                ],
             };
             let (chat, epoch) = (l.chat, l.epoch);
             let msg = match deps.driver.start(spec).await {
@@ -1702,15 +1712,29 @@ impl Core {
         }
         self.chat_controls
             .insert(chat.clone(), (epoch, handle.control));
-        let (tx, events) = (self.tx.clone(), handle.events);
+        // Contained like a task agent. Keyed by pid: a newer process of this chat shares its session.
+        let procs = pabrica_core::AgentProcesses::shared();
+        if let (Some(pid), Some(session)) = (handle.pid, self.chats.session_of(&chat)) {
+            procs.insert_in(session, pid, handle.group);
+        }
+        let (tx, events, pid) = (self.tx.clone(), handle.events, handle.pid);
+        let forget = move || {
+            if let Some(pid) = pid {
+                procs.remove_pid(pid);
+            }
+        };
         tokio::spawn(async move {
             while let Ok(event) = events.recv_async().await {
+                if matches!(event, AgentEvent::Exited { .. }) {
+                    forget();
+                }
                 let _ = tx.send(Internal::ChatEvent {
                     chat: chat.clone(),
                     epoch,
                     event,
                 });
             }
+            forget();
             let _ = tx.send(Internal::ChatGone { chat, epoch });
         });
     }

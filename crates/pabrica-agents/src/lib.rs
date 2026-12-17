@@ -3,6 +3,7 @@
 //! `pty.rs` belongs to stream S7; every other file to S6. See `docs/specs/agents-claude.md`
 //! and `docs/specs/terminal.md`.
 
+pub mod contain;
 mod context;
 mod driver;
 mod model;
