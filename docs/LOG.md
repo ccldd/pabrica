@@ -304,3 +304,9 @@ Append-only. Newest entry at the bottom. Times are local (NZ).
   - **E2E run 2**: persist the usage baseline, then a second live run covering branch push to a bare origin, allowed_tools, two developers in parallel, send-back, snooze across restart, session tokens, status history, usage after restart. Owns orchestrator, agents, store, main.rs.
   - **API security**: close the known gap — find the socket caller's process and parents; calls from descendants of an agent process must carry a valid session token. Owns pabrica-api; hands back the engine change.
   - **Integrations + UI**: authenticated inline images (ADO attachments, GitHub/GitLab uploads; provider host only, size cap); fake work-item sample + screenshot.
+
+## 2026-12-17 — API security done (engine wiring pending)
+- **API security (opus) done**, a6808ba: the server reads the client pid and walks its parents (`ancestry.rs`; Toolhelp32 + start times on Windows, /proc on Linux, macOS documented fallback; PID reuse guarded by start time). A client under a registered agent process must send a valid session token or gets `forbidden`. Process-wide `AgentProcesses` table in core.
+  - Decision (agent): a shared table instead of an `Envelope` field, to avoid touching a destructured struct mid-edit by another agent.
+  - Left: orphaned grandchildren break the chain (a job object per agent would close it); macOS uncovered.
+- Forwarded the pid registration (agents `SessionHandle.pid`, engine insert/remove, chat sessions too) to the E2E run 2 agent.
